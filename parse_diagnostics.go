@@ -580,6 +580,9 @@ func validateImplBodies(root *gotreesitter.Node, lang *gotreesitter.Language, sr
 						if statement.Type(lang) == "comment" {
 							continue
 						}
+						if statement.Type(lang) == "function_declaration" {
+							continue
+						}
 						if statement.Type(lang) == "expression_statement" && statement.NamedChildCount() == 1 &&
 							statement.NamedChild(0).Type(lang) == "func_literal" &&
 							isNamedImplMethod(src[statement.StartByte():statement.EndByte()]) {

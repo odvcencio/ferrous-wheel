@@ -432,6 +432,7 @@ func validateMemoryUsage(root *gotreesitter.Node, lang *gotreesitter.Language, s
 // — there's no way to detect this class of rule generically from the CST
 // alone, since by definition it leaves no trace of itself to detect.
 var gapCheckOpaqueNodeTypes = map[string]bool{
+	"defer_error":         true,
 	"null_coalesce":       true,
 	"lambda_expression":   true,
 	"range_expression":    true,
