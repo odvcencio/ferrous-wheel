@@ -57,9 +57,10 @@ func Grammar() *GrammarType {
 
 		// --- ternary expression ---
 		// cond ? trueVal : falseVal
-		// PrecRight(1) so nested ternaries associate right:
-		//   a ? b : c ? d : e  =>  a ? b : (c ? d : e)
-		g.Define("ternary_expression", PrecRight(1, Seq(
+		// PrecRight(0) binds looser than Go binary operators (levels 1..5) so
+		// comparisons stay inside the condition, while nested ternaries still
+		// associate right: a ? b : c ? d : e => a ? b : (c ? d : e).
+		g.Define("ternary_expression", PrecRight(0, Seq(
 			Field("condition", Sym("_expression")),
 			Str("?"),
 			Field("consequence", Sym("_expression")),
@@ -134,10 +135,11 @@ func Grammar() *GrammarType {
 		// _fw_null_coalesce_op uses Token(Prec(11,...)) with priority -11000,
 		// which is better than Str("?") priority 0, so ?? is always preferred
 		// over two ? tokens by the DFA maximal-munch rule.
-		// PrecLeft(9) > ternary PrecRight(1): when both ? paths are possible,
-		// GLR conflict resolution with AddConflict allows the parser to explore
-		// ternary; when ternary can't complete (no : expr), postfix_try wins.
-		g.Define("postfix_try", PrecLeft(9, Seq(
+		// Static precedence 0 lets higher-precedence expressions (binary ops,
+		// safe_navigation, calls) reduce before `?` and ties with shifting the
+		// consequence expression of ternary_expression after `?`, so GLR keeps
+		// both branches alive until `:` or statement end disambiguates them.
+		g.Define("postfix_try", PrecDynamic(-1, Seq(
 			Field("expr", Sym("_expression")),
 			Str("?"),
 		)))
@@ -306,11 +308,32 @@ func Grammar() *GrammarType {
 		))
 
 		// --- impl block ---
-		// impl Type { fn methods... }
+		// impl Type { func methods... }
+		// Allow named function_declaration items alongside statements inside
+		// the impl body (aliased to block/statement_list so downstream passes
+		// and validateImplBodies see the same node kinds while methods parse
+		// without ERROR nodes).
+		g.Define("_impl_item", Choice(
+			Sym("function_declaration"),
+			Sym("_statement"),
+		))
+		g.Define("_impl_statement_list", Seq(
+			Sym("_impl_item"),
+			Repeat(Seq(
+				Choice(Pat(`\n`), Str(";"), Str("\x00")),
+				Sym("_impl_item"),
+			)),
+			Optional(Choice(Pat(`\n`), Str(";"), Str("\x00"))),
+		))
+		g.Define("_impl_body", Seq(
+			Str("{"),
+			Optional(Alias(Sym("_impl_statement_list"), "statement_list", true)),
+			Str("}"),
+		))
 		g.Define("impl_block", Seq(
 			Str("impl"),
 			Field("type", Choice(Sym("generic_type"), Sym("identifier"))),
-			Sym("block"),
+			Alias(Sym("_impl_body"), "block", true),
 		))
 
 		// --- unless statement ---
@@ -690,7 +713,6 @@ func Grammar() *GrammarType {
 		AddConflict(g, "ternary_expression", "safe_navigation")
 		AddConflict(g, "ternary_expression", "null_coalesce")
 		AddConflict(g, "ternary_expression", "error_propagation")
-		AddConflict(g, "ternary_expression", "binary_expression")
 
 		// error_propagation ? vs safe_navigation ?. vs null_coalesce ??
 		AddConflict(g, "error_propagation", "safe_navigation")
