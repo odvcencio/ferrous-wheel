@@ -107,6 +107,7 @@ func Lint(source []byte) ([]LintDiagnostic, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer tree.Release()
 	root := tree.RootNode()
 
 	// Build a type environment for scope-aware rules.
@@ -210,121 +211,22 @@ func (r *emptyMatchRule) Description() string    { return "match expression with
 func (r *emptyMatchRule) Severity() LintSeverity { return LintWarning }
 
 func (r *emptyMatchRule) Check(n *gotreesitter.Node, ctx *LintContext) []LintDiagnostic {
-	nodeType := n.Type(ctx.Lang)
-
-	// Case 1: valid match_expression with zero arms (grammar usually
-	// requires at least one arm, but check anyway).
-	if nodeType == "match_expression" {
-		armCount := 0
-		for i := 0; i < int(n.NamedChildCount()); i++ {
-			child := n.NamedChild(i)
-			if child.Type(ctx.Lang) == "match_arm" {
-				armCount++
-			}
-		}
-		if armCount == 0 {
-			pt := n.StartPoint()
-			return []LintDiagnostic{{
-				Rule:     r.Name(),
-				Line:     int(pt.Row) + 1,
-				Col:      int(pt.Column) + 1,
-				Message:  "match expression has zero arms",
-				Severity: r.Severity(),
-			}}
-		}
+	if n.Type(ctx.Lang) != "match_expression" {
 		return nil
 	}
-
-	// Case 2: error-recovery pattern. The grammar requires >= 1 arm, so
-	// "match v {}" produces error nodes instead of a match_expression.
-	// Detect the "match" keyword token among children and check whether
-	// the next braced body is empty (no "=>" inside).
-	if !n.HasError() {
-		return nil
-	}
-	childCount := n.ChildCount()
-	for i := 0; i < childCount; i++ {
-		child := n.Child(i)
-		if child == nil {
-			continue
-		}
-		// Look for an unnamed "match" token.
-		if child.Type(ctx.Lang) == "match" && !child.IsNamed() {
-			// Scan forward siblings for the braced body.
-			if diag := r.checkErrorMatch(child, n, i, ctx); diag != nil {
-				return []LintDiagnostic{*diag}
-			}
-		}
-	}
-	return nil
-}
-
-// checkErrorMatch looks for an empty match body after a "match" token
-// found inside an error-recovery tree.
-func (r *emptyMatchRule) checkErrorMatch(matchTok *gotreesitter.Node, parent *gotreesitter.Node, idx int, ctx *LintContext) *LintDiagnostic {
-	// After the "match" token we expect: subject expression, then "{...}".
-	// In error recovery, "match v {}" often becomes:
-	//   match (token) | composite_literal(v {}) or identifier + literal_value
-	// We need to find the braces. Scan forward looking for a composite_literal
-	// whose literal_value is empty, or for a literal_value or block with no
-	// match_arm-like content.
-	childCount := parent.ChildCount()
-	for j := idx + 1; j < childCount; j++ {
-		sibling := parent.Child(j)
-		if sibling == nil {
-			continue
-		}
-		sibType := sibling.Type(ctx.Lang)
-		// composite_literal: v {}
-		if sibType == "composite_literal" || sibType == "_expression" {
-			if r.isEmptyMatchBody(sibling, ctx) {
-				pt := matchTok.StartPoint()
-				return &LintDiagnostic{
-					Rule:     r.Name(),
-					Line:     int(pt.Row) + 1,
-					Col:      int(pt.Column) + 1,
-					Message:  "match expression has zero arms",
-					Severity: r.Severity(),
-				}
-			}
-			return nil
-		}
-		// If we hit a block or literal_value, check directly
-		if sibType == "literal_value" || sibType == "block" {
-			if sibling.NamedChildCount() == 0 {
-				pt := matchTok.StartPoint()
-				return &LintDiagnostic{
-					Rule:     r.Name(),
-					Line:     int(pt.Row) + 1,
-					Col:      int(pt.Column) + 1,
-					Message:  "match expression has zero arms",
-					Severity: r.Severity(),
-				}
-			}
+	for i := 0; i < n.NamedChildCount(); i++ {
+		if n.NamedChild(i).Type(ctx.Lang) == "match_arm" {
 			return nil
 		}
 	}
-	return nil
-}
-
-// isEmptyMatchBody checks whether a node (typically composite_literal or
-// _expression wrapper) contains an empty braced body that represents an
-// empty match.
-func (r *emptyMatchRule) isEmptyMatchBody(n *gotreesitter.Node, ctx *LintContext) bool {
-	for i := 0; i < int(n.NamedChildCount()); i++ {
-		child := n.NamedChild(i)
-		if child.Type(ctx.Lang) == "literal_value" && child.NamedChildCount() == 0 {
-			return true
-		}
-	}
-	// Recurse one level for _expression wrappers.
-	for i := 0; i < int(n.NamedChildCount()); i++ {
-		child := n.NamedChild(i)
-		if r.isEmptyMatchBody(child, ctx) {
-			return true
-		}
-	}
-	return false
+	pt := n.StartPoint()
+	return []LintDiagnostic{{
+		Rule:     r.Name(),
+		Line:     int(pt.Row) + 1,
+		Col:      int(pt.Column) + 1,
+		Message:  "match expression has zero arms",
+		Severity: r.Severity(),
+	}}
 }
 
 // ---------- unused-let rule ----------

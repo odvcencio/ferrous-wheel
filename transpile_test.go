@@ -1091,6 +1091,19 @@ impl Point {
 	}
 }
 
+func TestTranspileImplMethodLowersBodyAndPreservesClosures(t *testing.T) {
+	source := []byte("package main\nimpl Point {\n\tfunc\tArea() int {\n" +
+		"\t\tlet area = func () int { return 2 }\n\t\treturn area()\n\t}\n}\n")
+	output, err := Transpile(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(output, "func (self Point) Area() int") ||
+		!strings.Contains(output, "area := func () int") {
+		t.Fatalf("method header or closure was rewritten incorrectly:\n%s", output)
+	}
+}
+
 func TestTranspileGenericImplBlock(t *testing.T) {
 	source := []byte(`package main
 

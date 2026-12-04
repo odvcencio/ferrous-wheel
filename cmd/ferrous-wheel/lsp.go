@@ -110,7 +110,7 @@ type document struct {
 	dir   string
 	text  string
 	env   *ferrouswheel.TypeEnv
-	root  *gotreesitter.Node
+	tree  *gotreesitter.Tree
 	lang  *gotreesitter.Language
 	src   []byte
 	dirty bool
@@ -230,6 +230,9 @@ func (s *lspServer) handle(msg *jsonrpcMessage) *jsonrpcMessage {
 
 func (s *lspServer) openDoc(uri, text string) {
 	s.mu.Lock()
+	if previous := s.docs[uri]; previous != nil {
+		previous.tree.Release()
+	}
 	s.docs[uri] = &document{
 		uri:   uri,
 		path:  filePathForURI(uri),
@@ -287,7 +290,7 @@ func uriForPath(path string) string {
 	return (&url.URL{Scheme: "file", Path: path}).String()
 }
 
-func parseDocument(text string) (*gotreesitter.Node, *gotreesitter.Language, []byte, error) {
+func parseDocument(text string) (*gotreesitter.Tree, *gotreesitter.Language, []byte, error) {
 	lang, err := ferrouswheel.GetFWLanguage()
 	if err != nil {
 		return nil, nil, nil, err
@@ -298,7 +301,7 @@ func parseDocument(text string) (*gotreesitter.Node, *gotreesitter.Language, []b
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	return tree.RootNode(), lang, src, nil
+	return tree, lang, src, nil
 }
 
 func (s *lspServer) directoryStateLocked(dir string) *directoryState {
@@ -360,17 +363,9 @@ func (s *lspServer) ensureDocBuiltLocked(uri string) (*document, bool) {
 	if !ok {
 		return nil, false
 	}
-	if doc.dirty || doc.root == nil || doc.lang == nil {
-		root, lang, src, err := parseDocument(doc.text)
-		if err == nil {
-			doc.root = root
-			doc.lang = lang
-			doc.src = src
-		} else {
-			doc.root = nil
-			doc.lang = nil
-			doc.src = []byte(doc.text)
-		}
+	if doc.dirty || doc.tree == nil {
+		doc.tree.Release()
+		doc.tree, doc.lang, doc.src, _ = parseDocument(doc.text)
 	}
 	dirState := s.directoryStateLocked(doc.dir)
 	if dirState.dirty || dirState.env == nil || doc.env == nil {
@@ -390,10 +385,9 @@ func (s *lspServer) ensureDocBuiltLocked(uri string) (*document, bool) {
 func (s *lspServer) closeDoc(uri string) {
 	s.mu.Lock()
 	if doc, ok := s.docs[uri]; ok {
+		doc.tree.Release()
 		delete(s.docs, uri)
 		s.markDirDirtyLocked(doc.dir)
-	} else {
-		delete(s.docs, uri)
 	}
 	s.mu.Unlock()
 }
@@ -483,15 +477,19 @@ func (s *lspServer) publishDiagnostics(uri string) {
 
 func (s *lspServer) hover(id *json.RawMessage, p hoverParams) *jsonrpcMessage {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	doc, ok := s.ensureDocBuiltLocked(p.TextDocument.URI)
-	s.mu.Unlock()
 	if !ok {
 		return s.respond(id, nil)
 	}
 
-	node := nodeAtPosition(doc.root, p.Position)
+	var root *gotreesitter.Node
+	if doc.tree != nil {
+		root = doc.tree.RootNode()
+	}
+	node := nodeAtPosition(root, p.Position)
 	if node != nil && doc.env != nil && doc.lang != nil {
-		typ, err := doc.env.ResolveAt(doc.root, node, doc.lang, doc.src)
+		typ, err := doc.env.ResolveAt(root, node, doc.lang, doc.src)
 		if err == nil && typ != nil {
 			label := nodeTextAt(doc.src, hoverLabelNode(node, doc.lang))
 			if label == "" {
