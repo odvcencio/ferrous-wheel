@@ -74,6 +74,7 @@ func collectIntoEnv(env *TypeEnv, filename string, src []byte) error {
 	if err != nil {
 		return fmt.Errorf("parse: %w", err)
 	}
+	defer tree.Release()
 
 	root := tree.RootNode()
 	c := &collector{env: env, src: src, lang: lang, file: filename}
@@ -673,107 +674,23 @@ func (c *collector) collectImportSpec(n *gotreesitter.Node) {
 	c.env.importPathMap[alias] = path
 }
 
-// collectImpl extracts the receiver type and registers methods.
-//
-// Grammar:
-//
-//	impl_block: impl type { block }
+// collectImpl registers the methods declared on the receiver type.
 func (c *collector) collectImpl(n *gotreesitter.Node) {
-	typeNode := c.childByField(n, "type")
-	if typeNode == nil {
+	name := c.childByField(n, "type")
+	if name == nil {
 		return
 	}
-	receiverType := c.text(typeNode)
-
-	// Walk the block to find function_declarations
-	for i := 0; i < int(n.NamedChildCount()); i++ {
-		child := n.NamedChild(i)
-		if c.nodeType(child) == "block" {
-			c.collectImplMethods(child, receiverType)
-			break
+	receiver := c.text(name)
+	for _, method := range implBodyItems(n, c.lang) {
+		methodName := c.childByField(method, "name")
+		if c.nodeType(method) != "function_declaration" || methodName == nil {
+			continue
 		}
+		c.registerFunc(receiver+"."+c.text(methodName), SymImpl, &FuncType{
+			Params:  c.extractParamTypes(c.childByField(method, "parameters")),
+			Results: c.extractResultTypes(c.childByField(method, "result")),
+		}, methodName)
 	}
-}
-
-func (c *collector) collectImplMethods(block *gotreesitter.Node, receiverType string) {
-	// Inside impl blocks, the FW grammar parses functions as func_literal
-	// inside expression_statement nodes. We need to walk the tree to find them.
-	c.walkForImplMethods(block, receiverType)
-}
-
-// walkForImplMethods recursively finds func_literal nodes inside an impl block
-// and registers them as methods.
-func (c *collector) walkForImplMethods(n *gotreesitter.Node, receiverType string) {
-	for i := 0; i < int(n.NamedChildCount()); i++ {
-		child := n.NamedChild(i)
-		nt := c.nodeType(child)
-
-		if nt == "function_declaration" {
-			// If the grammar does produce a function_declaration, handle it
-			nameNode := c.childByField(child, "name")
-			if nameNode == nil {
-				continue
-			}
-			name := c.text(nameNode)
-			params := c.extractParamTypes(c.childByField(child, "parameters"))
-			results := c.extractResultTypes(c.childByField(child, "result"))
-			c.registerFunc(receiverType+"."+name, SymImpl, &FuncType{
-				Params:  params,
-				Results: results,
-			}, nameNode)
-		} else if nt == "func_literal" {
-			// Inside impl blocks, "func getX() float64 { ... }" parses as a
-			// func_literal. The method name appears in the source text between
-			// "func " and the parameter_list, but is not a named child.
-			c.collectFuncLiteralAsMethod(child, receiverType)
-		} else {
-			// Recurse into statement_list, expression_statement, etc.
-			c.walkForImplMethods(child, receiverType)
-		}
-	}
-}
-
-// collectFuncLiteralAsMethod extracts a method from a func_literal node
-// found inside an impl block. The method name is between "func " and "("
-// in the source text.
-func (c *collector) collectFuncLiteralAsMethod(n *gotreesitter.Node, receiverType string) {
-	text := c.text(n)
-	if !strings.HasPrefix(text, "func ") {
-		return
-	}
-
-	// Extract method name: text between "func " and first "("
-	rest := text[5:] // skip "func "
-	parenIdx := strings.Index(rest, "(")
-	if parenIdx <= 0 {
-		return
-	}
-	name := strings.TrimSpace(rest[:parenIdx])
-	if name == "" {
-		return
-	}
-
-	// Extract parameter types from parameter_list child
-	var params []Type
-	var results []Type
-	for i := 0; i < int(n.NamedChildCount()); i++ {
-		child := n.NamedChild(i)
-		nt := c.nodeType(child)
-		if nt == "parameter_list" {
-			params = c.extractParamTypes(child)
-		} else if nt == "type_identifier" || nt == "pointer_type" ||
-			nt == "slice_type" || nt == "map_type" || nt == "qualified_type" {
-			// Single return type appears as a type node after the parameter_list
-			if pt := parseTypeString(c.text(child)); pt != nil {
-				results = []Type{pt}
-			}
-		}
-	}
-
-	c.registerFunc(receiverType+"."+name, SymImpl, &FuncType{
-		Params:  params,
-		Results: results,
-	}, n)
 }
 
 // parseTypeString converts a type name string from the CST into a Type.

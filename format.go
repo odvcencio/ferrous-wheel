@@ -22,6 +22,7 @@ func Format(source []byte) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse: %w", err)
 	}
+	defer tree.Release()
 
 	root := tree.RootNode()
 	if root == nil {

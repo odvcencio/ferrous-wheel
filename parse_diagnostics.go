@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"go/scanner"
+	"go/constant"
 	"go/token"
 	"strings"
 	"unicode/utf8"
@@ -432,7 +432,7 @@ func validateNoReservedWordIdentifiers(root *gotreesitter.Node, lang *gotreesitt
 	return walk(root)
 }
 
-// validateNoSelectorOnIntLiteral rejects a selector_expression whose
+// validateNumericSyntax checks integer token boundaries and rejects a selector whose
 // operand is a bare int_literal (e.g. `0.Foo`, produced by fuzzing as
 // `for 0.A0{}`). This is never valid — an integer literal has no fields or
 // methods in either Go or ferrous-wheel — but it becomes syntactically
@@ -446,7 +446,7 @@ func validateNoReservedWordIdentifiers(root *gotreesitter.Node, lang *gotreesitt
 // completely differently (float "0." followed by an unexpected "A0"),
 // meaning the Go we echo out and the Go a real `go build` sees disagree.
 // Rejecting it here keeps that disagreement from ever reaching output.
-func validateNoSelectorOnIntLiteral(root *gotreesitter.Node, lang *gotreesitter.Language, src []byte, sourceFile string) error {
+func validateNumericSyntax(root *gotreesitter.Node, lang *gotreesitter.Language, src []byte, sourceFile string) error {
 	if root == nil || lang == nil {
 		return nil
 	}
@@ -454,6 +454,15 @@ func validateNoSelectorOnIntLiteral(root *gotreesitter.Node, lang *gotreesitter.
 	walk = func(n *gotreesitter.Node) error {
 		if n == nil {
 			return nil
+		}
+		if n.Type(lang) == "int_literal" {
+			start, end := int(n.StartByte()), int(n.EndByte())
+			if (start > 0 && src[start-1] >= '0' && src[start-1] <= '9') ||
+				(end < len(src) && src[end] >= '0' && src[end] <= '9') ||
+				constant.MakeFromLiteral(n.Text(src), token.INT, 0).Kind() == constant.Unknown {
+				loc := newParseErrorLocation(src, n.StartPoint(), "invalid integer literal")
+				return errors.New("parse errors in ferrous-wheel source:\n" + loc.format(sourceFile))
+			}
 		}
 		if n.Type(lang) == "selector_expression" {
 			if operand := n.ChildByFieldName("operand", lang); operand != nil && operand.Type(lang) == "int_literal" {
@@ -555,9 +564,7 @@ func validateTopLevelDeclarationsOnly(root *gotreesitter.Node, lang *gotreesitte
 	return nil
 }
 
-// validateImplBodies rejects ordinary statements inside impl blocks. The
-// grammar reuses a function-body block here, but the impl emitter moves its
-// contents to package scope. Only named methods can be emitted there.
+// validateImplBodies rejects statements that cannot be emitted as methods.
 func validateImplBodies(root *gotreesitter.Node, lang *gotreesitter.Language, src []byte, sourceFile string) error {
 	var walk func(*gotreesitter.Node) error
 	walk = func(n *gotreesitter.Node) error {
@@ -565,36 +572,16 @@ func validateImplBodies(root *gotreesitter.Node, lang *gotreesitter.Language, sr
 			return nil
 		}
 		if n.Type(lang) == "impl_block" {
-			for i := 0; i < int(n.NamedChildCount()); i++ {
-				block := n.NamedChild(i)
-				if block.Type(lang) != "block" {
-					continue
-				}
-				for j := 0; j < int(block.NamedChildCount()); j++ {
-					list := block.NamedChild(j)
-					if list.Type(lang) != "statement_list" {
-						continue
-					}
-					for k := 0; k < int(list.NamedChildCount()); k++ {
-						statement := list.NamedChild(k)
-						if statement.Type(lang) == "comment" {
-							continue
-						}
-						if statement.Type(lang) == "function_declaration" {
-							continue
-						}
-						if statement.Type(lang) == "expression_statement" && statement.NamedChildCount() == 1 &&
-							statement.NamedChild(0).Type(lang) == "func_literal" &&
-							isNamedImplMethod(src[statement.StartByte():statement.EndByte()]) {
-							continue
-						}
-						loc := newParseErrorLocation(src, statement.StartPoint(), "impl blocks may contain only named methods")
-						return errors.New("parse errors in ferrous-wheel source:\n" + loc.format(sourceFile))
-					}
+			for _, item := range implBodyItems(n, lang) {
+				switch item.Type(lang) {
+				case "comment", "function_declaration":
+				default:
+					loc := newParseErrorLocation(src, item.StartPoint(), "impl blocks may contain only named methods")
+					return errors.New("parse errors in ferrous-wheel source:\n" + loc.format(sourceFile))
 				}
 			}
 		}
-		for i := 0; i < int(n.NamedChildCount()); i++ {
+		for i := 0; i < n.NamedChildCount(); i++ {
 			if err := walk(n.NamedChild(i)); err != nil {
 				return err
 			}
@@ -604,19 +591,25 @@ func validateImplBodies(root *gotreesitter.Node, lang *gotreesitter.Language, sr
 	return walk(root)
 }
 
-func isNamedImplMethod(src []byte) bool {
-	// The current emitter recognizes "func " literally. Reject a spelling
-	// it cannot rewrite into a Go method before it reaches package scope.
-	if !bytes.HasPrefix(src, []byte("func ")) {
-		return false
+// implBodyItems returns methods and comments in source order while preserving
+// the block and statement_list node names exposed by the grammar.
+func implBodyItems(n *gotreesitter.Node, lang *gotreesitter.Language) []*gotreesitter.Node {
+	body := n.ChildByFieldName("body", lang)
+	if body == nil {
+		return nil
 	}
-	file := token.NewFileSet().AddFile("impl", 1, len(src))
-	var lex scanner.Scanner
-	lex.Init(file, src, nil, 0)
-	_, first, _ := lex.Scan()
-	_, name, _ := lex.Scan()
-	_, params, _ := lex.Scan()
-	return first == token.FUNC && name == token.IDENT && params == token.LPAREN
+	var items []*gotreesitter.Node
+	for i := 0; i < body.NamedChildCount(); i++ {
+		child := body.NamedChild(i)
+		if child.Type(lang) != "statement_list" {
+			items = append(items, child)
+			continue
+		}
+		for j := 0; j < child.NamedChildCount(); j++ {
+			items = append(items, child.NamedChild(j))
+		}
+	}
+	return items
 }
 
 // newUnparsedTextError formats a diagnostic for a byte range of source that

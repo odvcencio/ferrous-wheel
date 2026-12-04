@@ -1,7 +1,6 @@
 package ferrouswheel
 
 import (
-	"bytes"
 	"fmt"
 	goparser "go/parser"
 	"go/token"
@@ -424,10 +423,6 @@ func validateMemoryUsage(root *gotreesitter.Node, lang *gotreesitter.Language, s
 //	_fw_range_op          -> range_expression  (start..end)
 //	_pipe_op              -> pipeline_expression (left |> right)
 //
-// defer_error (_fw_defer_bang) is handled separately below — it's a
-// LEADING hidden token, not a middle one, which breaks a different
-// assumption (see gapCheckHiddenPrefixChildTypes).
-//
 // A newly added hidden multi-char token rule needs the same treatment here
 // — there's no way to detect this class of rule generically from the CST
 // alone, since by definition it leaves no trace of itself to detect.
@@ -437,35 +432,6 @@ var gapCheckOpaqueNodeTypes = map[string]bool{
 	"lambda_expression":   true,
 	"range_expression":    true,
 	"pipeline_expression": true,
-}
-
-// gapCheckHiddenPrefixChildTypes are node types whose grammar rule is a
-// Seq() starting with a hidden rule wrapping a Token() (defer_error's
-// "defer!" via _fw_defer_bang is the only one — see grammar.go). Unlike
-// the middle-token case above, this doesn't just make the node's own
-// children ungappable: gotreesitter reports the WHOLE node's StartByte as
-// beginning after the invisible prefix, which shifts where THIS node
-// starts relative to its PRECEDING SIBLING in whatever parent embeds it
-// (e.g. the statement before a `defer! f.Close()` in a statement_list).
-// So the gap immediately before a child of one of these types, in any
-// parent, is skipped — not just gaps within the node's own children.
-var gapCheckHiddenPrefixChildTypes = map[string]bool{
-	"defer_error": true,
-}
-
-// gapCheckSkipSubtreeNodeTypes are node types where not just the node
-// itself but its ENTIRE subtree is unsafe to gap-check. impl_block methods
-// (`impl T { func Name() Ret { ... } }`) parse each method through the
-// *anonymous* func_literal rule (no name field — that's a real Go grammar
-// rule for `func(...) {...}` literals, not a name-bearing declaration), so
-// the method name identifier (e.g. "Area" in "func Area() int") is
-// completely unrepresented in the CST at all, not merely omitted from one
-// specific node's span the way the hidden-token operators above are. The
-// emitter recovers the name a different way (raw source scanning), but
-// that means a func_literal-shaped "gap" exists for every single method in
-// every impl block, so we don't walk into impl_block subtrees at all here.
-var gapCheckSkipSubtreeNodeTypes = map[string]bool{
-	"impl_block": true,
 }
 
 func validateNoUnparsedText(root *gotreesitter.Node, lang *gotreesitter.Language, src []byte, sourceFile string) error {
@@ -486,11 +452,8 @@ func validateNoUnparsedText(root *gotreesitter.Node, lang *gotreesitter.Language
 		if lang != nil {
 			nodeType = n.Type(lang)
 		}
-		if gapCheckSkipSubtreeNodeTypes[nodeType] {
-			return nil
-		}
 		if !gapCheckOpaqueNodeTypes[nodeType] {
-			if err := checkGapBetweenChildren(n, lang, n.StartByte(), n.EndByte(), src, sourceFile); err != nil {
+			if err := checkGapBetweenChildren(n, n.StartByte(), n.EndByte(), src, sourceFile); err != nil {
 				return err
 			}
 		}
@@ -506,20 +469,15 @@ func validateNoUnparsedText(root *gotreesitter.Node, lang *gotreesitter.Language
 
 // checkGapBetweenChildren validates that n's direct children fully cover
 // n's [start, end) byte span (aside from whitespace/comment extras),
-// returning a diagnostic for the first non-whitespace gap found. The gap
-// immediately preceding a child whose type is in
-// gapCheckHiddenPrefixChildTypes is skipped (see its doc comment) — the
-// child's END is still used to keep tracking subsequent gaps accurately.
-// Callers must not use this on a node type in gapCheckOpaqueNodeTypes —
-// see its doc comment for why.
-func checkGapBetweenChildren(n *gotreesitter.Node, lang *gotreesitter.Language, start, end uint32, src []byte, sourceFile string) error {
+// returning a diagnostic for the first non-whitespace gap found.
+func checkGapBetweenChildren(n *gotreesitter.Node, start, end uint32, src []byte, sourceFile string) error {
 	prev := start
 	for i := 0; i < n.ChildCount(); i++ {
 		child := n.Child(i)
 		if child == nil || child.EndByte() <= child.StartByte() {
 			continue
 		}
-		if child.StartByte() > prev && !spineStartsWithHiddenPrefix(child, lang) {
+		if child.StartByte() > prev {
 			gap := src[prev:child.StartByte()]
 			if !isFWWhitespaceOnly(gap) {
 				return newUnparsedTextError(src, sourceFile, prev, gap)
@@ -536,29 +494,6 @@ func checkGapBetweenChildren(n *gotreesitter.Node, lang *gotreesitter.Language, 
 		}
 	}
 	return nil
-}
-
-// spineStartsWithHiddenPrefix reports whether n's reported StartByte is
-// potentially shifted late because n, or its first child, or its first
-// child's first child, and so on down the leftmost spine, is a node type
-// in gapCheckHiddenPrefixChildTypes. A hidden-prefix node's shifted start
-// propagates to every ancestor whose leftmost-descendant chain passes
-// through it (their own StartByte is derived from their first child's),
-// so checking only the immediate child (as opposed to walking the spine)
-// isn't enough — see e.g. `defer! f.Close()` as the sole statement in a
-// block: block -> statement_list -> defer_error is a 3-deep leftmost spine,
-// and block's gap check needs to know about the defer_error at its bottom.
-func spineStartsWithHiddenPrefix(n *gotreesitter.Node, lang *gotreesitter.Language) bool {
-	for n != nil {
-		if lang != nil && gapCheckHiddenPrefixChildTypes[n.Type(lang)] {
-			return true
-		}
-		if n.ChildCount() == 0 {
-			return false
-		}
-		n = n.Child(0)
-	}
-	return false
 }
 
 // isFWWhitespaceOnly reports whether b consists entirely of bytes the
@@ -634,6 +569,7 @@ func TranspileWithOptions(source []byte, opts TranspileOptions) (string, []Warni
 	if err != nil {
 		return "", nil, fmt.Errorf("parse: %w", err)
 	}
+	defer tree.Release()
 
 	root := tree.RootNode()
 	if root.HasError() {
@@ -651,7 +587,7 @@ func TranspileWithOptions(source []byte, opts TranspileOptions) (string, []Warni
 	if err := validateNoReservedWordIdentifiers(root, lang, source, errSourceLabel); err != nil {
 		return "", nil, err
 	}
-	if err := validateNoSelectorOnIntLiteral(root, lang, source, errSourceLabel); err != nil {
+	if err := validateNumericSyntax(root, lang, source, errSourceLabel); err != nil {
 		return "", nil, err
 	}
 	if err := validateNoMultilineInterpretedStrings(root, lang, source, errSourceLabel); err != nil {
@@ -1346,19 +1282,7 @@ func (t *fwTranspiler) emitDefault(n *gotreesitter.Node) string {
 	for i := 0; i < cc; i++ {
 		c := n.Child(i)
 		if c.StartByte() > prev {
-			gap := t.src[prev:c.StartByte()]
-			if spineStartsWithHiddenPrefix(c, t.lang) {
-				// _fw_defer_bang is a hidden token. Its source text sits in
-				// this gap while emitDeferError supplies the Go "defer".
-				if at := bytes.LastIndex(gap, []byte("defer!")); at >= 0 {
-					b.Write(gap[:at])
-					b.Write(gap[at+len("defer!"):])
-				} else {
-					b.Write(gap)
-				}
-			} else {
-				b.Write(gap)
-			}
+			b.Write(t.src[prev:c.StartByte()])
 		}
 		b.WriteString(t.emit(c))
 		prev = c.EndByte()
@@ -1865,6 +1789,7 @@ func (t *fwTranspiler) emitMatch(n *gotreesitter.Node) string {
 	}
 
 	var b strings.Builder
+	hasArm := false
 	fmt.Fprintf(&b, "func() %s { switch %s {\n", returnType, t.emit(subject))
 
 	for i := 0; i < int(n.NamedChildCount()); i++ {
@@ -1874,6 +1799,7 @@ func (t *fwTranspiler) emitMatch(n *gotreesitter.Node) string {
 			guard := t.childByField(c, "guard")
 			body := t.childByField(c, "body")
 			if pattern != nil && body != nil {
+				hasArm = true
 				if guard != nil {
 					// match x { n if n > 0 => "positive" }
 					// -> case n: if n > 0 { return "positive" }
@@ -1884,6 +1810,12 @@ func (t *fwTranspiler) emitMatch(n *gotreesitter.Node) string {
 				}
 			}
 		}
+	}
+
+	if !hasArm {
+		loc := newParseErrorLocation(t.src, n.StartPoint(), "match expression requires at least one arm")
+		t.transpileErrors = append(t.transpileErrors, fmt.Errorf("%s", loc.format(t.sourceFile)))
+		return ""
 	}
 
 	b.WriteString("default:\n\tpanic(fmt.Sprintf(\"non-exhaustive match: no arm matched value %v\", ")
@@ -2259,8 +2191,8 @@ func (t *fwTranspiler) emitFunctionDecl(n *gotreesitter.Node) string {
 	// Inside an impl block, add receiver to function declarations.
 	// function_declaration: func name(params) returnType { body }
 	// Transform to: func (self Type) name(params) returnType { body }
-	if strings.HasPrefix(text, "func ") {
-		return directive + "func (self " + t.implReceiver + ") " + text[5:]
+	if rest, ok := strings.CutPrefix(text, "func"); ok {
+		return directive + "func (self " + t.implReceiver + ") " + strings.TrimLeft(rest, " \t")
 	}
 	return directive + text
 }
@@ -2673,36 +2605,24 @@ func (t *fwTranspiler) emitDeferError(n *gotreesitter.Node) string {
 	return fmt.Sprintf("defer func() {\n\tif _cerr := %s; _cerr != nil && err == nil {\n\t\terr = _cerr\n\t}\n}()", e)
 }
 
-// impl Type { fn methods... } -> emit each function with (self Type) receiver
-// Since Go's block rule parses `func Name()` as func_literal (not function_declaration),
-// we extract the block text and perform string-level transformation.
+// impl Type { func methods... } emits each declaration with a receiver.
 func (t *fwTranspiler) emitImplBlock(n *gotreesitter.Node) string {
-	directive := t.emitLineDirective(n)
 	typeNode := t.childByField(n, "type")
-	if typeNode == nil {
+	body := t.childByField(n, "body")
+	if typeNode == nil || body == nil {
 		return t.text(n)
 	}
 
-	typeName := t.text(typeNode)
+	previousReceiver := t.implReceiver
+	t.implReceiver = t.text(typeNode)
+	defer func() { t.implReceiver = previousReceiver }()
 
-	// Find the block child and get its text
-	for i := 0; i < int(n.NamedChildCount()); i++ {
-		c := n.NamedChild(i)
-		if t.nodeType(c) == "block" {
-			blockText := t.text(c)
-			// Strip the outer { } braces
-			if len(blockText) >= 2 && blockText[0] == '{' {
-				blockText = blockText[1 : len(blockText)-1]
-			}
-			blockText = strings.TrimSpace(blockText)
-			// Replace "func " with "func (self Type) " for each function in the block
-			receiver := fmt.Sprintf("func (self %s) ", typeName)
-			result := strings.ReplaceAll(blockText, "func ", receiver)
-			return directive + result + "\n"
-		}
+	var out strings.Builder
+	for _, child := range implBodyItems(n, t.lang) {
+		out.WriteString(t.emit(child))
+		out.WriteByte('\n')
 	}
-
-	return t.text(n)
+	return out.String()
 }
 
 // unless cond { body } -> if !(cond) { body }

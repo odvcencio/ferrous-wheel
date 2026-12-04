@@ -22,7 +22,7 @@ package ferrouswheel
 //	f"hello {name}"                            -> fmt.Sprintf interpolation
 //	guard cond else return err                 -> early return
 //	defer! f.Close()                           -> error-capturing defer
-//	impl Type { fn ... }                       -> method grouping
+//	impl Type { func ... }                       -> method grouping
 //	unless cond { }                            -> negated if
 //	until cond { }                             -> negated for
 //	repeat 5 { }                               -> counted loop
@@ -82,8 +82,7 @@ func Grammar() *GrammarType {
 			Str("match"),
 			Field("subject", Sym("_expression")),
 			Str("{"),
-			CommaSep1(Sym("match_arm")),
-			Optional(Str(",")), // trailing comma
+			Optional(Seq(CommaSep1(Sym("match_arm")), Optional(Str(",")))),
 			Str("}"),
 		)))
 
@@ -300,10 +299,10 @@ func Grammar() *GrammarType {
 
 		// --- defer! error-capturing defer ---
 		// defer! f.Close()
-		g.Define("_fw_defer_bang", Token(Seq(Str("defer"), Str("!"))))
+		g.Define("defer_bang", Token(Seq(Str("defer"), Str("!"))))
 
 		g.Define("defer_error", Seq(
-			Sym("_fw_defer_bang"),
+			Sym("defer_bang"),
 			Field("expr", Sym("_expression")),
 		))
 
@@ -333,7 +332,7 @@ func Grammar() *GrammarType {
 		g.Define("impl_block", Seq(
 			Str("impl"),
 			Field("type", Choice(Sym("generic_type"), Sym("identifier"))),
-			Alias(Sym("_impl_body"), "block", true),
+			Field("body", Alias(Sym("_impl_body"), "block", true)),
 		))
 
 		// --- unless statement ---
@@ -582,12 +581,12 @@ func Grammar() *GrammarType {
 		// NOTE: uses identifier (not Str("time")) to prevent keyword extraction.
 		// The transpiler validates the identifier text is "time".
 		// Name uses _string_literal to avoid ambiguity (same rationale as log_statement message).
-		g.Define("log_time_block", Seq(
+		g.Define("log_time_block", PrecDynamic(1, Seq(
 			Sym("identifier"),
 			Field("name", Choice(Sym("_string_literal"), Sym("fstring"))),
 			Optional(Repeat1(Seq(Str(","), Sym("log_attr")))),
 			Sym("block"),
-		))
+		)))
 
 		// --- logging: log.config! top-level directive ---
 		// log.config!(level: .info, time: .relative, format: .pretty)
@@ -811,6 +810,8 @@ func Grammar() *GrammarType {
 		// --- Logging feature conflicts ---
 		AddConflict(g, "_statement", "log_statement")
 		AddConflict(g, "log_statement", "log_attr")
+		AddConflict(g, "log_statement", "log_time_block")
+		AddConflict(g, "log_attr", "log_time_block")
 		AddConflict(g, "_statement", "log_with_block")
 		AddConflict(g, "_statement", "log_time_block")
 		AddConflict(g, "_expression", "color_call")
