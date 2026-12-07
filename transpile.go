@@ -174,6 +174,30 @@ func validateTopLevelOnly(root *gotreesitter.Node, lang *gotreesitter.Language, 
 					fmt.Sprintf("%s = %s", strings.Join(names, ", "), sanitizedText(right)),
 				)
 			}
+		case "let_struct_declaration":
+			valueNode := childByField(n, "value")
+			if valueNode != nil {
+				var names []string
+				for i := 0; i < int(n.NamedChildCount()); i++ {
+					child := n.NamedChild(i)
+					if child != nil && n.Type(lang) == "let_struct_declaration" && child.Type(lang) == "let_struct_field" {
+						if alias := childByField(child, "alias"); alias != nil {
+							names = append(names, text(alias))
+						} else if f := childByField(child, "field"); f != nil {
+							names = append(names, text(f))
+						}
+					}
+				}
+				if len(names) > 0 {
+					return formatConcurrentRewrite(
+						names,
+						expressionListTypes(valueNode),
+						fmt.Sprintf("%s = %s", strings.Join(names, ", "), sanitizedText(valueNode)),
+					)
+				}
+			}
+		case "let_slice_declaration":
+			return fmt.Errorf("concurrent block cannot contain slice destructuring declarations.\nMove this let declaration before the concurrent block.")
 		case "var_declaration":
 			return fmt.Errorf("concurrent block cannot contain variable declarations (they would race).\nMove this var declaration before the concurrent block.")
 		case "const_declaration":
@@ -198,7 +222,7 @@ func validateTopLevelOnly(root *gotreesitter.Node, lang *gotreesitter.Language, 
 
 		if state.inConcurrent {
 			switch nodeType {
-			case "let_declaration", "let_multi_declaration", "short_var_declaration", "var_declaration", "const_declaration":
+			case "let_declaration", "let_multi_declaration", "let_struct_declaration", "let_slice_declaration", "short_var_declaration", "var_declaration", "const_declaration":
 				return concurrentDeclError(n)
 			}
 		}
@@ -216,7 +240,7 @@ func validateTopLevelOnly(root *gotreesitter.Node, lang *gotreesitter.Language, 
 
 		nextState := state
 		switch nodeType {
-		case "function_declaration", "method_declaration", "func_literal", "lambda_expression":
+		case "function_declaration", "fn_declaration", "method_declaration", "func_literal", "lambda_expression":
 			nextState.functionDepth++
 		case "concurrent_block":
 			nextState.inConcurrent = true
@@ -285,39 +309,92 @@ func validateTryUsage(root *gotreesitter.Node, lang *gotreesitter.Language, src 
 			return false
 		}
 
-		switch parent.Type(lang) {
-		case "let_declaration", "let_multi_declaration":
-			return parent.ChildByFieldName("value", lang) == n
-		case "expression_statement":
-			// postfix_try (expr?) is allowed as a standalone expression statement
-			return n.Type(lang) == "postfix_try"
-		case "expression_list":
-			site := parent.Parent()
-			if site == nil {
-				return false
-			}
-			switch site.Type(lang) {
-			case "short_var_declaration":
-				right := site.ChildByFieldName("right", lang)
-				return right == parent && right.NamedChildCount() == 1 && right.NamedChild(0) == n
-			case "assignment_statement":
-				right := site.ChildByFieldName("right", lang)
-				if right == nil || right != parent || right.NamedChildCount() != 1 || right.NamedChild(0) != n {
+		// Prefix `try` remains limited to direct assignment RHS sites.
+		if n.Type(lang) != "postfix_try" {
+			switch parent.Type(lang) {
+			case "let_declaration", "let_multi_declaration", "let_struct_declaration", "let_slice_declaration":
+				return parent.ChildByFieldName("value", lang) == n
+			case "expression_list":
+				site := parent.Parent()
+				if site == nil {
 					return false
 				}
-				for i := 0; i < int(site.ChildCount()); i++ {
-					if site.FieldNameForChild(i, lang) == "operator" {
-						return text(site.Child(i)) == "="
+				switch site.Type(lang) {
+				case "short_var_declaration":
+					right := site.ChildByFieldName("right", lang)
+					return right == parent && right.NamedChildCount() == 1 && right.NamedChild(0) == n
+				case "assignment_statement":
+					right := site.ChildByFieldName("right", lang)
+					if right == nil || right != parent || right.NamedChildCount() != 1 || right.NamedChild(0) != n {
+						return false
+					}
+					for i := 0; i < int(site.ChildCount()); i++ {
+						if site.FieldNameForChild(i, lang) == "operator" {
+							return text(site.Child(i)) == "="
+						}
 					}
 				}
 			}
+			return false
+		}
+
+		// Postfix `?` can appear inside general statements/expressions except
+		// lazy/conditional sub-expressions (ternary branches, null_coalesce fallback,
+		// short-circuit &&/|| right-hand side, or error_or fallback) or deferred sites.
+		child := n
+		for cur := parent; cur != nil; cur = cur.Parent() {
+			switch cur.Type(lang) {
+			case "statement_list", "source_file":
+				return true
+			case "fn_declaration", "lambda_expression":
+				if cur.ChildByFieldName("body", lang) == child {
+					return true
+				}
+			case "ternary_expression":
+				if cur.ChildByFieldName("consequence", lang) == child || cur.ChildByFieldName("alternative", lang) == child {
+					return false
+				}
+			case "null_coalesce":
+				if cur.ChildByFieldName("right", lang) == child {
+					return false
+				}
+			case "error_or_expression":
+				if cur.ChildByFieldName("fallback", lang) == child {
+					return false
+				}
+			case "binary_expression":
+				opNode := cur.ChildByFieldName("operator", lang)
+				if opNode != nil && (text(opNode) == "&&" || text(opNode) == "||") && cur.ChildByFieldName("right", lang) == child {
+					return false
+				}
+			case "defer_statement", "go_statement", "defer_error", "select_arm", "until_statement", "match_arm":
+				return false
+			case "for_clause":
+				if cur.ChildByFieldName("condition", lang) == child || cur.ChildByFieldName("update", lang) == child {
+					return false
+				}
+			case "for_statement":
+				if cur.ChildByFieldName("condition", lang) == child {
+					return false
+				}
+			}
+			child = cur
 		}
 		return false
 	}
 
+	scriptAllowsTopLevelTry := isScriptMode(root, lang) && !hasExplicitMainFunc(root, lang, src)
+
+	unwrapParens := func(n *gotreesitter.Node) *gotreesitter.Node {
+		for n != nil && n.Type(lang) == "parenthesized_expression" && n.NamedChildCount() > 0 {
+			n = n.NamedChild(0)
+		}
+		return n
+	}
+
 	validateTryNode := func(n *gotreesitter.Node) error {
 		isPostfix := n.Type(lang) == "postfix_try"
-		expr := n.ChildByFieldName("expr", lang)
+		expr := unwrapParens(n.ChildByFieldName("expr", lang))
 		if expr == nil || expr.Type(lang) != "call_expression" {
 			if isPostfix {
 				return fmt.Errorf("? currently only supports direct call expressions")
@@ -326,7 +403,7 @@ func validateTryUsage(root *gotreesitter.Node, lang *gotreesitter.Language, src 
 		}
 		if !trySiteSupported(n) {
 			if isPostfix {
-				return fmt.Errorf("? is only supported on the right-hand side of let, tuple let, :=, or = assignments, or as a standalone expression statement")
+				return fmt.Errorf("? is not supported inside lazy conditional branches, loops conditions, or deferred statements")
 			}
 			return fmt.Errorf("try is only supported on the right-hand side of let, tuple let, :=, or = assignments")
 		}
@@ -339,7 +416,7 @@ func validateTryUsage(root *gotreesitter.Node, lang *gotreesitter.Language, src 
 				return fmt.Errorf("try is not supported inside lambda expressions")
 			case "concurrent_block", "breaker_block", "fan_out_block":
 				return fmt.Errorf("try is not supported directly inside %s; wrap the call in retry or handle the error explicitly", cur.Type(lang))
-			case "function_declaration", "method_declaration", "func_literal":
+			case "function_declaration", "fn_declaration", "method_declaration", "func_literal":
 				types := resultTypes(cur.ChildByFieldName("result", lang))
 				if len(types) == 0 || types[len(types)-1] != "error" {
 					return fmt.Errorf("try requires the enclosing %s to return a trailing error", cur.Type(lang))
@@ -348,6 +425,9 @@ func validateTryUsage(root *gotreesitter.Node, lang *gotreesitter.Language, src 
 			}
 		}
 
+		if scriptAllowsTopLevelTry {
+			return nil
+		}
 		return fmt.Errorf("try must appear inside an error-returning function, method, func literal, or retry block")
 	}
 
@@ -430,6 +510,7 @@ var gapCheckOpaqueNodeTypes = map[string]bool{
 	"defer_error":         true,
 	"null_coalesce":       true,
 	"lambda_expression":   true,
+	"fn_declaration":      true,
 	"range_expression":    true,
 	"pipeline_expression": true,
 }
@@ -575,10 +656,16 @@ func TranspileWithOptions(source []byte, opts TranspileOptions) (string, []Warni
 	if root.HasError() {
 		return "", nil, newParseErrorsError(root, lang, source, errSourceLabel)
 	}
+	if err := validateShebang(root, lang, source, errSourceLabel); err != nil {
+		return "", nil, err
+	}
 	if err := validatePackageClausePresent(root, lang, source, errSourceLabel); err != nil {
 		return "", nil, err
 	}
 	if err := validateTopLevelDeclarationsOnly(root, lang, source, errSourceLabel); err != nil {
+		return "", nil, err
+	}
+	if err := validateFnDeclarations(root, lang, source, errSourceLabel); err != nil {
 		return "", nil, err
 	}
 	if err := validateImplBodies(root, lang, source, errSourceLabel); err != nil {
@@ -597,9 +684,17 @@ func TranspileWithOptions(source []byte, opts TranspileOptions) (string, []Warni
 		return "", nil, err
 	}
 
+	var scriptExtraImports []string
+	if isScriptMode(root, lang) {
+		scriptExtraImports = detectScriptStdlibImports(root, lang, source)
+	}
+
 	var env *TypeEnv
 	if collected, collectErr := collectTypes(source); collectErr == nil {
 		_ = collected.LoadCollectedImports(findModuleDir(opts.SourceFile))
+		if len(scriptExtraImports) > 0 {
+			_ = collected.LoadImports(scriptExtraImports, findModuleDir(opts.SourceFile))
+		}
 		env = collected
 	}
 	if err := validateNoUnparsedText(root, lang, source, errSourceLabel); err != nil {
@@ -621,7 +716,16 @@ func TranspileWithOptions(source []byte, opts TranspileOptions) (string, []Warni
 		inferCtx = NewInferenceContext()
 		env.InferCtx = inferCtx
 	}
-	t := &fwTranspiler{src: source, lang: lang, sourceFile: sourceLabel, typeEnv: env, inferCtx: inferCtx, lintRan: opts.LintRan}
+	t := &fwTranspiler{
+		src:          source,
+		lang:         lang,
+		sourceFile:   sourceLabel,
+		typeEnv:      env,
+		inferCtx:     inferCtx,
+		lintRan:      opts.LintRan,
+		extraImports: scriptExtraImports,
+	}
+	t.collectFnSignatures(root)
 
 	result := t.emit(root)
 
@@ -646,43 +750,51 @@ func TranspileWithOptions(source []byte, opts TranspileOptions) (string, []Warni
 }
 
 type fwTranspiler struct {
-	src              []byte
-	lang             *gotreesitter.Language
-	sourceFile       string // original .fw filename for //line directives
-	typeEnv          *TypeEnv
-	inferCtx         *InferenceContext
-	warnings         []Warning
-	transpileErrors  []error
-	needsReflect     bool
-	needsFmt         bool
-	needsJSON        bool
-	needsResultType  bool
-	needsOptionType  bool
-	needsUnsafe      bool
-	needsRuntime     bool
-	needsOS          bool
-	needsSyscall     bool
-	needsSync        bool
-	needsTime        bool
-	needsBreaker     bool
-	needsThrottle    bool
-	needsFanIn       bool
-	needsUnsafeCast  bool
-	needsSlog        bool   // log/slog import
-	needsContext     bool   // context import (for slog.Log with trace level)
-	needsLogHelper   bool   // pretty-print handler + init (defines _fwLevelTrace const)
-	needsColorHelper bool   // fwcolor() helper
-	needsTimeBlock   bool   // tree-drawing prefix helper
-	needsFlagHelper  bool   // auto-injected -v/--quiet flags
-	logConfigLevel   string // from log.config! directive
-	logConfigFormat  string // from log.config! directive
-	logConfigTime    string // from log.config! directive
-	timeBlockCounter int    // unique var names for time blocks
-	lintRan          bool   // true if lint already ran; skip duplicate checks
-	implReceiver     string // non-empty when inside an impl block
-	lastPipeValue    string // set by emitPipeline for selector reconstruction
-	tryTargets       []tryTarget
-	tryCounter       int
+	src                 []byte
+	lang                *gotreesitter.Language
+	sourceFile          string // original .fw filename for //line directives
+	typeEnv             *TypeEnv
+	inferCtx            *InferenceContext
+	warnings            []Warning
+	transpileErrors     []error
+	needsReflect        bool
+	needsFmt            bool
+	needsJSON           bool
+	needsResultType     bool
+	needsOptionType     bool
+	needsUnsafe         bool
+	needsRuntime        bool
+	needsOS             bool
+	needsSyscall        bool
+	needsSync           bool
+	needsTime           bool
+	needsBreaker        bool
+	needsThrottle       bool
+	needsFanIn          bool
+	needsUnsafeCast     bool
+	needsStrings        bool
+	needsSlices         bool
+	needsContainsHelper bool
+	needsSlog           bool   // log/slog import
+	needsContext        bool   // context import (for slog.Log with trace level)
+	needsLogHelper      bool   // pretty-print handler + init (defines _fwLevelTrace const)
+	needsColorHelper    bool   // fwcolor() helper
+	needsTimeBlock      bool   // tree-drawing prefix helper
+	needsFlagHelper     bool   // auto-injected -v/--quiet flags
+	logConfigLevel      string // from log.config! directive
+	logConfigFormat     string // from log.config! directive
+	logConfigTime       string // from log.config! directive
+	timeBlockCounter    int    // unique var names for time blocks
+	lintRan             bool   // true if lint already ran; skip duplicate checks
+	implReceiver        string // non-empty when inside an impl block
+	lastPipeValue       string // set by emitPipeline for selector reconstruction
+	tryTargets          []tryTarget
+	tryCounter          int
+	tempCounter         int
+	hoistTryStack       [][]string
+	fnSignatures        map[string]fwFnSig
+	expectedType        Type
+	extraImports        []string
 }
 
 type tryTargetKind int
@@ -961,6 +1073,19 @@ func (t *fwTranspiler) rangeValueType(iterable *gotreesitter.Node) Type {
 	return nil
 }
 
+func (t *fwTranspiler) rangeKeyType(iterable *gotreesitter.Node) Type {
+	if t.typeEnv == nil || iterable == nil {
+		return Primitive("int")
+	}
+	if t.nodeType(iterable) == "range_expression" {
+		return Primitive("int")
+	}
+	if mt, ok := t.resolvedType(iterable).(*MapType); ok && mt.Key != nil {
+		return mt.Key
+	}
+	return Primitive("int")
+}
+
 func (t *fwTranspiler) emitCallableScoped(n *gotreesitter.Node) string {
 	return t.withTypeScope(func() {
 		t.registerParameterList(t.childByField(n, "receiver"))
@@ -1012,8 +1137,14 @@ func (t *fwTranspiler) resultTypes(resultNode *gotreesitter.Node) []string {
 	if resultNode == nil {
 		return nil
 	}
+	normType := func(s string) string {
+		if t.implReceiver != "" {
+			return substituteSelfType(s, t.implReceiver)
+		}
+		return s
+	}
 	if t.nodeType(resultNode) != "parameter_list" {
-		return []string{t.text(resultNode)}
+		return []string{normType(t.text(resultNode))}
 	}
 
 	var types []string
@@ -1037,7 +1168,7 @@ func (t *fwTranspiler) resultTypes(resultNode *gotreesitter.Node) []string {
 			nameCount = 1
 		}
 
-		typ := t.text(typeNode)
+		typ := normType(t.text(typeNode))
 		for range nameCount {
 			types = append(types, typ)
 		}
@@ -1151,12 +1282,30 @@ func (t *fwTranspiler) emitCallableWithTryTarget(n *gotreesitter.Node) string {
 
 func (t *fwTranspiler) emit(n *gotreesitter.Node) string {
 	switch t.nodeType(n) {
+	case "source_file":
+		return t.emitSourceFile(n)
+	case "shebang":
+		return ""
+	case "statement_list":
+		return t.emitStatementList(n)
 	case "enum_declaration":
 		return t.emitEnum(n)
 	case "let_declaration":
 		return t.emitLet(n)
 	case "let_multi_declaration":
 		return t.emitLetMulti(n)
+	case "let_struct_declaration":
+		return t.emitLetStruct(n)
+	case "let_slice_declaration":
+		return t.emitLetSlice(n)
+	case "list_literal":
+		return t.emitListLiteral(n)
+	case "map_literal":
+		return t.emitMapLiteral(n)
+	case "in_expression":
+		return t.emitInExpression(n)
+	case "error_or_expression":
+		return t.emitErrorOr(n)
 	case "ternary_expression":
 		return t.emitTernary(n)
 	case "match_expression":
@@ -1173,6 +1322,8 @@ func (t *fwTranspiler) emit(n *gotreesitter.Node) string {
 		return t.emitLambda(n)
 	case "call_expression":
 		return t.emitCall(n)
+	case "fn_declaration":
+		return t.emitFnDecl(n)
 	case "method_declaration":
 		return t.emitMethodDecl(n)
 	case "func_literal":
@@ -1209,6 +1360,8 @@ func (t *fwTranspiler) emit(n *gotreesitter.Node) string {
 		return t.emitFunctionDecl(n)
 	case "var_declaration":
 		return t.emitVarDecl(n)
+	case "return_statement":
+		return t.emitReturn(n)
 	case "const_declaration":
 		return t.emitConstDecl(n)
 	case "short_var_declaration":
@@ -1377,8 +1530,10 @@ func (t *fwTranspiler) emitEnum(n *gotreesitter.Node) string {
 }
 
 // let x = 1 -> x := 1
+// let x: Type = 1 -> var x Type = 1
 func (t *fwTranspiler) emitLet(n *gotreesitter.Node) string {
 	nameNode := t.childByField(n, "name")
+	typeNode := t.childByField(n, "type_annotation")
 	value := t.childByField(n, "value")
 	if nameNode == nil || value == nil {
 		return t.text(n)
@@ -1386,14 +1541,50 @@ func (t *fwTranspiler) emitLet(n *gotreesitter.Node) string {
 	name := t.text(nameNode)
 	isMut := t.childByField(n, "mutable") != nil
 
+	var explicitType Type
+	if typeNode != nil && t.typeEnv != nil {
+		explicitType = t.resolvedTypeExpr(typeNode)
+	}
+
+	prevExpected := t.expectedType
+	if explicitType != nil {
+		t.expectedType = explicitType
+	} else {
+		t.expectedType = nil
+	}
+	defer func() { t.expectedType = prevExpected }()
+
 	if t.nodeType(value) == "error_propagation" || t.nodeType(value) == "postfix_try" {
+		if typeNode != nil {
+			expr := t.childByField(value, "expr")
+			if expr != nil {
+				errName := t.nextTryErrName()
+				callText := t.emit(expr)
+				var b strings.Builder
+				fmt.Fprintf(&b, "var %s %s\n", name, t.text(typeNode))
+				fmt.Fprintf(&b, "var %s error\n", errName)
+				fmt.Fprintf(&b, "%s, %s = %s\n", name, errName, callText)
+				fmt.Fprintf(&b, "if %s != nil {\n\t%s\n}", errName, t.tryReturnStatement(errName))
+				t.registerLetBinding(name, explicitType, isMut)
+				return b.String()
+			}
+		}
 		out := t.emitTryAssignment([]string{name}, ":=", value)
 		t.registerLetBinding(name, t.resolvedType(n), isMut)
 		return out
 	}
-	out := fmt.Sprintf("%s := %s", name, t.emit(value))
+
+	valOut := t.emit(value)
+	if typeNode != nil {
+		regType := explicitType
+		if regType == nil {
+			regType = t.resolvedType(n)
+		}
+		t.registerLetBinding(name, regType, isMut)
+		return fmt.Sprintf("var %s %s = %s", name, t.text(typeNode), valOut)
+	}
 	t.registerLetBinding(name, t.resolvedType(n), isMut)
-	return out
+	return fmt.Sprintf("%s := %s", name, valOut)
 }
 
 // let (a, b) = f() -> a, b := f()
@@ -1458,14 +1649,16 @@ func (t *fwTranspiler) isExpressionPosition(n *gotreesitter.Node) bool {
 		return false
 	}
 	switch t.nodeType(parent) {
-	case "let_declaration", "let_multi_declaration":
+	case "let_declaration", "let_multi_declaration", "let_struct_declaration", "let_slice_declaration":
 		return t.childByField(parent, "value") == n
-	case "short_var_declaration":
+	case "short_var_declaration", "return_statement", "call_expression",
+		"argument_list", "named_argument", "list_literal", "map_literal_entry",
+		"match_arm", "ternary_expression", "null_coalesce":
 		return true
-	case "return_statement":
-		return true
-	case "call_expression":
-		return true
+	case "error_or_expression":
+		return t.childByField(parent, "fallback") == n
+	case "error_or_handler", "lambda_expression", "fn_declaration":
+		return t.childByField(parent, "body") == n
 	case "expression_list":
 		gp := parent.Parent()
 		if gp != nil {
@@ -1736,92 +1929,12 @@ func (t *fwTranspiler) emitBlockWithoutLast(block *gotreesitter.Node) string {
 	var b strings.Builder
 	for i := 0; i < nc-1; i++ {
 		c := stmtList.NamedChild(i)
-		b.WriteString(t.emit(c))
+		stmtOut := t.withStatementHoist(func() string {
+			return t.emit(c)
+		})
+		b.WriteString(stmtOut)
 		b.WriteString("; ")
 	}
-	return b.String()
-}
-
-// match val { 1 => "one", 2 => "two" }
-// -> func() interface{} { switch val { case 1: return "one"; case 2: return "two" } }()
-func (t *fwTranspiler) emitMatch(n *gotreesitter.Node) string {
-	subject := t.childByField(n, "subject")
-	if subject == nil {
-		return t.text(n)
-	}
-
-	// Typed path: resolve and unify all arm body types
-	returnType := "interface{}"
-	if t.typeEnv != nil {
-		var armTypes []Type
-		allResolved := true
-		for i := 0; i < int(n.NamedChildCount()); i++ {
-			c := n.NamedChild(i)
-			if t.nodeType(c) == "match_arm" {
-				body := t.childByField(c, "body")
-				if body != nil {
-					bt, err := t.typeEnv.Resolve(body, t.lang, t.src)
-					if err != nil {
-						allResolved = false
-						break
-					}
-					armTypes = append(armTypes, bt)
-				}
-			}
-		}
-		if allResolved && len(armTypes) > 0 {
-			unified := armTypes[0]
-			for _, at := range armTypes[1:] {
-				u, uerr := UnifyWithContext(t.inferCtx, unified, at)
-				if uerr != nil {
-					unified = nil
-					break
-				}
-				unified = u
-			}
-			if unified != nil {
-				if u, ok := unified.(*UntypedConstType); ok {
-					unified = u.Default()
-				}
-				returnType = unified.String()
-			}
-		}
-	}
-
-	var b strings.Builder
-	hasArm := false
-	fmt.Fprintf(&b, "func() %s { switch %s {\n", returnType, t.emit(subject))
-
-	for i := 0; i < int(n.NamedChildCount()); i++ {
-		c := n.NamedChild(i)
-		if t.nodeType(c) == "match_arm" {
-			pattern := t.childByField(c, "pattern")
-			guard := t.childByField(c, "guard")
-			body := t.childByField(c, "body")
-			if pattern != nil && body != nil {
-				hasArm = true
-				if guard != nil {
-					// match x { n if n > 0 => "positive" }
-					// -> case n: if n > 0 { return "positive" }
-					fmt.Fprintf(&b, "case %s:\n\tif %s {\n\t\treturn %s\n\t}\n",
-						t.emit(pattern), t.emit(guard), t.emit(body))
-				} else {
-					fmt.Fprintf(&b, "case %s:\n\treturn %s\n", t.emit(pattern), t.emit(body))
-				}
-			}
-		}
-	}
-
-	if !hasArm {
-		loc := newParseErrorLocation(t.src, n.StartPoint(), "match expression requires at least one arm")
-		t.transpileErrors = append(t.transpileErrors, fmt.Errorf("%s", loc.format(t.sourceFile)))
-		return ""
-	}
-
-	b.WriteString("default:\n\tpanic(fmt.Sprintf(\"non-exhaustive match: no arm matched value %v\", ")
-	b.WriteString(t.emit(subject))
-	b.WriteString("))\n}\n}()")
-	t.needsFmt = true
 	return b.String()
 }
 
@@ -1851,8 +1964,13 @@ func (t *fwTranspiler) emitNullCoalesce(n *gotreesitter.Node) string {
 			zeroExpr, zerr := ZeroExpr(resolvedType)
 			if zerr == nil {
 				l := t.emit(left)
-				return fmt.Sprintf("func() %s { if %s != %s { return %s }; return %s }()",
-					resolvedType.String(), l, zeroExpr, l, t.emit(right))
+				r := t.emit(right)
+				if t.nodeType(left) == "identifier" {
+					return fmt.Sprintf("func() %s { if %s != %s { return %s }; return %s }()",
+						resolvedType.String(), l, zeroExpr, l, r)
+				}
+				return fmt.Sprintf("func() %s { _v := %s; if _v != %s { return _v }; return %s }()",
+					resolvedType.String(), l, zeroExpr, r)
 			}
 		}
 	}
@@ -1863,10 +1981,11 @@ func (t *fwTranspiler) emitNullCoalesce(n *gotreesitter.Node) string {
 	warn := t.addWarning(n, fmt.Sprintf("type of '%s' unresolved for ?? - using reflection fallback; add type annotations to avoid this", t.warningExprText(left)))
 	return fmt.Sprintf(`func() interface{} {
 		// fw:warn: %s
-		_v := reflect.ValueOf(%s)
-		if _v.IsValid() && !_v.IsZero() { return %s }
+		_val := %s
+		_v := reflect.ValueOf(_val)
+		if _v.IsValid() && !_v.IsZero() { return _val }
 		return %s
-	}()`, warn, l, l, t.emit(right))
+	}()`, warn, l, t.emit(right))
 }
 
 // try lowering is handled at the statement site after validation.
@@ -1874,10 +1993,15 @@ func (t *fwTranspiler) emitErrorProp(n *gotreesitter.Node) string {
 	return t.text(n)
 }
 
-// emitPostfixTry handles standalone postfix_try (expr?) when it appears as a bare
-// expression statement rather than inside a let/assignment. It generates a temporary
-// to capture the value and error, then checks and propagates the error.
+// emitPostfixTry handles postfix_try (expr?) both when used as a standalone
+// expression statement and when embedded inside arbitrary statement expressions.
 func (t *fwTranspiler) emitPostfixTry(n *gotreesitter.Node) string {
+	parent := n.Parent()
+	isStandalone := parent != nil && t.nodeType(parent) == "expression_statement"
+	if !isStandalone && len(t.hoistTryStack) > 0 {
+		return t.tryHoistPostfix(n)
+	}
+
 	expr := t.childByField(n, "expr")
 	if expr == nil {
 		return t.text(n)
@@ -1885,15 +2009,26 @@ func (t *fwTranspiler) emitPostfixTry(n *gotreesitter.Node) string {
 
 	errName := t.nextTryErrName()
 	callText := t.emit(expr)
-	var b strings.Builder
-	fmt.Fprintf(&b, "_fwVal, %s := %s\n", errName, callText)
-	fmt.Fprintf(&b, "if %s != nil {\n\t%s\n}\n", errName, t.tryReturnStatement(errName))
-	b.WriteString("_ = _fwVal")
-	return b.String()
-}
+	exprType := t.resolvedType(expr)
 
-func (t *fwTranspiler) emitCall(n *gotreesitter.Node) string {
-	return t.emitDefault(n)
+	var b strings.Builder
+	if isErrorType(exprType) {
+		fmt.Fprintf(&b, "if %s := %s; %s != nil {\n\t%s\n}", errName, callText, errName, t.tryReturnStatement(errName))
+		return b.String()
+	}
+	if tup, ok := exprType.(*TupleType); ok && len(tup.Elems) >= 2 {
+		blanks := make([]string, len(tup.Elems)-1)
+		for i := range blanks {
+			blanks[i] = "_"
+		}
+		fmt.Fprintf(&b, "%s, %s := %s\n", strings.Join(blanks, ", "), errName, callText)
+		fmt.Fprintf(&b, "if %s != nil {\n\t%s\n}", errName, t.tryReturnStatement(errName))
+		return b.String()
+	}
+
+	fmt.Fprintf(&b, "_, %s := %s\n", errName, callText)
+	fmt.Fprintf(&b, "if %s != nil {\n\t%s\n}", errName, t.tryReturnStatement(errName))
+	return b.String()
 }
 
 // obj?.field -> nil-safe field access
@@ -1923,8 +2058,12 @@ func (t *fwTranspiler) emitSafeNav(n *gotreesitter.Node) string {
 					if zerr != nil {
 						zeroExpr = fmt.Sprintf("*new(%s)", fieldType.String())
 					}
-					return fmt.Sprintf("func() %s { if %s == nil { return %s }; return %s.%s }()",
-						fieldType.String(), o, zeroExpr, o, fieldName)
+					if t.nodeType(obj) == "identifier" {
+						return fmt.Sprintf("func() %s { if %s == nil { return %s }; return %s.%s }()",
+							fieldType.String(), o, zeroExpr, o, fieldName)
+					}
+					return fmt.Sprintf("func() %s { _v := %s; if _v == nil { return %s }; return _v.%s }()",
+						fieldType.String(), o, zeroExpr, fieldName)
 				}
 				// Non-pointer struct: direct access, no nil check needed
 				return fmt.Sprintf("%s.%s", o, fieldName)
@@ -2088,6 +2227,52 @@ func (t *fwTranspiler) emitLambda(n *gotreesitter.Node) string {
 			return b.String()
 		}
 
+		// Try to infer unary lambda type from an enclosing pipeline (`val |> fn(x) ...`).
+		if pipeFT := t.inferLambdaTypeFromPipelineContext(n, paramNames, body); pipeFT != nil {
+			var b strings.Builder
+			b.WriteString("func(")
+			for i, p := range paramNames {
+				if i > 0 {
+					b.WriteString(", ")
+				}
+				if i < len(pipeFT.Params) {
+					t.registerBinding(p, pipeFT.Params[i])
+					fmt.Fprintf(&b, "%s %s", p, pipeFT.Params[i].String())
+				} else {
+					fmt.Fprintf(&b, "%s interface{}", p)
+				}
+			}
+			b.WriteString(")")
+			if len(pipeFT.Results) > 0 && pipeFT.Results[0] != nil {
+				fmt.Fprintf(&b, " %s ", pipeFT.Results[0].String())
+			} else {
+				b.WriteString(" interface{} ")
+			}
+			bodyText := t.emit(body)
+			if t.nodeType(body) == "block" {
+				b.WriteString(bodyText)
+			} else {
+				fmt.Fprintf(&b, "{ return %s }", bodyText)
+			}
+			return b.String()
+		}
+
+		// For 0-arg lambdas (`fn() 42`) or explicit `-> retType`, infer return type when resolvable.
+		retStr := "interface{}"
+		if retType := t.childByField(n, "return_type"); retType != nil {
+			retStr = t.text(retType)
+		} else if len(paramNames) == 0 && t.typeEnv != nil && t.nodeType(body) != "block" {
+			if rt, err := t.typeEnv.Resolve(body, t.lang, t.src); err == nil {
+				if t.inferCtx != nil {
+					rt = t.inferCtx.Apply(rt)
+				}
+				rt = t.normalizeBindingType(rt)
+				if rt != nil {
+					retStr = rt.String()
+				}
+			}
+		}
+
 		// Build Go func literal with interface{} params
 		var b strings.Builder
 		b.WriteString("func(")
@@ -2097,7 +2282,7 @@ func (t *fwTranspiler) emitLambda(n *gotreesitter.Node) string {
 			}
 			fmt.Fprintf(&b, "%s interface{}", p)
 		}
-		b.WriteString(") interface{} ")
+		fmt.Fprintf(&b, ") %s ", retStr)
 
 		bodyText := t.emit(body)
 		if t.nodeType(body) == "block" {
@@ -2108,6 +2293,49 @@ func (t *fwTranspiler) emitLambda(n *gotreesitter.Node) string {
 
 		return b.String()
 	})
+}
+
+func (t *fwTranspiler) inferLambdaTypeFromPipelineContext(lambdaNode *gotreesitter.Node, paramNames []string, body *gotreesitter.Node) *FuncType {
+	if t.typeEnv == nil || len(paramNames) != 1 {
+		return nil
+	}
+	pipe := lambdaNode.Parent()
+	if pipe == nil || t.nodeType(pipe) != "pipeline_expression" {
+		return nil
+	}
+	if t.childByField(pipe, "right") != lambdaNode {
+		return nil
+	}
+	left := t.childByField(pipe, "left")
+	if left == nil {
+		return nil
+	}
+	leftType := t.resolvedType(left)
+	if leftType == nil {
+		return nil
+	}
+
+	var retType Type
+	if rtNode := t.childByField(lambdaNode, "return_type"); rtNode != nil {
+		retType = t.resolvedTypeExpr(rtNode)
+	} else {
+		t.typeEnv.PushScope()
+		t.registerBinding(paramNames[0], leftType)
+		if t.nodeType(body) == "block" {
+			if bt, err := t.typeEnv.resolveBlockValueType(body, t.lang, t.src); err == nil {
+				retType = t.normalizeBindingType(bt)
+			}
+		} else if bt, err := t.typeEnv.Resolve(body, t.lang, t.src); err == nil {
+			retType = t.normalizeBindingType(bt)
+		}
+		t.typeEnv.PopScope()
+	}
+
+	var results []Type
+	if retType != nil {
+		results = []Type{retType}
+	}
+	return &FuncType{Params: []Type{leftType}, Results: results}
 }
 
 // inferLambdaTypeFromCallContext checks if a lambda node is an argument to a function
@@ -2454,23 +2682,16 @@ func (t *fwTranspiler) emitForIn(n *gotreesitter.Node) string {
 		t.registerBinding(varName, t.rangeValueType(iterable))
 	})
 
-	// Check if iterable is a range_expression (0..10)
+	// Check if iterable is a range_expression (0..10 or 0..=10)
 	if t.nodeType(iterable) == "range_expression" {
 		start := t.childByField(iterable, "start")
 		end := t.childByField(iterable, "end")
 		if start != nil && end != nil {
 			if block != "" {
-				// A C-style counting loop needs to read and increment its
-				// induction variable ("i < end", "i++"), which Go's blank
-				// identifier can't do (`_` is write-only) — unlike a
-				// range-for's `for _, v := range x`, where `_` is fine.
-				// `for _ in 0..3` is a reasonable way to write "repeat 3
-				// times, I don't care about the value", so substitute a
-				// synthetic counter name rather than reject it; nothing in
-				// the body can reference "_" as this loop's value anyway.
 				loopVar := loopCounterVarName(varName)
-				return fmt.Sprintf("for %s := %s; %s < %s; %s++ %s",
-					loopVar, t.emit(start), loopVar, t.emit(end), loopVar, block)
+				op := rangeUpperOp(iterable, t.lang, t.src)
+				return fmt.Sprintf("for %s := %s; %s %s %s; %s++ %s",
+					loopVar, t.emit(start), loopVar, op, t.emit(end), loopVar, block)
 			}
 		}
 	}
@@ -2500,12 +2721,31 @@ func (t *fwTranspiler) emitForInIndex(n *gotreesitter.Node) string {
 		return t.text(n)
 	}
 
-	block := t.emitScopedNode(t.findBlockNode(n), func() {
-		t.registerBinding(t.text(indexNode), Primitive("int"))
-		t.registerBinding(t.text(varNode), t.rangeValueType(iterable))
+	idxName := t.text(indexNode)
+	varName := t.text(varNode)
+	blockNode := t.findBlockNode(n)
+	block := t.emitScopedNode(blockNode, func() {
+		t.registerBinding(idxName, t.rangeKeyType(iterable))
+		t.registerBinding(varName, t.rangeValueType(iterable))
 	})
+
+	if t.nodeType(iterable) == "range_expression" {
+		start := t.childByField(iterable, "start")
+		end := t.childByField(iterable, "end")
+		if start != nil && end != nil && block != "" {
+			loopVar := loopCounterVarName(varName)
+			op := rangeUpperOp(iterable, t.lang, t.src)
+			if idxName == "_" {
+				return fmt.Sprintf("for %s := %s; %s %s %s; %s++ %s",
+					loopVar, t.emit(start), loopVar, op, t.emit(end), loopVar, block)
+			}
+			return fmt.Sprintf("for %s, %s := 0, %s; %s %s %s; %s, %s = %s+1, %s+1 %s",
+				idxName, loopVar, t.emit(start), loopVar, op, t.emit(end), idxName, loopVar, idxName, loopVar, block)
+		}
+	}
+
 	return fmt.Sprintf("for %s, %s := range %s %s",
-		t.text(indexNode), t.text(varNode), t.emit(iterable), block)
+		idxName, varName, t.emit(iterable), block)
 }
 
 // findBlockNode finds the first block child node.
@@ -2533,51 +2773,6 @@ func (t *fwTranspiler) channelElemType(n *gotreesitter.Node) Type {
 		return ch.Elem
 	}
 	return nil
-}
-
-// f"hello {name}" -> fmt.Sprintf("hello %v", name)
-// emitFString handles f"hello {name}" -> fmt.Sprintf("hello %v", name)
-// The fstring node is a single token matching f"...", so we parse the text directly.
-func (t *fwTranspiler) emitFString(n *gotreesitter.Node) string {
-	raw := t.text(n) // e.g. f"hello {name}"
-	if len(raw) < 3 || raw[0] != 'f' || raw[1] != '"' {
-		return raw
-	}
-	inner := raw[2 : len(raw)-1] // strip f" and trailing "
-
-	t.needsFmt = true
-
-	var format strings.Builder
-	var args []string
-	i := 0
-	for i < len(inner) {
-		if inner[i] == '{' {
-			// Find matching }
-			j := i + 1
-			depth := 1
-			for j < len(inner) && depth > 0 {
-				if inner[j] == '{' {
-					depth++
-				} else if inner[j] == '}' {
-					depth--
-				}
-				j++
-			}
-			expr := inner[i+1 : j-1]
-			format.WriteString("%v")
-			args = append(args, expr)
-			i = j
-		} else {
-			format.WriteByte(inner[i])
-			i++
-		}
-	}
-
-	if len(args) == 0 {
-		return `"` + inner + `"` // no interpolation, return as regular string
-	}
-
-	return fmt.Sprintf("fmt.Sprintf(\"%s\", %s)", format.String(), strings.Join(args, ", "))
 }
 
 // guard cond else { return err } -> if !(cond) { return err }
@@ -2656,8 +2851,10 @@ func (t *fwTranspiler) emitRepeat(n *gotreesitter.Node) string {
 }
 
 // [x*2 for x in items if x > 0] -> IIFE with range + filter
+// [f"{i}:{v}" for i, v in items if i > 0] -> indexed comprehension
 func (t *fwTranspiler) emitListComprehension(n *gotreesitter.Node) string {
 	expr := t.childByField(n, "expr")
+	indexNode := t.childByField(n, "index")
 	varNode := t.childByField(n, "var")
 	iterable := t.childByField(n, "iterable")
 	filter := t.childByField(n, "filter")
@@ -2665,100 +2862,97 @@ func (t *fwTranspiler) emitListComprehension(n *gotreesitter.Node) string {
 		return t.text(n)
 	}
 
-	// Range iterables (0..10) desugar to a C-style counting loop, same as
-	// emitForIn does for `for i in 0..10`. They never resolve to a
-	// SliceType, so handle them before the general typed-slice path below.
 	isRange := t.nodeType(iterable) == "range_expression"
+	varName := t.text(varNode)
+	indexName := ""
+	if indexNode != nil {
+		indexName = t.text(indexNode)
+	}
 
-	// Typed path: resolve iterable element type and expression type
 	elemTypeStr := "interface{}"
-	var elemType Type
+	var elemType, indexType Type
 	if isRange {
-		elemType = t.rangeValueType(iterable)
-		if elemType != nil {
-			t.typeEnv.PushScope()
-			t.typeEnv.RegisterVar(t.text(varNode), elemType)
-			exprType, exprErr := t.typeEnv.Resolve(expr, t.lang, t.src)
-			t.typeEnv.PopScope()
-			if exprErr == nil {
-				if t.inferCtx != nil {
-					exprType = t.inferCtx.Apply(exprType)
-				}
-				exprType = t.normalizeBindingType(exprType)
-				if exprType != nil {
-					elemTypeStr = exprType.String()
-				}
-			}
-		}
+		elemType = Primitive("int")
+		indexType = Primitive("int")
 	} else if t.typeEnv != nil {
 		iterType, err := t.typeEnv.Resolve(iterable, t.lang, t.src)
 		if err == nil {
-			// Apply inference context substitutions to resolve TypeVars
 			if t.inferCtx != nil {
 				iterType = t.inferCtx.Apply(iterType)
 			}
-			if sliceType, ok := iterType.(*SliceType); ok {
-				elemType = sliceType.Elem
-				// Register the loop variable's type in a temporary scope
-				t.typeEnv.PushScope()
-				t.typeEnv.RegisterVar(t.text(varNode), elemType)
-				exprType, exprErr := t.typeEnv.Resolve(expr, t.lang, t.src)
-				t.typeEnv.PopScope()
-				if exprErr == nil {
-					if t.inferCtx != nil {
-						exprType = t.inferCtx.Apply(exprType)
-					}
-					exprType = t.normalizeBindingType(exprType)
-					if exprType != nil {
-						elemTypeStr = exprType.String()
-					}
+			switch it := iterType.(type) {
+			case *SliceType:
+				elemType = it.Elem
+				indexType = Primitive("int")
+			case *MapType:
+				elemType = it.Value
+				indexType = it.Key
+			case Primitive:
+				if it == Primitive("string") {
+					elemType = Primitive("rune")
+					indexType = Primitive("int")
 				}
 			}
 		}
 	}
 
-	varName := t.text(varNode)
-	filterText := ""
-	exprText := ""
-	if elemType != nil {
-		if filter != nil {
-			filterText = t.withTypeScope(func() {
-				t.registerBinding(varName, elemType)
-			}, func() string {
-				return t.emit(filter)
-			})
+	registerCompVars := func() {
+		if indexName != "" && indexName != "_" && indexType != nil {
+			t.registerBinding(indexName, indexType)
 		}
-		exprText = t.withTypeScope(func() {
+		if elemType != nil {
 			t.registerBinding(varName, elemType)
-		}, func() string {
-			return t.emit(expr)
-		})
-	} else {
-		if filter != nil {
-			filterText = t.emit(filter)
 		}
-		exprText = t.emit(expr)
 	}
-	// NOTE: don't compute a default "range %s" loopHeader up front and
-	// conditionally overwrite it for the range_expression case — t.emit on
-	// a range_expression (emitRange) records a transpileError as a side
-	// effect when the range isn't consumed by its caller (see emitRange's
-	// doc comment), so calling it here "just in case" would wrongly flag
-	// every range-based comprehension even though the result is discarded.
+
+	if t.typeEnv != nil && (elemType != nil || indexType != nil) {
+		t.typeEnv.PushScope()
+		registerCompVars()
+		exprType, exprErr := t.typeEnv.Resolve(expr, t.lang, t.src)
+		t.typeEnv.PopScope()
+		if exprErr == nil {
+			if t.inferCtx != nil {
+				exprType = t.inferCtx.Apply(exprType)
+			}
+			exprType = t.normalizeBindingType(exprType)
+			if exprType != nil {
+				elemTypeStr = exprType.String()
+			}
+		}
+	}
+
+	filterText := ""
+	if filter != nil {
+		filterText = t.withTypeScope(registerCompVars, func() string {
+			return t.emit(filter)
+		})
+	}
+	exprText := t.withTypeScope(registerCompVars, func() string {
+		return t.emit(expr)
+	})
+
 	var loopHeader string
 	if isRange {
 		start := t.childByField(iterable, "start")
 		end := t.childByField(iterable, "end")
 		if start != nil && end != nil {
-			// See loopCounterVarName's doc comment: "_" can't be the
-			// induction variable of a C-style counting loop.
 			loopVar := loopCounterVarName(varName)
-			loopHeader = fmt.Sprintf("for %s := %s; %s < %s; %s++ {",
-				loopVar, t.emit(start), loopVar, t.emit(end), loopVar)
+			op := rangeUpperOp(iterable, t.lang, t.src)
+			if indexName != "" && indexName != "_" {
+				loopHeader = fmt.Sprintf("for %s, %s := 0, %s; %s %s %s; %s, %s = %s+1, %s+1 {",
+					indexName, loopVar, t.emit(start), loopVar, op, t.emit(end), indexName, loopVar, indexName, loopVar)
+			} else {
+				loopHeader = fmt.Sprintf("for %s := %s; %s %s %s; %s++ {",
+					loopVar, t.emit(start), loopVar, op, t.emit(end), loopVar)
+			}
 		}
 	}
 	if loopHeader == "" {
-		loopHeader = fmt.Sprintf("for _, %s := range %s {", varName, t.emit(iterable))
+		lhsIdx := "_"
+		if indexName != "" {
+			lhsIdx = indexName
+		}
+		loopHeader = fmt.Sprintf("for %s, %s := range %s {", lhsIdx, varName, t.emit(iterable))
 	}
 
 	var b strings.Builder

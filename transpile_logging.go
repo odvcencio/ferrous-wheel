@@ -77,13 +77,19 @@ func (t *fwTranspiler) emitColorCall(n *gotreesitter.Node) string {
 	t.needsFmt = true // generated code uses fmt.Sprint
 	t.needsOS = true  // color helper uses os.Stdout.Stat and os.Getenv
 
+	calleeNode := t.childByField(n, "callee")
 	styleNode := t.childByField(n, "style")
 	valueNode := t.childByField(n, "value")
-	if styleNode == nil || valueNode == nil {
+	if (calleeNode == nil && styleNode == nil) || valueNode == nil {
 		return t.text(n)
 	}
 
-	style := t.text(styleNode)
+	var style string
+	if calleeNode != nil {
+		style = strings.TrimPrefix(t.text(calleeNode), "color.")
+	} else {
+		style = t.text(styleNode)
+	}
 	code := colorStyleToANSI[style]
 	val := t.emit(valueNode)
 

@@ -231,51 +231,88 @@ func validateNoIllegalControlBytes(src []byte, sourceFile string) error {
 	return nil
 }
 
-// validatePackageClausePresent rejects source that parses without error
-// (per gotreesitter's permissive source_file rule, which allows an empty
-// top-level declaration list) but doesn't actually contain a Go `package`
-// clause, OR has one that isn't the first declaration. Real Go requires
-// the package clause to be the very first thing in the file (Go spec:
-// "Each source file consists of a package clause defining the package to
-// which it belongs"); our grammar doesn't enforce that positionally (it's
-// just one more alternative source_file can Repeat()), so e.g.
-// `func A()\npackage A` parses fine here but real Go's parser rejects it.
-// Without this check, garbage-only or mis-ordered input transpiles
-// "successfully" to Go that doesn't parse. Caught by
-// FuzzTranspileProducesParsableGo on the empty-string input and on
-// `func A()\npackage A`.
-func validatePackageClausePresent(root *gotreesitter.Node, lang *gotreesitter.Language, src []byte, sourceFile string) error {
-	if root == nil {
-		return errors.New("ferrous-wheel source is missing a 'package' declaration")
+// hasPackageClause reports whether source_file contains a package_clause node.
+func hasPackageClause(root *gotreesitter.Node, lang *gotreesitter.Language) bool {
+	if root == nil || lang == nil {
+		return false
 	}
-	sawPackageClause := false
+	for i := 0; i < root.ChildCount(); i++ {
+		child := root.Child(i)
+		if child != nil && child.Type(lang) == "package_clause" {
+			return true
+		}
+	}
+	return false
+}
+
+// isScriptMode reports whether root represents a package-less Ferrous Wheel script
+// containing executable statements or declarations rather than an explicit package file.
+func isScriptMode(root *gotreesitter.Node, lang *gotreesitter.Language) bool {
+	if root == nil || lang == nil || hasPackageClause(root, lang) {
+		return false
+	}
 	for i := 0; i < root.ChildCount(); i++ {
 		child := root.Child(i)
 		if child == nil || !child.IsNamed() {
 			continue
 		}
-		// Leading doc comments before the package clause are ordinary,
-		// idiomatic Go (`// Package foo does X.\npackage foo`) — comment
-		// nodes appear as regular named children of source_file here
-		// (extras are attached as siblings, not hidden), so they must be
-		// skipped rather than treated as "the first declaration".
-		if child.Type(lang) == "comment" {
+		switch child.Type(lang) {
+		case "shebang", "comment":
+			continue
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+func validateShebang(root *gotreesitter.Node, lang *gotreesitter.Language, src []byte, sourceFile string) error {
+	if root == nil || lang == nil {
+		return nil
+	}
+	seen := false
+	for i := 0; i < root.ChildCount(); i++ {
+		child := root.Child(i)
+		if child == nil || child.Type(lang) != "shebang" {
 			continue
 		}
-		if child.Type(lang) == "package_clause" {
+		if seen || child.StartByte() != 0 {
+			loc := newParseErrorLocation(src, child.StartPoint(), "#! shebang must appear only on the first line at column 1")
+			return errors.New("parse errors in ferrous-wheel source:\n" + loc.format(sourceFile))
+		}
+		seen = true
+	}
+	return nil
+}
+
+// validatePackageClausePresent enforces package_clause ordering/uniqueness when
+// a package clause is declared, and allows script mode when code is written
+// without a package header. Empty or comment-only files still report a missing
+// package declaration.
+func validatePackageClausePresent(root *gotreesitter.Node, lang *gotreesitter.Language, src []byte, sourceFile string) error {
+	if root == nil {
+		return errors.New("ferrous-wheel source is missing a 'package' declaration")
+	}
+	sawPackageClause := false
+	sawExecutableOrDecl := false
+	for i := 0; i < root.ChildCount(); i++ {
+		child := root.Child(i)
+		if child == nil || !child.IsNamed() {
+			continue
+		}
+		// Leading shebang and doc comments before the package clause are valid.
+		nt := child.Type(lang)
+		if nt == "comment" || nt == "shebang" {
+			continue
+		}
+		sawExecutableOrDecl = true
+		if nt == "package_clause" {
 			sawPackageClause = true
 		}
-		// First non-comment named child decides it: either it's the
-		// package clause (fine, whether or not more are missing
-		// elsewhere) or it isn't (a package clause anywhere after this
-		// point is out of order).
+		// First non-comment/non-shebang named child decides ordering.
 		break
 	}
 	if sawPackageClause {
-		// It's first — but source_file's Repeat() doesn't stop a SECOND
-		// package_clause from appearing later either (e.g.
-		// `package A\npackage A`), which real Go also rejects ("expected
-		// declaration, found 'package'"). Count them all.
 		count := 0
 		var second *gotreesitter.Node
 		for i := 0; i < root.ChildCount(); i++ {
@@ -293,22 +330,14 @@ func validatePackageClausePresent(root *gotreesitter.Node, lang *gotreesitter.La
 		}
 		return nil
 	}
-	// Distinguish "no package clause anywhere" (i.e. the loop above never
-	// found one at position 0) from "package clause exists but isn't
-	// first" for a clearer message.
-	hasPackageClauseAnywhere := false
-	for i := 0; i < root.ChildCount(); i++ {
-		child := root.Child(i)
-		if child != nil && child.Type(lang) == "package_clause" {
-			hasPackageClauseAnywhere = true
-			break
-		}
+	if sawExecutableOrDecl && !hasPackageClause(root, lang) {
+		return nil
 	}
 	loc := fmt.Sprintf("%d:%d", 1, 1)
 	if sourceFile != "" {
 		loc = sourceFile + ":" + loc
 	}
-	if hasPackageClauseAnywhere {
+	if hasPackageClause(root, lang) {
 		return fmt.Errorf("%s: 'package' declaration must be the first declaration in the file", loc)
 	}
 	return fmt.Errorf("%s: ferrous-wheel source is missing a 'package' declaration", loc)
@@ -502,9 +531,11 @@ func validateNumericSyntax(root *gotreesitter.Node, lang *gotreesitter.Language,
 // (rejecting something that's actually fine, an easy bug report to fix) —
 // never silently permits a fresh instance of this bug class.
 var topLevelAllowedNodeTypes = map[string]bool{
+	"shebang":              true,
 	"package_clause":       true,
 	"import_declaration":   true,
 	"function_declaration": true,
+	"fn_declaration":       true,
 	"method_declaration":   true,
 	"const_declaration":    true,
 	"type_declaration":     true,
@@ -534,10 +565,37 @@ var topLevelAllowedNodeTypes = map[string]bool{
 	"ERROR": true,
 }
 
+func hasExplicitMainFunc(root *gotreesitter.Node, lang *gotreesitter.Language, src []byte) bool {
+	if root == nil || lang == nil {
+		return false
+	}
+	for i := 0; i < root.ChildCount(); i++ {
+		child := root.Child(i)
+		if child == nil {
+			continue
+		}
+		nt := child.Type(lang)
+		if nt != "function_declaration" && nt != "fn_declaration" {
+			continue
+		}
+		nameNode := child.ChildByFieldName("name", lang)
+		if nameNode != nil && string(src[nameNode.StartByte():nameNode.EndByte()]) == "main" {
+			return true
+		}
+	}
+	return false
+}
+
 // validateTopLevelDeclarationsOnly rejects any direct child of source_file
-// that isn't a recognized top-level declaration. See topLevelAllowedNodeTypes.
+// that isn't a recognized top-level declaration when an explicit package clause
+// is present (or when script mode also defines an explicit main function).
 func validateTopLevelDeclarationsOnly(root *gotreesitter.Node, lang *gotreesitter.Language, src []byte, sourceFile string) error {
 	if root == nil || lang == nil {
+		return nil
+	}
+	scriptMode := isScriptMode(root, lang)
+	explicitMain := hasExplicitMainFunc(root, lang, src)
+	if scriptMode && !explicitMain {
 		return nil
 	}
 	for i := 0; i < root.ChildCount(); i++ {
@@ -554,7 +612,12 @@ func validateTopLevelDeclarationsOnly(root *gotreesitter.Node, lang *gotreesitte
 		if len(text) > 40 {
 			text = text[:40] + "..."
 		}
-		msg := fmt.Sprintf("%s is not allowed at package level (only declarations are valid here)", nodeType)
+		var msg string
+		if scriptMode && explicitMain {
+			msg = fmt.Sprintf("cannot mix top-level script %s with an explicit 'main' function", nodeType)
+		} else {
+			msg = fmt.Sprintf("%s is not allowed at package level (only declarations are valid here)", nodeType)
+		}
 		if text != "" {
 			msg = fmt.Sprintf("%s: %q", msg, text)
 		}
@@ -562,6 +625,84 @@ func validateTopLevelDeclarationsOnly(root *gotreesitter.Node, lang *gotreesitte
 		return errors.New("parse errors in ferrous-wheel source:\n" + loc.format(sourceFile))
 	}
 	return nil
+}
+
+func unwrapFnParamNode(param *gotreesitter.Node, lang *gotreesitter.Language) *gotreesitter.Node {
+	if param == nil || lang == nil {
+		return param
+	}
+	if param.Type(lang) == "fn_parameter" && param.NamedChildCount() > 0 {
+		param = param.NamedChild(0)
+	}
+	if param != nil && param.Type(lang) == "fn_go_param" && param.NamedChildCount() > 0 {
+		if first := param.NamedChild(0); first != nil && first.Type(lang) == "parameter_declaration" {
+			return first
+		}
+	}
+	return param
+}
+
+// validateFnDeclarations checks receiver placement and parameter list hygiene on fn declarations.
+func validateFnDeclarations(root *gotreesitter.Node, lang *gotreesitter.Language, src []byte, sourceFile string) error {
+	if root == nil || lang == nil {
+		return nil
+	}
+	text := func(n *gotreesitter.Node) string {
+		return string(src[n.StartByte():n.EndByte()])
+	}
+	var walk func(n *gotreesitter.Node, inImpl bool) error
+	walk = func(n *gotreesitter.Node, inImpl bool) error {
+		if n == nil {
+			return nil
+		}
+		nt := n.Type(lang)
+		if nt == "fn_declaration" {
+			params := n.ChildByFieldName("parameters", lang)
+			if params != nil {
+				for i := 0; i < int(params.NamedChildCount()); i++ {
+					param := params.NamedChild(i)
+					inner := unwrapFnParamNode(param, lang)
+					if inner == nil {
+						continue
+					}
+					switch inner.Type(lang) {
+					case "fn_mut_self_param":
+						rname := inner.ChildByFieldName("name", lang)
+						if rname == nil || text(rname) != "self" || !inImpl || i != 0 {
+							loc := newParseErrorLocation(src, inner.StartPoint(), "'mut self' receiver must be the first parameter inside an impl block")
+							return errors.New("parse errors in ferrous-wheel source:\n" + loc.format(sourceFile))
+						}
+					case "parameter_declaration":
+						hasName := false
+						for j := 0; j < int(inner.ChildCount()); j++ {
+							if inner.FieldNameForChild(j, lang) == "name" {
+								hasName = true
+								break
+							}
+						}
+						typeNode := inner.ChildByFieldName("type", lang)
+						if !hasName && typeNode != nil {
+							tt := strings.TrimSpace(text(typeNode))
+							if tt == "self" || tt == "*self" {
+								if !inImpl || i != 0 {
+									loc := newParseErrorLocation(src, inner.StartPoint(), fmt.Sprintf("%q receiver must be the first parameter inside an impl block", tt))
+									return errors.New("parse errors in ferrous-wheel source:\n" + loc.format(sourceFile))
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		nextInImpl := inImpl || nt == "impl_block"
+		for i := 0; i < int(n.NamedChildCount()); i++ {
+			if err := walk(n.NamedChild(i), nextInImpl); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return walk(root, false)
 }
 
 // validateImplBodies rejects statements that cannot be emitted as methods.
@@ -574,7 +715,7 @@ func validateImplBodies(root *gotreesitter.Node, lang *gotreesitter.Language, sr
 		if n.Type(lang) == "impl_block" {
 			for _, item := range implBodyItems(n, lang) {
 				switch item.Type(lang) {
-				case "comment", "function_declaration":
+				case "comment", "function_declaration", "fn_declaration":
 				default:
 					loc := newParseErrorLocation(src, item.StartPoint(), "impl blocks may contain only named methods")
 					return errors.New("parse errors in ferrous-wheel source:\n" + loc.format(sourceFile))

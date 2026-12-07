@@ -90,3 +90,62 @@ func TestEmbeddedGrammarRejectsCorruptData(t *testing.T) {
 		t.Fatalf("corrupt grammar error = %v", err)
 	}
 }
+
+func TestHighlightsQueryCompilesStrictly(t *testing.T) {
+	lang, err := GetFWLanguage()
+	if err != nil {
+		t.Fatalf("GetFWLanguage: %v", err)
+	}
+	scm, err := os.ReadFile("highlights.scm")
+	if err != nil {
+		t.Fatalf("read highlights.scm: %v", err)
+	}
+	if _, err := gotreesitter.NewQueryWithOptions(string(scm), lang, gotreesitter.WithStrictPatternValidation()); err != nil {
+		t.Fatalf("strict query validation failed for highlights.scm: %v", err)
+	}
+}
+
+func TestHighlightsQueryMatchesScriptingSyntax(t *testing.T) {
+	lang, err := GetFWLanguage()
+	if err != nil {
+		t.Fatalf("GetFWLanguage: %v", err)
+	}
+	scm, err := os.ReadFile("highlights.scm")
+	if err != nil {
+		t.Fatalf("read highlights.scm: %v", err)
+	}
+	q, err := gotreesitter.NewQueryWithOptions(string(scm), lang, gotreesitter.WithStrictPatternValidation())
+	if err != nil {
+		t.Fatalf("compile query: %v", err)
+	}
+	src := []byte(`#!/usr/bin/env ferrous-wheel
+fn greet(name: string = "world") -> string => f"hello {name}"
+let mut xs = [1, 2, 3]
+let { host, port: pt } = cfg
+let [head, ...rest] = xs
+let m = map{"ok": true}
+let ok = 2 in 1..=5
+let n = parse("x") or err => { return 0 }
+info "status", s: color.green("ok")
+`)
+	tree, err := gotreesitter.NewParser(lang).Parse(src)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	defer tree.Release()
+	if tree.RootNode().HasError() {
+		t.Fatalf("unexpected parse error: %s", tree.RootNode().SExpr(lang))
+	}
+	matches := q.ExecuteNode(tree.RootNode(), lang, src)
+	captured := make(map[string]int)
+	for _, m := range matches {
+		for _, cap := range m.Captures {
+			captured[cap.Name]++
+		}
+	}
+	for _, want := range []string{"comment", "keyword", "function", "variable.parameter", "variable.definition", "property", "string.special", "operator", "function.builtin"} {
+		if captured[want] == 0 {
+			t.Errorf("expected capture %q to match scripting sample, got %+v", want, captured)
+		}
+	}
+}

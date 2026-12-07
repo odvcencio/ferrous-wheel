@@ -506,3 +506,31 @@ func TestBuildArgsOutputFlagOrder(t *testing.T) {
 		})
 	}
 }
+
+func TestDirectScriptExecutionAndShebangBuild(t *testing.T) {
+	dir := t.TempDir()
+	fw := writeFWFile(t, dir, "script.fw", `#!/usr/bin/env ferrous-wheel
+fn greet(name: string = "world") -> string => f"hello {name}"
+let target = len(os.Args) > 1 ? os.Args[1] : "script"
+fmt.Println(greet(target))
+`)
+
+	stdout, stderr, runErr := func() (string, string, error) {
+		var sErr bytes.Buffer
+		var exitCode int
+		out, _, _ := captureOutput(t, func() error {
+			exitCode = runCLI([]string{"ferrous-wheel", fw, "ferris"}, &sErr)
+			return nil
+		})
+		if exitCode != 0 {
+			return out, sErr.String(), os.ErrInvalid
+		}
+		return out, sErr.String(), nil
+	}()
+	if runErr != nil {
+		t.Fatalf("direct script runCLI failed: stderr=%q stdout=%q", stderr, stdout)
+	}
+	if strings.TrimSpace(stdout) != "hello ferris" {
+		t.Fatalf("script output = %q, want %q", stdout, "hello ferris")
+	}
+}

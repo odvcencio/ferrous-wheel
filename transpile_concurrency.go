@@ -129,14 +129,79 @@ func (t *fwTranspiler) emitFanIn(n *gotreesitter.Node) string {
 	return fmt.Sprintf("_fwFanIn(%s)", strings.Join(channels, ", "))
 }
 
-// left |> right -> right(left)
+// left |> right -> right(left), right(left, args...), or placeholder replacement
 func (t *fwTranspiler) emitPipeline(n *gotreesitter.Node) string {
 	left := t.childByField(n, "left")
 	right := t.childByField(n, "right")
 	if left == nil || right == nil {
 		return t.text(n)
 	}
-	return fmt.Sprintf("%s(%s)", t.emit(right), t.emit(left))
+	leftExpr := t.emit(left)
+
+	switch t.nodeType(right) {
+	case "call_expression":
+		fnNode := t.childByField(right, "function")
+		typeArgsNode := t.childByField(right, "type_arguments")
+		argsNode := t.childByField(right, "arguments")
+		if fnNode != nil && argsNode != nil {
+			fnText := t.emit(fnNode)
+			if typeArgsNode != nil {
+				fnText += t.text(typeArgsNode)
+			}
+			rawArgs := collectArgNodes(argsNode)
+			hasPlaceholder := false
+			for _, a := range rawArgs {
+				if a != nil && t.nodeType(a) == "identifier" && t.text(a) == "_" {
+					hasPlaceholder = true
+					break
+				}
+			}
+			hasNamed := false
+			for _, a := range rawArgs {
+				if a != nil && t.nodeType(a) == "named_argument" {
+					hasNamed = true
+					break
+				}
+			}
+			if !hasPlaceholder {
+				if rewritten, ok := t.resolveCallArgList(fnNode, rawArgs, leftExpr, nil); ok {
+					return fnText + rewritten
+				}
+			}
+			var args []string
+			for _, arg := range rawArgs {
+				if arg == nil {
+					continue
+				}
+				if t.nodeType(arg) == "identifier" && t.text(arg) == "_" {
+					args = append(args, leftExpr)
+					continue
+				}
+				args = append(args, t.emitPipelineArg(arg))
+			}
+			if !hasPlaceholder {
+				if hasNamed {
+					// Fallback shouldn't hit here unless signature wasn't found and error was already recorded
+					return fnText + "(" + strings.Join(args, ", ") + ")"
+				}
+				args = append([]string{leftExpr}, args...)
+			}
+			return fmt.Sprintf("%s(%s)", fnText, strings.Join(args, ", "))
+		}
+	case "lambda_expression", "func_literal":
+		return fmt.Sprintf("(%s)(%s)", t.emit(right), leftExpr)
+	}
+
+	return fmt.Sprintf("%s(%s)", t.emit(right), leftExpr)
+}
+
+func (t *fwTranspiler) emitPipelineArg(arg *gotreesitter.Node) string {
+	if t.nodeType(arg) == "named_argument" {
+		if val := t.childByField(arg, "value"); val != nil {
+			return t.emit(val)
+		}
+	}
+	return t.emit(arg)
 }
 
 func (t *fwTranspiler) emitSelectorExpression(n *gotreesitter.Node) string {
@@ -273,7 +338,7 @@ func (t *fwTranspiler) retryFailureStatement(n *gotreesitter.Node, errName strin
 		switch t.nodeType(cur) {
 		case "retry_block":
 			return "return " + errName
-		case "function_declaration", "method_declaration", "func_literal":
+		case "function_declaration", "fn_declaration", "method_declaration", "func_literal":
 			if _, ok := t.callableTryTarget(cur); ok {
 				return t.tryReturnStatement(errName)
 			}

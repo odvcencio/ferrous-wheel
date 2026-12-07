@@ -493,6 +493,39 @@ func _fwlogTreeClose() string {
 }
 `
 
+const containsHelperDef = `
+func _fwContains(haystack, needle any) bool {
+	if haystack == nil {
+		return false
+	}
+	if s, ok := haystack.(string); ok {
+		if sub, ok := needle.(string); ok {
+			return strings.Contains(s, sub)
+		}
+		if r, ok := needle.(rune); ok {
+			return strings.ContainsRune(s, r)
+		}
+	}
+	rv := reflect.ValueOf(haystack)
+	switch rv.Kind() {
+	case reflect.Slice, reflect.Array:
+		nv := needle
+		for i := 0; i < rv.Len(); i++ {
+			if reflect.DeepEqual(rv.Index(i).Interface(), nv) {
+				return true
+			}
+		}
+	case reflect.Map:
+		kv := reflect.ValueOf(needle)
+		if !kv.IsValid() || !kv.Type().AssignableTo(rv.Type().Key()) {
+			return false
+		}
+		return rv.MapIndex(kv).IsValid()
+	}
+	return false
+}
+`
+
 const unsafeCastHelperDef = `
 func _fwUnsafeCast[To any, From any](from From) To {
 	var out To
@@ -531,7 +564,7 @@ func (t *fwTranspiler) injectGenericTypes(code string, opts TranspileOptions) st
 }
 
 func (t *fwTranspiler) injectSupportCode(code string) string {
-	if !t.needsBreaker && !t.needsThrottle && !t.needsFanIn && !t.needsUnsafeCast && !t.needsColorHelper && !t.needsTimeBlock && !t.needsLogHelper {
+	if !t.needsBreaker && !t.needsThrottle && !t.needsFanIn && !t.needsUnsafeCast && !t.needsContainsHelper && !t.needsColorHelper && !t.needsTimeBlock && !t.needsLogHelper {
 		return code
 	}
 	var b strings.Builder
@@ -547,6 +580,9 @@ func (t *fwTranspiler) injectSupportCode(code string) string {
 	}
 	if t.needsUnsafeCast {
 		b.WriteString(unsafeCastHelperDef)
+	}
+	if t.needsContainsHelper {
+		b.WriteString(containsHelperDef)
 	}
 	if t.needsLogHelper {
 		b.WriteString(t.buildLogHelper())
@@ -643,6 +679,16 @@ func (t *fwTranspiler) injectImports(code string) string {
 			needed = append(needed, `"unsafe"`)
 		}
 	}
+	if t.needsStrings {
+		if _, ok := imported["strings"]; !ok {
+			needed = append(needed, `"strings"`)
+		}
+	}
+	if t.needsSlices {
+		if _, ok := imported["slices"]; !ok {
+			needed = append(needed, `"slices"`)
+		}
+	}
 	if t.needsRuntime {
 		if _, ok := imported["runtime"]; !ok {
 			needed = append(needed, `"runtime"`)
@@ -686,6 +732,20 @@ func (t *fwTranspiler) injectImports(code string) string {
 			needed = append(needed, `"sync"`)
 		}
 	}
+	seenNeeded := make(map[string]bool, len(needed))
+	for _, imp := range needed {
+		seenNeeded[imp] = true
+	}
+	for _, extraPath := range t.extraImports {
+		if _, ok := imported[extraPath]; ok {
+			continue
+		}
+		quoted := strconv.Quote(extraPath)
+		if !seenNeeded[quoted] {
+			seenNeeded[quoted] = true
+			needed = append(needed, quoted)
+		}
+	}
 	if len(needed) == 0 {
 		return code
 	}
@@ -713,6 +773,17 @@ func (t *fwTranspiler) injectImports(code string) string {
 		}
 	}
 
+	if idx := findPackageClauseEnd(code); idx >= 0 {
+		var inject strings.Builder
+		inject.WriteString("\n\nimport (")
+		for _, imp := range needed {
+			inject.WriteString("\n\t")
+			inject.WriteString(imp)
+		}
+		inject.WriteString("\n)")
+		return code[:idx] + inject.String() + code[idx:]
+	}
+
 	if idx := strings.Index(code, "\n"); idx >= 0 {
 		var inject strings.Builder
 		inject.WriteString("\n\nimport (")
@@ -725,4 +796,24 @@ func (t *fwTranspiler) injectImports(code string) string {
 	}
 
 	return code
+}
+
+func findPackageClauseEnd(code string) int {
+	offset := 0
+	for offset < len(code) {
+		nextNL := strings.IndexByte(code[offset:], '\n')
+		lineEnd := len(code)
+		if nextNL >= 0 {
+			lineEnd = offset + nextNL
+		}
+		trimmed := strings.TrimSpace(code[offset:lineEnd])
+		if strings.HasPrefix(trimmed, "package ") {
+			return lineEnd
+		}
+		if nextNL < 0 {
+			break
+		}
+		offset = lineEnd + 1
+	}
+	return -1
 }

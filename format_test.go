@@ -302,3 +302,39 @@ func main() {
 		t.Errorf("not idempotent on match with guard:\nfirst:\n%s\nsecond:\n%s", formatted, second)
 	}
 }
+
+func TestFormatScriptingSyntaxAndIdempotency(t *testing.T) {
+	input := `#!/usr/bin/env ferrous-wheel
+fn   greet ( name:  string  =  "world" ,  times:  int  =  1 )  ->  string  =>  name
+let   {  host ,  port:  p  }   =   cfg
+let   [  head ,  ...rest  ]   =   items
+let  nums  =  [  1 ,   2 ,   3  ]
+let  opts  =  map{  "env":  "prod" ,   "port":  "8080"  }
+let  out  =  greet( host ,  times:   2 )
+`
+	first, err := Format([]byte(input))
+	if err != nil {
+		t.Fatalf("format: %v", err)
+	}
+	res := string(first)
+	for _, want := range []string{
+		"#!/usr/bin/env ferrous-wheel",
+		`fn greet(name: string = "world", times: int = 1) -> string => name`,
+		"let { host, port: p } = cfg",
+		"let [head, ...rest] = items",
+		"let nums = [1, 2, 3]",
+		`let opts = map{"env": "prod", "port": "8080"}`,
+		"let out = greet(host, times: 2)",
+	} {
+		if !strings.Contains(res, want) {
+			t.Errorf("expected %q in formatted output, got:\n%s", want, res)
+		}
+	}
+	second, err := Format(first)
+	if err != nil {
+		t.Fatalf("second format: %v", err)
+	}
+	if string(first) != string(second) {
+		t.Errorf("not idempotent:\nfirst:\n%s\nsecond:\n%s", first, second)
+	}
+}

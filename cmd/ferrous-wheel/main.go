@@ -106,10 +106,37 @@ func runCLI(args []string, stderr io.Writer) int {
 	case "lint":
 		return runLint(args[2:], stderr)
 	default:
+		if looksLikeScriptTarget(args[1]) {
+			scriptArgs := args[2:]
+			if len(scriptArgs) > 0 && scriptArgs[0] == "--" {
+				scriptArgs = scriptArgs[1:]
+			}
+			if err := runScriptWithPolicy(args[1], "", scriptArgs, nil); err != nil {
+				printCommandError(stderr, err)
+				var status *exitStatusError
+				if errors.As(err, &status) {
+					return status.code
+				}
+				return 1
+			}
+			return 0
+		}
 		fmt.Fprintf(stderr, "Unknown command: %s\n%s", args[1], usageMain)
 		return 1
 	}
 	return 0
+}
+
+func looksLikeScriptTarget(arg string) bool {
+	if strings.HasSuffix(arg, ".fw") {
+		return true
+	}
+	info, err := os.Stat(arg)
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	matches, err := filepath.Glob(filepath.Join(arg, "*.fw"))
+	return err == nil && len(matches) > 0
 }
 
 type exitStatusError struct {

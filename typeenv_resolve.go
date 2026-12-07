@@ -152,8 +152,12 @@ func (e *TypeEnv) Resolve(n *gotreesitter.Node, lang *gotreesitter.Language, src
 		return &UntypedConstType{Kind: UntypedFloat}, nil
 	case "interpreted_string_literal", "raw_string_literal":
 		return &UntypedConstType{Kind: UntypedString}, nil
+	case "fstring":
+		return Primitive("string"), nil
 	case "true", "false":
 		return &UntypedConstType{Kind: UntypedBool}, nil
+	case "in_expression":
+		return Primitive("bool"), nil
 	case "rune_literal":
 		return &UntypedConstType{Kind: UntypedRune}, nil
 	case "nil":
@@ -217,6 +221,107 @@ func (e *TypeEnv) Resolve(n *gotreesitter.Node, lang *gotreesitter.Language, src
 		}
 		return e.resolveTypeExpr(typeNode, lang, src)
 
+	case "index_expression":
+		operand := field("operand")
+		if operand == nil {
+			return nil, fmt.Errorf("index expression incomplete")
+		}
+		opType, err := e.Resolve(operand, lang, src)
+		if err != nil {
+			return nil, err
+		}
+		switch t := opType.(type) {
+		case *SliceType:
+			return t.Elem, nil
+		case *MapType:
+			return t.Value, nil
+		case Primitive:
+			if t == Primitive("string") {
+				return Primitive("byte"), nil
+			}
+		}
+		return nil, fmt.Errorf("cannot index %s", opType)
+
+	case "slice_expression":
+		operand := field("operand")
+		if operand == nil {
+			return nil, fmt.Errorf("slice expression incomplete")
+		}
+		return e.Resolve(operand, lang, src)
+
+	case "list_literal":
+		var unified Type
+		for i := 0; i < int(n.NamedChildCount()); i++ {
+			elem := n.NamedChild(i)
+			et, err := e.Resolve(elem, lang, src)
+			if err != nil {
+				return nil, err
+			}
+			if unified == nil {
+				unified = et
+			} else {
+				u, uerr := Unify(unified, et)
+				if uerr != nil {
+					unified = Primitive("interface{}")
+					break
+				}
+				unified = u
+			}
+		}
+		if unified == nil {
+			return nil, fmt.Errorf("cannot infer element type of empty list literal")
+		}
+		if u, ok := unified.(*UntypedConstType); ok {
+			unified = u.Default()
+		}
+		return &SliceType{Elem: unified}, nil
+
+	case "map_literal":
+		var keyType, valType Type
+		for i := 0; i < int(n.NamedChildCount()); i++ {
+			entry := n.NamedChild(i)
+			if entry == nil || entry.Type(lang) != "map_literal_entry" {
+				continue
+			}
+			kNode := entry.ChildByFieldName("key", lang)
+			vNode := entry.ChildByFieldName("value", lang)
+			if kNode == nil || vNode == nil {
+				continue
+			}
+			kt, kerr := e.Resolve(kNode, lang, src)
+			vt, verr := e.Resolve(vNode, lang, src)
+			if kerr != nil {
+				return nil, kerr
+			}
+			if verr != nil {
+				return nil, verr
+			}
+			if keyType == nil {
+				keyType = kt
+			} else if u, uerr := Unify(keyType, kt); uerr == nil {
+				keyType = u
+			} else {
+				keyType = Primitive("interface{}")
+			}
+			if valType == nil {
+				valType = vt
+			} else if u, uerr := Unify(valType, vt); uerr == nil {
+				valType = u
+			} else {
+				valType = Primitive("interface{}")
+			}
+		}
+		if keyType == nil || valType == nil {
+			return nil, fmt.Errorf("cannot infer types of empty map literal")
+		}
+		if u, ok := keyType.(*UntypedConstType); ok {
+			keyType = u.Default()
+		}
+		if u, ok := valType.(*UntypedConstType); ok {
+			valType = u.Default()
+		}
+		return &MapType{Key: keyType, Value: valType}, nil
+
 	case "unary_expression":
 		operator := field("operator")
 		operand := field("operand")
@@ -243,6 +348,41 @@ func (e *TypeEnv) Resolve(n *gotreesitter.Node, lang *gotreesitter.Language, src
 		default:
 			return operandType, nil
 		}
+
+	case "binary_expression":
+		left := field("left")
+		right := field("right")
+		operator := field("operator")
+		if left == nil || right == nil || operator == nil {
+			return nil, fmt.Errorf("binary expression incomplete")
+		}
+		switch text(operator) {
+		case "==", "!=", "<", "<=", ">", ">=", "&&", "||":
+			return Primitive("bool"), nil
+		case "<<", ">>":
+			return e.Resolve(left, lang, src)
+		}
+		lt, lerr := e.Resolve(left, lang, src)
+		if lerr != nil {
+			return nil, lerr
+		}
+		rt, rerr := e.Resolve(right, lang, src)
+		if rerr != nil {
+			return nil, rerr
+		}
+		return Unify(lt, rt)
+
+	case "parenthesized_expression":
+		if n.NamedChildCount() > 0 {
+			return e.Resolve(n.NamedChild(0), lang, src)
+		}
+		return nil, fmt.Errorf("empty parenthesized expression")
+
+	case "type_conversion_expression":
+		if typNode := field("type"); typNode != nil {
+			return e.resolveTypeExpr(typNode, lang, src)
+		}
+		return nil, fmt.Errorf("incomplete type conversion")
 
 	// --- Selector (pkg.Func or obj.Field) ---
 	case "selector_expression":
@@ -271,8 +411,8 @@ func (e *TypeEnv) Resolve(n *gotreesitter.Node, lang *gotreesitter.Language, src
 		}
 		return e.ResolveFieldAccess(objType, text(sel))
 
-	// --- Try (error propagation) ---
-	case "error_propagation":
+	// --- Try / postfix ? (error propagation) ---
+	case "error_propagation", "postfix_try":
 		expr := field("expr")
 		if expr == nil {
 			return nil, fmt.Errorf("try has no expression")
@@ -293,6 +433,63 @@ func (e *TypeEnv) Resolve(n *gotreesitter.Node, lang *gotreesitter.Language, src
 			return &TupleType{Elems: remaining}, nil
 		}
 		return typ, nil
+
+	// --- Inline error fallback: expr or fallback ---
+	case "error_or_expression":
+		expr := field("expr")
+		fallback := field("fallback")
+		if expr == nil {
+			return nil, fmt.Errorf("or has no expression")
+		}
+		var lhsType Type
+		if typ, err := e.Resolve(expr, lang, src); err == nil {
+			if tup, ok := typ.(*TupleType); ok && len(tup.Elems) >= 2 && tup.Elems[len(tup.Elems)-1].String() == "error" {
+				rem := tup.Elems[:len(tup.Elems)-1]
+				if len(rem) == 1 {
+					lhsType = rem[0]
+				} else {
+					lhsType = &TupleType{Elems: rem}
+				}
+			} else if typ.String() != "error" {
+				lhsType = typ
+			}
+		}
+		if fallback != nil {
+			ft := fallback.Type(lang)
+			if ft == "error_or_handler" {
+				errNode := fallback.ChildByFieldName("err", lang)
+				bodyNode := fallback.ChildByFieldName("body", lang)
+				if bodyNode != nil && bodyNode.Type(lang) != "block" {
+					e.PushScope()
+					if errNode != nil {
+						e.RegisterVar(text(errNode), Primitive("error"))
+					}
+					rhsType, rerr := e.Resolve(bodyNode, lang, src)
+					e.PopScope()
+					if rerr == nil && rhsType != nil {
+						if lhsType == nil {
+							return rhsType, nil
+						}
+						if u, uerr := Unify(lhsType, rhsType); uerr == nil {
+							return u, nil
+						}
+					}
+				}
+			} else if ft != "block" && ft != "return_statement" && ft != "break_statement" && ft != "continue_statement" {
+				if rhsType, rerr := e.Resolve(fallback, lang, src); rerr == nil && rhsType != nil {
+					if lhsType == nil {
+						return rhsType, nil
+					}
+					if u, uerr := Unify(lhsType, rhsType); uerr == nil {
+						return u, nil
+					}
+				}
+			}
+		}
+		if lhsType != nil {
+			return lhsType, nil
+		}
+		return nil, fmt.Errorf("cannot resolve type of or expression")
 
 	// --- Null coalesce ---
 	case "null_coalesce":
@@ -334,19 +531,39 @@ func (e *TypeEnv) Resolve(n *gotreesitter.Node, lang *gotreesitter.Language, src
 
 	// --- Match ---
 	case "match_expression":
+		subject := field("subject")
+		var subjectType Type
+		if subject != nil {
+			if st, serr := e.Resolve(subject, lang, src); serr == nil {
+				subjectType = st
+			}
+		}
 		var armTypes []Type
 		for i := 0; i < int(n.NamedChildCount()); i++ {
 			c := n.NamedChild(i)
-			if c.Type(lang) == "match_arm" {
-				body := c.ChildByFieldName("body", lang)
-				if body != nil {
-					bt, err := e.Resolve(body, lang, src)
-					if err != nil {
-						return nil, err
-					}
-					armTypes = append(armTypes, bt)
-				}
+			if c.Type(lang) != "match_arm" {
+				continue
 			}
+			pattern := c.ChildByFieldName("pattern", lang)
+			guard := c.ChildByFieldName("guard", lang)
+			body := c.ChildByFieldName("body", lang)
+			if body == nil {
+				continue
+			}
+			e.PushScope()
+			e.registerMatchArmBindings(pattern, guard, subjectType, lang, src)
+			var bt Type
+			var err error
+			if body.Type(lang) == "block" {
+				bt, err = e.resolveBlockValueType(body, lang, src)
+			} else {
+				bt, err = e.Resolve(body, lang, src)
+			}
+			e.PopScope()
+			if err != nil {
+				return nil, err
+			}
+			armTypes = append(armTypes, bt)
 		}
 		if len(armTypes) == 0 {
 			return nil, fmt.Errorf("match has no arms")
@@ -386,6 +603,7 @@ func (e *TypeEnv) Resolve(n *gotreesitter.Node, lang *gotreesitter.Language, src
 	// --- List comprehension ---
 	case "list_comprehension":
 		iterableNode := field("iterable")
+		indexNode := field("index")
 		varNode := field("var")
 		exprNode := field("expression")
 		if exprNode == nil {
@@ -394,18 +612,37 @@ func (e *TypeEnv) Resolve(n *gotreesitter.Node, lang *gotreesitter.Language, src
 		if iterableNode == nil || varNode == nil || exprNode == nil {
 			return nil, fmt.Errorf("list comprehension incomplete")
 		}
-		iterType, err := e.Resolve(iterableNode, lang, src)
-		if err != nil {
-			return nil, err
-		}
-		var elemType Type
-		switch it := iterType.(type) {
-		case *SliceType:
-			elemType = it.Elem
-		default:
-			return nil, fmt.Errorf("for-in requires a slice, got %s", iterType)
+		var elemType, indexType Type
+		if iterableNode.Type(lang) == "range_expression" {
+			elemType = Primitive("int")
+			indexType = Primitive("int")
+		} else {
+			iterType, err := e.Resolve(iterableNode, lang, src)
+			if err != nil {
+				return nil, err
+			}
+			switch it := iterType.(type) {
+			case *SliceType:
+				elemType = it.Elem
+				indexType = Primitive("int")
+			case *MapType:
+				elemType = it.Value
+				indexType = it.Key
+			case Primitive:
+				if it == Primitive("string") {
+					elemType = Primitive("rune")
+					indexType = Primitive("int")
+				} else {
+					return nil, fmt.Errorf("for-in requires a slice, got %s", iterType)
+				}
+			default:
+				return nil, fmt.Errorf("for-in requires a slice, got %s", iterType)
+			}
 		}
 		e.PushScope()
+		if indexNode != nil && indexType != nil {
+			e.RegisterVar(text(indexNode), indexType)
+		}
 		e.RegisterVar(text(varNode), elemType)
 		exprType, err := e.Resolve(exprNode, lang, src)
 		e.PopScope()
@@ -435,7 +672,13 @@ func (e *TypeEnv) Resolve(n *gotreesitter.Node, lang *gotreesitter.Language, src
 		if left == nil || right == nil {
 			return nil, fmt.Errorf("pipeline incomplete")
 		}
-		rightType, err := e.Resolve(right, lang, src)
+		target := right
+		if right.Type(lang) == "call_expression" {
+			if fn := right.ChildByFieldName("function", lang); fn != nil {
+				target = fn
+			}
+		}
+		rightType, err := e.Resolve(target, lang, src)
 		if err != nil {
 			return nil, err
 		}
@@ -491,8 +734,13 @@ func (e *TypeEnv) ResolveFieldAccess(objType Type, fieldName string) (Type, erro
 	if ptr, ok := objType.(*PointerType); ok {
 		objType = ptr.Elem
 	}
+	var origNamed *NamedType
 	if named, ok := objType.(*NamedType); ok {
+		origNamed = named
 		if named.Underlying == nil {
+			if fn, err := e.LookupFunc(named.Name + "." + fieldName); err == nil {
+				return fn, nil
+			}
 			return nil, fmt.Errorf("cannot access field %s on unresolved named type %s", fieldName, named.String())
 		}
 		objType = named.Underlying
@@ -502,9 +750,109 @@ func (e *TypeEnv) ResolveFieldAccess(objType Type, fieldName string) (Type, erro
 		if ft, ok := t.Fields[fieldName]; ok {
 			return ft, nil
 		}
+		if fn, err := e.LookupFunc(t.Name + "." + fieldName); err == nil {
+			return fn, nil
+		}
 		return nil, fmt.Errorf("struct %s has no field %s", t.Name, fieldName)
+	case *EnumType:
+		if fn, err := e.LookupFunc(t.Name + "." + fieldName); err == nil {
+			return fn, nil
+		}
+		return nil, fmt.Errorf("enum %s has no method %s", t.Name, fieldName)
 	default:
+		if origNamed != nil {
+			if fn, err := e.LookupFunc(origNamed.Name + "." + fieldName); err == nil {
+				return fn, nil
+			}
+		}
 		return nil, fmt.Errorf("cannot access field %s on %s", fieldName, objType)
+	}
+}
+
+func (e *TypeEnv) resolveBlockValueType(block *gotreesitter.Node, lang *gotreesitter.Language, src []byte) (Type, error) {
+	if block == nil {
+		return nil, fmt.Errorf("empty block")
+	}
+	list := block
+	for i := 0; i < int(block.NamedChildCount()); i++ {
+		if c := block.NamedChild(i); c != nil && c.Type(lang) == "statement_list" {
+			list = c
+			break
+		}
+	}
+	n := int(list.NamedChildCount())
+	if n == 0 {
+		return nil, fmt.Errorf("empty match arm block")
+	}
+	last := list.NamedChild(n - 1)
+	if last == nil {
+		return nil, fmt.Errorf("empty match arm block")
+	}
+	switch last.Type(lang) {
+	case "return_statement":
+		for i := 0; i < int(last.NamedChildCount()); i++ {
+			c := last.NamedChild(i)
+			if c != nil && c.Type(lang) == "expression_list" && c.NamedChildCount() > 0 {
+				return e.Resolve(c.NamedChild(0), lang, src)
+			}
+		}
+	case "expression_statement":
+		if last.NamedChildCount() > 0 {
+			return e.Resolve(last.NamedChild(0), lang, src)
+		}
+	}
+	return e.Resolve(last, lang, src)
+}
+
+func (e *TypeEnv) resolveEnumForType(typ Type) *EnumType {
+	if en, ok := typ.(*EnumType); ok {
+		return en
+	}
+	if named, ok := typ.(*NamedType); ok {
+		if en, ok := named.Underlying.(*EnumType); ok {
+			return en
+		}
+		if en, err := e.LookupEnum(named.Name); err == nil {
+			return en
+		}
+	}
+	return nil
+}
+
+func (e *TypeEnv) registerMatchArmBindings(pattern, guard *gotreesitter.Node, subjectType Type, lang *gotreesitter.Language, src []byte) {
+	if pattern == nil {
+		return
+	}
+	text := func(node *gotreesitter.Node) string {
+		return string(src[node.StartByte():node.EndByte()])
+	}
+	en := e.resolveEnumForType(subjectType)
+	if en != nil && pattern.Type(lang) == "call_expression" {
+		fn := pattern.ChildByFieldName("function", lang)
+		args := pattern.ChildByFieldName("arguments", lang)
+		if fn != nil && args != nil {
+			vName := text(fn)
+			if payloadTypes, ok := en.Variants[vName]; ok {
+				idx := 0
+				for i := 0; i < int(args.NamedChildCount()) && idx < len(payloadTypes); i++ {
+					arg := args.NamedChild(i)
+					if arg != nil && arg.Type(lang) == "identifier" {
+						name := text(arg)
+						if name != "_" {
+							e.RegisterVar(name, payloadTypes[idx])
+						}
+						idx++
+					}
+				}
+				return
+			}
+		}
+	}
+	if guard != nil && pattern.Type(lang) == "identifier" && subjectType != nil {
+		name := text(pattern)
+		if name != "_" {
+			e.RegisterVar(name, subjectType)
+		}
 	}
 }
 

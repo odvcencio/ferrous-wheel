@@ -188,10 +188,27 @@ func (c *collector) inferExprType(n *gotreesitter.Node) Type {
 		return Primitive("int")
 	case "float_literal":
 		return Primitive("float64")
-	case "interpreted_string_literal", "raw_string_literal":
+	case "interpreted_string_literal", "raw_string_literal", "fstring":
 		return Primitive("string")
-	case "true", "false":
+	case "true", "false", "in_expression":
 		return Primitive("bool")
+	case "list_literal":
+		if n.NamedChildCount() > 0 {
+			if elem := c.inferExprType(n.NamedChild(0)); elem != nil {
+				return &SliceType{Elem: elem}
+			}
+		}
+	case "map_literal":
+		for i := 0; i < int(n.NamedChildCount()); i++ {
+			entry := n.NamedChild(i)
+			if entry != nil && c.nodeType(entry) == "map_literal_entry" {
+				kt := c.inferExprType(c.childByField(entry, "key"))
+				vt := c.inferExprType(c.childByField(entry, "value"))
+				if kt != nil && vt != nil {
+					return &MapType{Key: kt, Value: vt}
+				}
+			}
+		}
 	case "rune_literal":
 		return Primitive("rune")
 	case "composite_literal":
@@ -253,6 +270,8 @@ func (c *collector) visitNode(n *gotreesitter.Node) {
 	switch c.nodeType(n) {
 	case "function_declaration":
 		c.collectFunction(n)
+	case "fn_declaration":
+		c.collectFn(n)
 	case "type_declaration":
 		c.collectTypeDecl(n)
 	case "enum_declaration":
@@ -346,8 +365,49 @@ func (c *collector) collectFunction(n *gotreesitter.Node) {
 	}, nameNode)
 }
 
-// extractParamTypes walks a parameter_list and extracts the types.
-// Each child is a parameter_declaration with optional name(s) and a type field.
+// collectFn extracts fn_declaration name, parameters (ignoring receiver self inside impl), and return types.
+func (c *collector) collectFn(n *gotreesitter.Node) {
+	nameNode := c.childByField(n, "name")
+	if nameNode == nil {
+		return
+	}
+	name := c.text(nameNode)
+
+	params := c.extractParamTypes(c.childByField(n, "parameters"))
+	results := c.extractResultTypes(c.childByField(n, "result"))
+
+	c.registerFunc(name, SymFunc, &FuncType{
+		Params:  params,
+		Results: results,
+	}, nameNode)
+}
+
+func isSelfReceiverParam(c *collector, param *gotreesitter.Node) bool {
+	param = unwrapFnParamNode(param, c.lang)
+	if param == nil {
+		return false
+	}
+	nt := c.nodeType(param)
+	if nt == "fn_mut_self_param" {
+		rn := c.childByField(param, "name")
+		return rn != nil && c.text(rn) == "self"
+	}
+	if nt == "parameter_declaration" {
+		for j := 0; j < int(param.ChildCount()); j++ {
+			if param.FieldNameForChild(j, c.lang) == "name" {
+				return false
+			}
+		}
+		tn := c.childByField(param, "type")
+		if tn != nil {
+			txt := strings.TrimSpace(c.text(tn))
+			return txt == "self" || txt == "*self"
+		}
+	}
+	return false
+}
+
+// extractParamTypes walks a parameter_list or fn_parameter_list and extracts the types.
 func (c *collector) extractParamTypes(paramList *gotreesitter.Node) []Type {
 	if paramList == nil {
 		return nil
@@ -356,40 +416,71 @@ func (c *collector) extractParamTypes(paramList *gotreesitter.Node) []Type {
 	for i := 0; i < int(paramList.NamedChildCount()); i++ {
 		child := paramList.NamedChild(i)
 		nt := c.nodeType(child)
+		if i == 0 && isSelfReceiverParam(c, child) {
+			continue
+		}
+		if nt == "fn_parameter" && child.NamedChildCount() > 0 {
+			child = child.NamedChild(0)
+			nt = c.nodeType(child)
+		}
 		switch nt {
-		case "parameter_declaration":
+		case "fn_typed_param":
 			typeNode := c.childByField(child, "type")
 			if typeNode == nil {
 				continue
 			}
-			typeName := c.text(typeNode)
-			// Count how many name identifiers are in this declaration.
-			// Go allows "a, b int" which declares two params of the same type.
-			nameCount := 0
+			pt := parseTypeString(c.text(typeNode))
+			if pt == nil {
+				continue
+			}
+			if c.childByField(child, "variadic") != nil {
+				types = append(types, &SliceType{Elem: pt})
+			} else {
+				types = append(types, pt)
+			}
+		case "fn_go_param":
 			for j := 0; j < int(child.NamedChildCount()); j++ {
 				gc := child.NamedChild(j)
-				if c.nodeType(gc) == "identifier" {
-					nameCount++
+				if c.nodeType(gc) == "parameter_declaration" {
+					types = append(types, c.extractParameterDeclTypes(gc)...)
+					break
 				}
 			}
-			if nameCount == 0 {
-				// Unnamed parameter (just type): func(int, string)
-				nameCount = 1
-			}
-			for k := 0; k < nameCount; k++ {
-				if pt := parseTypeString(typeName); pt != nil {
-					types = append(types, pt)
-				}
-			}
+		case "parameter_declaration":
+			types = append(types, c.extractParameterDeclTypes(child)...)
 		case "variadic_parameter_declaration":
 			typeNode := c.childByField(child, "type")
 			if typeNode == nil {
 				continue
 			}
-			typeName := c.text(typeNode)
-			if elem := parseTypeString(typeName); elem != nil {
+			if elem := parseTypeString(c.text(typeNode)); elem != nil {
 				types = append(types, &SliceType{Elem: elem})
 			}
+		}
+	}
+	return types
+}
+
+func (c *collector) extractParameterDeclTypes(child *gotreesitter.Node) []Type {
+	typeNode := c.childByField(child, "type")
+	if typeNode == nil {
+		return nil
+	}
+	typeName := c.text(typeNode)
+	nameCount := 0
+	for j := 0; j < int(child.NamedChildCount()); j++ {
+		gc := child.NamedChild(j)
+		if c.nodeType(gc) == "identifier" {
+			nameCount++
+		}
+	}
+	if nameCount == 0 {
+		nameCount = 1
+	}
+	var types []Type
+	for k := 0; k < nameCount; k++ {
+		if pt := parseTypeString(typeName); pt != nil {
+			types = append(types, pt)
 		}
 	}
 	return types
@@ -683,7 +774,8 @@ func (c *collector) collectImpl(n *gotreesitter.Node) {
 	receiver := c.text(name)
 	for _, method := range implBodyItems(n, c.lang) {
 		methodName := c.childByField(method, "name")
-		if c.nodeType(method) != "function_declaration" || methodName == nil {
+		mt := c.nodeType(method)
+		if (mt != "function_declaration" && mt != "fn_declaration") || methodName == nil {
 			continue
 		}
 		c.registerFunc(receiver+"."+c.text(methodName), SymImpl, &FuncType{
