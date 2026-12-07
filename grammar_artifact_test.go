@@ -119,11 +119,16 @@ func TestHighlightsQueryMatchesScriptingSyntax(t *testing.T) {
 		t.Fatalf("compile query: %v", err)
 	}
 	src := []byte(`#!/usr/bin/env ferrous-wheel
+flags! {
+	dry_run: bool = false, short: "n", "preview"
+}
 fn greet(name: string = "world") -> string => f"hello {name}"
 let mut xs = [1, 2, 3]
 let { host, port: pt } = cfg
 let [head, ...rest] = xs
 let m = map{"ok": true}
+let sq = map{n: n * n for n in 1..=4}
+let out = $` + "`echo {host}`" + `?
 let ok = 2 in 1..=5
 let n = parse("x") or err => { return 0 }
 info "status", s: color.green("ok")

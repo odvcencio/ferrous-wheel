@@ -1,0 +1,261 @@
+package ferrouswheel
+
+import (
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+)
+
+func compileAndRunFW(t *testing.T, fwSrc string, args ...string) (stdout, stderr string) {
+	t.Helper()
+	goCode, err := Transpile([]byte(fwSrc))
+	if err != nil {
+		t.Fatalf("Transpile failed: %v\nSource:\n%s", err, fwSrc)
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module fwtest\n\ngo 1.25.0\n"), 0o644); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(goCode), 0o644); err != nil {
+		t.Fatalf("write main.go: %v", err)
+	}
+	bin := filepath.Join(dir, "prog")
+	buildCmd := exec.Command("go", "build", "-buildvcs=false", "-o", bin, ".")
+	buildCmd.Dir = dir
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("go build failed: %v\n%s\nGenerated Go:\n%s", err, out, goCode)
+	}
+	runCmd := exec.Command(bin, args...)
+	var outBuf, errBuf strings.Builder
+	runCmd.Stdout = &outBuf
+	runCmd.Stderr = &errBuf
+	if err := runCmd.Run(); err != nil {
+		t.Fatalf("run failed: %v\nstdout:\n%s\nstderr:\n%s\nGenerated Go:\n%s", err, outBuf.String(), errBuf.String(), goCode)
+	}
+	return outBuf.String(), errBuf.String()
+}
+
+func TestShellCommandArgvSafetyAndMethods(t *testing.T) {
+	fw := `#!/usr/bin/env ferrous-wheel
+// Injection payload must arrive as a single literal argument, never shell-expanded.
+let payload = "hello; echo INJECTED $(uname)"
+let echoed = $` + "`" + `printf '%s' {payload}` + "`" + `?
+fmt.Println("ECHO:" + echoed)
+
+// Spread arguments
+let extra = ["alpha", "beta"]
+let joined = $` + "`" + `printf '%s|%s' {...extra}` + "`" + `.Text()?
+fmt.Println("SPREAD:" + joined)
+
+// Lines + StdinString + Env
+let lines = $` + "`" + `cat` + "`" + `.StdinString("one\ntwo\nthree\n").Lines()?
+fmt.Println(f"LINES:{len(lines)}:{lines[1]}")
+
+// Ok() and fallback ` + "`or`" + `
+let okTrue = $` + "`" + `true` + "`" + `.Ok()
+let okFalse = $` + "`" + `false` + "`" + `.Ok()
+let fallback = $` + "`" + `false` + "`" + ` or "recovered"
+fmt.Println(f"OK:{okTrue}:{okFalse}:{fallback}")
+
+// Standalone statement shorthand
+$` + "`" + `true` + "`" + `?
+
+// JSON Decode
+type item struct {
+	Name  string ` + "`json:\"name\"`" + `
+	Count int    ` + "`json:\"count\"`" + `
+}
+var decoded item
+$` + "`" + `printf '%s' '{"name":"wheel","count":7}'` + "`" + `.Decode(&decoded)?
+fmt.Println(f"JSON:{decoded.Name}:{decoded.Count}")
+
+// Double-quoted $"..." form, raw double-quoted interpolation, and single-quoted literal
+let msg = "world"
+let dq = $"printf '%s' {msg}"
+let dqOut = dq.Text()?
+fmt.Println("DQ:" + dqOut)
+let rawDQ = $` + "`" + `printf '%s' "hi {msg}"` + "`" + `.Text()?
+fmt.Println("RAWDQ:" + rawDQ)
+let sqOut = $` + "`" + `printf '%s' 'literal {nointerp}'` + "`" + `.Text()?
+fmt.Println("SQ:" + sqOut)
+`
+	// Verify lint has zero unused-let or redundant-try warnings for $`...`?
+	diags, err := Lint([]byte(fw))
+	if err != nil {
+		t.Fatalf("Lint failed: %v", err)
+	}
+	for _, d := range diags {
+		if d.Rule == "unused-let" || d.Rule == "redundant-try" {
+			t.Fatalf("unexpected lint warning: %+v", d)
+		}
+	}
+
+	stdout, _ := compileAndRunFW(t, fw)
+	for _, want := range []string{
+		"ECHO:hello; echo INJECTED $(uname)",
+		"SPREAD:alpha|beta",
+		"LINES:3:two",
+		"OK:true:false:recovered",
+		"JSON:wheel:7",
+		"DQ:world",
+		"RAWDQ:hi world",
+		"SQ:literal {nointerp}",
+	} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("expected stdout to contain %q, got:\n%s", want, stdout)
+		}
+	}
+	if strings.Contains(stdout, "\nINJECTED") {
+		t.Fatalf("shell injection occurred! stdout:\n%s", stdout)
+	}
+}
+
+func TestShellCommandCwdAndEnv(t *testing.T) {
+	tmp := t.TempDir()
+	fw := `let out = $` + "`" + `pwd` + "`" + `.Cwd(os.Args[1]).Text()?
+let envOut = $` + "`" + `env` + "`" + `.Env("FW_TEST_VAR", "magic42").Lines()?
+let found = [l for l in envOut if l == "FW_TEST_VAR=magic42"]
+fmt.Println(f"PWD:{out}")
+fmt.Println(f"ENV:{len(found)}")
+`
+	stdout, _ := compileAndRunFW(t, fw, tmp)
+	realTmp, _ := filepath.EvalSymlinks(tmp)
+	if !strings.Contains(stdout, "PWD:"+realTmp) && !strings.Contains(stdout, "PWD:"+tmp) {
+		t.Fatalf("expected PWD %q (or %q), got:\n%s", realTmp, tmp, stdout)
+	}
+	if !strings.Contains(stdout, "ENV:1") {
+		t.Fatalf("expected ENV:1, got:\n%s", stdout)
+	}
+}
+
+func TestFlagsBlockDeclarativeAndLoggingHook(t *testing.T) {
+	fw := `flags! {
+	dry_run: bool = false, short: "n", "preview actions"
+	port: int = 8080, short: "p", "listen port"
+	host: string = "localhost", "bind host"
+	tags: []string, short: "t", "repeatable tag"
+	timeout: time.Duration = 5 * time.Second, "timeout"
+	verbose: bool = false, short: "v", "verbose logging"
+}
+
+debug "debug-visible", port: port
+fmt.Println(f"dry_run={dry_run} port={port} host={host} tags={strings.Join(tags, ",")} timeout={timeout} rest={strings.Join(flag.Args(), ",")}")
+`
+	stdout, stderr := compileAndRunFW(t, fw, "--dry-run", "-p", "9090", "-t", "a", "--tags", "b", "-v", "pos1")
+	wantOut := "dry_run=true port=9090 host=localhost tags=a,b timeout=5s rest=pos1"
+	if strings.TrimSpace(stdout) != wantOut {
+		t.Fatalf("expected stdout %q, got %q", wantOut, strings.TrimSpace(stdout))
+	}
+	if !strings.Contains(stderr, "debug-visible") || !strings.Contains(stderr, "port=9090") {
+		t.Fatalf("expected verbose flag to enable debug logging on stderr, got:\n%s", stderr)
+	}
+}
+
+func TestFlagsBlockFormatterIdempotent(t *testing.T) {
+	src := "flags! {\n\tdry_run :  bool  =  false ,  short : \"n\" ,  \"preview\"\n\tport:int=8080,\"listen\"\n}\n"
+	formatted, err := Format([]byte(src))
+	if err != nil {
+		t.Fatalf("Format failed: %v", err)
+	}
+	want := "flags! {\n\tdry_run: bool = false, short: \"n\", \"preview\"\n\tport: int = 8080, \"listen\"\n}\n"
+	if string(formatted) != want {
+		t.Fatalf("unexpected formatted flags!:\ngot:\n%s\nwant:\n%s", formatted, want)
+	}
+	again, err := Format(formatted)
+	if err != nil {
+		t.Fatalf("second Format failed: %v", err)
+	}
+	if string(again) != string(formatted) {
+		t.Fatalf("formatter not idempotent:\nfirst:\n%s\nsecond:\n%s", formatted, again)
+	}
+}
+
+func TestLogConfigFormatJSONAndTimeModes(t *testing.T) {
+	t.Run("json format", func(t *testing.T) {
+		fw := `log.config!(level: .debug, format: .json, time: .none)
+debug "hello json", count: 3
+`
+		_, stderr := compileAndRunFW(t, fw)
+		line := strings.TrimSpace(stderr)
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("expected valid JSON log line, got %q: %v", line, err)
+		}
+		if rec["msg"] != "hello json" || rec["level"] != "DEBUG" {
+			t.Fatalf("unexpected JSON record: %+v", rec)
+		}
+		if _, hasTime := rec["time"]; hasTime {
+			t.Fatalf("expected time omitted with time: .none, got %+v", rec)
+		}
+	})
+
+	t.Run("wall clock time", func(t *testing.T) {
+		fw := `log.config!(level: .info, format: .pretty, time: .wall)
+info "wall msg"
+`
+		_, stderr := compileAndRunFW(t, fw)
+		if !regexp.MustCompile(`^\d{2}:\d{2}:\d{2}  INFO   wall msg`).MatchString(strings.TrimSpace(stderr)) {
+			t.Fatalf("expected HH:MM:SS prefix, got %q", stderr)
+		}
+	})
+
+	t.Run("no time prefix", func(t *testing.T) {
+		fw := `log.config!(level: .info, time: .none)
+info "clean msg"
+`
+		_, stderr := compileAndRunFW(t, fw)
+		if !strings.HasPrefix(strings.TrimSpace(stderr), "INFO   clean msg") {
+			t.Fatalf("expected no timestamp prefix, got %q", stderr)
+		}
+	})
+
+	t.Run("invalid option rejected", func(t *testing.T) {
+		if _, err := Transpile([]byte("log.config!(format: .xml)\ninfo \"x\"\n")); err == nil {
+			t.Fatal("expected error for invalid log.config! format")
+		}
+	})
+}
+
+func TestMapComprehensionsTyped(t *testing.T) {
+	fw := `let squares = map{n: n * n for n in 1..=4}
+let words = ["go", "rust", "wheel"]
+let lengths = map{w: len(w) for w in words if len(w) > 2}
+let indexed = map{i: w for i, w in words}
+let inverted = map{v: k for k, v in lengths}
+fmt.Println(f"{squares[3]} {lengths["wheel"]} {indexed[1]} {inverted[4]}")
+`
+	goCode, err := Transpile([]byte(fw))
+	if err != nil {
+		t.Fatalf("Transpile failed: %v", err)
+	}
+	for _, wantType := range []string{"map[int]int", "map[string]int", "map[int]string"} {
+		if !strings.Contains(goCode, wantType) {
+			t.Errorf("expected concrete type %q in generated Go:\n%s", wantType, goCode)
+		}
+	}
+	if strings.Contains(goCode, "map[any]") {
+		t.Errorf("unexpected untyped map[any] in generated Go:\n%s", goCode)
+	}
+	stdout, _ := compileAndRunFW(t, fw)
+	if strings.TrimSpace(stdout) != "9 5 rust rust" {
+		t.Fatalf("expected '9 5 rust rust', got %q", strings.TrimSpace(stdout))
+	}
+}
+
+func TestDebugFStrings(t *testing.T) {
+	fw := `let count = 42
+let a = 3
+let b = 4
+let ratio = 0.75
+fmt.Println(f"{count=} | {a + b = } | {ratio=:.2f} | eq={a == b} neq={a != b}")
+`
+	stdout, _ := compileAndRunFW(t, fw)
+	want := "count=42 | a + b = 7 | ratio=0.75 | eq=false neq=true"
+	if strings.TrimSpace(stdout) != want {
+		t.Fatalf("expected %q, got %q", want, strings.TrimSpace(stdout))
+	}
+}

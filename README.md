@@ -1,8 +1,8 @@
 # Ferrous Wheel
 
-Rust-inspired syntax sugar, low-level memory primitives, and concurrency patterns for Go. Generic enums, `derive`, `impl`, and dozens of other language features compile to standard Go. No runtime library, no CGO.
+A scripting-friendly, Rust-inspired superset of Go with zero-ceremony scripts, argv-safe command templates, declarative CLI flags, sum types, pattern matching, structured concurrency, and low-level memory primitives. Everything compiles to standard Go with no runtime library and no CGO.
 
-Built on [gotreesitter](https://github.com/odvcencio/gotreesitter)'s `grammargen` — a pure-Go grammar generator with production-grade Go grammar support (100% parity with tree-sitter's C implementation). Original idea inspired by [dingo](https://github.com/MadAppGang/dingo).
+Built on [gotreesitter](https://github.com/odvcencio/gotreesitter)'s `grammargen` — a pure-Go grammar generator with a verified embedded grammar artifact (`GLR=0`). Original idea inspired by [dingo](https://github.com/MadAppGang/dingo).
 
 ## Agent Skill
 
@@ -10,38 +10,25 @@ Agents working with Ferrous Wheel should use the [using-ferrous-wheel](https://g
 
 ## Quick taste
 
+Write a self-contained executable script with zero boilerplate — no `package main`, no `import` list, no `if err != nil` pyramid:
+
 ```fw
-package main
+#!/usr/bin/env ferrous-wheel
 
-import (
-    "fmt"
-    "os"
-)
-
-enum Color { Red, Green, Blue(int) }
-
-derive Stringer for Color
-
-func loadConfig(path string) (string, error) {
-    let data = os.ReadFile(path)?
-    let mut result = if len(data) > 0 { string(data) } else { "default" }
-    result = fmt.Sprintf("[config] %s", result)
-    return result, nil
+flags! {
+    dir: string = ".", short: "d", "repository directory"
+    verbose: bool = false, short: "v", "enable debug logs"
 }
 
-func main() {
-    let colors = [Color{} for _ in 0..3]
+let branch = $`git -C {dir} rev-parse --abbrev-ref HEAD`?
+let files = $`git -C {dir} ls-files`.Lines()?
+let by_ext = map{filepath.Ext(f): f for f in files if filepath.Ext(f) != ""}
 
-    for c in colors {
-        unless c.tag == 0 {
-            fmt.Println(c)
-        }
-    }
-
-    let name = "world"
-    fmt.Println(f"Hello, {name}!")
-}
+debug "scanned repo", branch, count: len(files)
+info f"on {color.cyan(branch)} with {len(files)} tracked files ({len(by_ext)} extensions)"
 ```
+
+Or use Ferrous Wheel as a full Go superset for libraries and binaries (`enum`, `derive`, `impl`, `match`, `fn`, generics, concurrency, `mmap`, `arena`).
 
 ## Install
 
@@ -73,14 +60,18 @@ exit code.
 
 ## Usage
 
-These commands are available in v0.8.0.
-
 ```bash
-ferrous-wheel emit  myfile.fw                      # transpile to Go on stdout
-ferrous-wheel run   myfile.fw                      # transpile + execute
-ferrous-wheel run --cwd ./work myfile.fw -- "two words"
+ferrous-wheel myfile.fw --arg value                # direct script shorthand (shebang-ready)
+ferrous-wheel run   myfile.fw                      # transpile + cached compile + execute
+ferrous-wheel run   --cwd ./work myfile.fw -- "two words"
+ferrous-wheel run   - -- arg1 < script.fw          # run a script from stdin
+ferrous-wheel -e    'fmt.Println(2 + 40)'          # inline one-liner (or `eval`)
+ferrous-wheel eval  --cwd ./work 'fmt.Println($`pwd`?)'
+ferrous-wheel emit  myfile.fw                      # transpile to Go on stdout (`-` for stdin)
 ferrous-wheel build myfile.fw -o dist/myapp        # compile a native binary
 ferrous-wheel package --compiler-sha256 HEX --go-version go1.25.1 --go-sha256 HEX --target linux/amd64 --out dist/pkg myfile.fw
+ferrous-wheel cache dir                            # show compiled script cache directory
+ferrous-wheel cache clean                          # clear compiled script cache
 ferrous-wheel fmt   myfile.fw                      # format .fw source (stdout)
 ferrous-wheel fmt   -w myfile.fw                   # format in-place
 ferrous-wheel fmt   --check myfile.fw              # check formatting (CI)
@@ -88,13 +79,9 @@ ferrous-wheel lint  myfile.fw                      # run lint rules
 ferrous-wheel lsp                                  # start language server
 ```
 
-`emit` writes standard Go source to stdout with a generated-file header. `run`
-uses the caller's working directory by default, or the directory set by
-`--cwd`. It passes each argument after `--` to the program and returns the
-program's exit code. `build` accepts `-o` for the output path. `fmt` formats
-`.fw` source files (tabs, operator spacing, match arm alignment). `lint` runs
-19 built-in rules and reports diagnostics. Errors block transpilation;
-warnings do not.
+`run` (and direct `ferrous-wheel <script.fw> [args]`) starts in the caller's working directory unless `--cwd` is set, forwards arguments, propagates signals to the child process group, and returns the script's exact exit code. Single-file and inline runs cache compiled binaries by content, `go.mod`/`go.sum`, local module imports, and Go toolchain hash (override with `FW_CACHE_DIR` or disable with `FW_NO_CACHE=1`), so unchanged scripts start in milliseconds.
+
+`emit` writes standard Go source to stdout with a generated-file header (accepts `-` for stdin). `build` accepts `-o` for the output path. `fmt` formats `.fw` source files (tabs, operator spacing, match arm alignment, `flags!` fields). `lint` runs 19 built-in rules and reports diagnostics; errors block transpilation while warnings do not.
 
 `package` checks the SHA-256 values of the running compiler and Go executable.
 It also checks the exact Go version. Pass `--go PATH` to select the Go
@@ -178,6 +165,83 @@ behavior. The package manifest has its own schema version.
 Generated Go is a build artifact. Its text and private helper names can
 change between compiler releases. Build it with the compiler and Go version
 that the package manifest records. Keep `.fw` files as the source of record.
+
+---
+
+## Scripting
+
+### Script mode & shebangs
+
+Omit `package main` and `func main()` to write a script directly at top level. Ferrous Wheel wraps top-level statements into `_fwScript() error` called from `main()`, prints any returned error to stderr, and exits `1`:
+
+```fw
+#!/usr/bin/env ferrous-wheel
+
+let raw = os.ReadFile("go.mod")?
+let lines = strings.Split(strings.TrimSpace(string(raw)), "\n")
+fmt.Println(f"go.mod has {len(lines)} lines")
+```
+
+- **Auto-imports in script mode**: Unqualified references to common Go stdlib packages (`bufio`, `bytes`, `context`, `errors`, `exec`, `filepath`, `flag`, `fmt`, `http`, `io`, `json`, `maps`, `math`, `os`, `regexp`, `slices`, `sort`, `strconv`, `strings`, `sync`, `time`, `url`) as well as `ops` and `hostfs` are imported automatically — including inside `f"..."` and ``$`...` `` interpolations — unless shadowed by a local declaration.
+- **Top-level `?` and `defer!`**: Work directly at script scope, and `fn main() -> error` / `func main() error` wrap cleanly into standard Go `main()`.
+
+### Argv-safe command templates (``$`...` `` / `$"..."`)
+
+Run external programs concisely **without `/bin/sh`**. Templates are tokenized into discrete `argv` elements at compile time, so interpolated `{var}` values can never cause shell injection:
+
+```fw
+let dir = "./my repo"
+let sha = $`git -C {dir} rev-parse --short HEAD`?           // shorthand for .Text()?
+$`go test ./...`?                                           // statement shorthand for .Run()? (streams stdout/stderr)
+
+let extra = ["--stat", "--oneline"]
+let log_lines = $`git log -n 5 {...extra}`.Cwd(dir).Lines()? // {...slice} spreads []string args
+
+let clean = $`git diff --quiet`.Ok()                         // true iff exit status 0
+let tag = $`git describe --tags --abbrev=0` or "v0.0.0"      // inline fallback on error
+
+var info struct { Name string `json:"name"` }
+$`gh repo view --json name`.Decode(&info)?                   // JSON stdout -> struct
+```
+
+Available chainable methods: `.Cwd(dir)` / `.Dir(dir)`, `.Env(k, v)`, `.Stdin(r)`, `.StdinString(s)`, `.Timeout(d)`.
+Available execution methods: `.Text()`, `.Raw()`, `.Bytes()`, `.Lines()`, `.Output()`, `.Decode(&dst)`, `.Run()`, `.Quiet()`, `.Ok()`.
+Inside ``$`...` ``, double quotes group spaces while still interpolating `{expr}`, and single quotes preserve literal text.
+
+### Declarative CLI flags (`flags!`)
+
+Declare typed CLI flags without pointer boilerplate. Snake-case names automatically register kebab-case CLI flags (`dry_run` → `--dry-run`), and `short:` adds a shorthand alias sharing the same variable:
+
+```fw
+flags! {
+    dry_run: bool = false, short: "n", "preview actions without applying"
+    port: int = 8080, short: "p", "listen port"
+    host: string = "127.0.0.1", "bind address"
+    tags: []string, short: "t", "repeatable tag flag"
+    timeout: time.Duration = 10 * time.Second, "request timeout"
+    verbose: bool = false, short: "v", "enable debug logging"
+}
+
+debug "parsed flags", host, port, dry_run
+let positional = flag.Args()
+```
+
+Supported types: `bool`, `string`, `int`, `int64`, `uint`, `uint64`, `float64`, `time.Duration`, and repeatable `[]string`. When the script uses the logging DSL, `verbose: bool` and `quiet: bool` automatically switch the logger level to `debug` / `warn`.
+
+### Concise `fn` declarations, defaults, and named arguments
+
+```fw
+fn connect(host: string, port: int = 8080, tls: bool = true) -> string =>
+    f"{tls ? "https" : "http"}://{host}:{port}"
+
+fn main {
+    let url = connect("api.example.com", tls: false)
+    let custom = connect(port: 9000, host: "localhost")
+    fmt.Println(url, custom)
+}
+```
+
+Single-expression `=>` bodies infer their return type automatically. Inside `impl` blocks, methods support `self`, `mut self` (pointer receiver), and `Self` as the receiver type alias.
 
 ---
 
@@ -285,28 +349,15 @@ Built-in `Result` and `Option` helpers are injected only when that helper family
 ### Match expressions
 
 ```fw
-func describe(val interface{}) string {
-    return match val {
-        1 => "one",
-        2 => "two",
-        3 => "three",
-    }
+fn describe(shape Shape) string => match shape {
+    Circle(r) if r > 10.0 => f"big circle ({r:.1f})"
+    Circle(r) => f"circle ({r:.1f})"
+    Rect(w, h) => f"rect {w}x{h}"
+    _ => "other"
 }
 ```
 
-### Match with guard clauses
-
-```fw
-func classify(n int) string {
-    return match n {
-        0 => "zero",
-        n if n < 0 => "negative",
-        n if n > 100 => "large",
-        n if n % 2 == 0 => "small even",
-        _ => "small odd",
-    }
-}
-```
+`match` supports newline-separated or comma-separated arms, `_` catch-alls, variable binders with guards (`n if n > 0`), enum variant payload destructuring, multi-statement block arms, and void statement-position matches.
 
 ### If-let — conditional binding
 
@@ -324,14 +375,15 @@ func process(user *User) {
 
 ## Expressions and bindings
 
-### Let bindings — immutable by default
+### Let bindings and destructuring — immutable by default
 
 ```fw
 let x = 42                                      // immutable — reassignment is a compile error
-let mut counter = 0                              // mutable — reassignment allowed
-let name = "Alice"
+let mut counter = 0                             // mutable — reassignment allowed
+let name: string = "Alice"                      // optional type annotation
 let (host, port) = parseAddr("localhost:8080")
-let mut (a, b) = getCoords()                    // mutable multi-binding
+let { Host: h, Port } = cfg                     // struct destructuring (with optional alias)
+let [head, ...rest] = [1, 2, 3, 4]              // slice destructuring with rest
 ```
 
 Go-native `:=` and `var` remain unrestricted. Immutability is a compile-time check — both `let` and `let mut` emit `:=` in Go.
@@ -339,34 +391,42 @@ Go-native `:=` and `var` remain unrestricted. Immutability is a compile-time che
 ### Lambdas
 
 ```fw
-let double = fn(x) x * 2
+let answer = fn() 42
+let double = fn(x) => x * 2
 let add = fn(x, y) { return x + y }
 let greet = fn(name) f"Hello, {name}!"
 
 let sorted = sort(items, fn(a, b) a.Score > b.Score)
 ```
 
-### F-strings — string interpolation
+### F-strings — rich string interpolation
 
 ```fw
 let name = "world"
-let count = 42
-fmt.Println(f"Hello, {name}! You have {count} items.")
-fmt.Println(f"Total: {price * quantity}")
+let ratio = 0.75
+fmt.Println(f"Hello, {name}! Progress: {ratio * 100:.1f}%")   // %% auto-escaped, format specs
+fmt.Println(f"{name=} {ratio=:.2f}")                          // debug shorthand -> name=world ratio=0.75
+fmt.Println(f"JSON: {{\"ok\": true}}")                        // {{ / }} literal braces
+
+let report = f`
+Host: {cfg.Host}
+User: "{user.Name}"
+`                                                             // raw multiline f-string
 ```
 
 ### Null coalescing — works on ALL types
 
 ```fw
 let name = username ?? "anonymous"     // string: empty → default
-let count = getCount() ?? 0           // int: zero → default
-let user = findUser(id) ?? fallback   // pointer: nil → default
+let count = getCount() ?? 0            // int: zero → default
+let user = findUser(id) ?? fallback    // pointer: nil → default
 ```
 
-### Safe navigation
+### Safe navigation and safe method calls
 
 ```fw
 let city = user?.Address?.City
+let upper = user?.Name?.ToUpper()
 let name = getManager()?.Name ?? "unassigned"
 ```
 
@@ -386,34 +446,50 @@ let y = if n > 0 { "positive" } else if n == 0 { "zero" } else { "negative" }
 
 `if`/`else` in expression position (let RHS, return, call args) compiles to an IIFE. `else` is required. `try`/`?` inside branches is disallowed (would return from the IIFE, not the enclosing function).
 
-### Error propagation
+### Error propagation (`try`, `?`, and inline `or`)
 
 ```fw
-func readData(path string) ([]byte, error) {
+fn readData(path: string) -> ([]byte, error) {
     let file = try os.Open(path)         // prefix try
-    let data = io.ReadAll(file)?          // postfix ?
+    defer! file.Close()
+    let data = io.ReadAll(file)?         // postfix ? (also works inline & on error-only calls)
     return data, nil
+}
+
+// Inline error / map-lookup fallback:
+let text = readFile("config.json") or "{}"
+let port = cfg["port"] or 8080
+let data = fetch(url) or err => {
+    warn "fetch failed", err
+    return fallbackData
 }
 ```
 
-Both `try` (prefix) and `?` (postfix) strip the error from `(T, error)` and propagate on failure. Use `try` for statement-level readability, `?` for inline/chained expressions. The enclosing function must return `error`.
+Both `try` and `?` strip the error from `(T, error)` (or check single-`error` calls) and propagate on failure. `?` works inline in statements, in `fn main() -> error`, and at top level in script mode.
 
-### List comprehensions
+### Collection literals, comprehensions, ranges, and `in`
 
 ```fw
-let squares = [x * x for x in 0..10]
-let evens = [x for x in items if x % 2 == 0]
-let names = [user.Name for user in users if user.Active]
+let nums = [1, 2, 3, 4]                                   // typed []int literal
+let ages = map{"alice": 30, "bob": 25}                    // typed map[string]int literal
+
+let squares = [x * x for x in 1..=5]                      // inclusive range ..=
+let labeled = [f"{i}:{w}" for i, w in words if len(w) > 2]
+let by_len = map{w: len(w) for w in words if len(w) > 2}  // typed map comprehension
+let inverted = map{v: k for k, v in ages}
+
+if 3 in 1..=5 && "alice" in ages && "go" in "golang" {
+    fmt.Println("all matched")
+}
 ```
 
 ### Pipe operator
 
 ```fw
 let result = rawData
-    |> parse
-    |> validate
-    |> normalize
-    |> store
+    |> strings.TrimSpace
+    |> strings.Split(_, "\n")                             // _ placeholder for multi-arg calls
+    |> fn(lines) => [strings.ToLower(l) for l in lines]
 ```
 
 ---
@@ -714,10 +790,13 @@ time "database query" {
 ### `log.config!` — top-level directive
 
 ```fw
-log.config!(level: .info)
+log.config!(level: .debug, format: .pretty, time: .wall)
 ```
 
-Sets the minimum log level for the whole file. Must appear at package scope. `log.config!` also accepts `time:` and `format:` keys syntactically, but they're not wired to any behavior yet — `level:` is the only option that currently has an effect.
+Configures the default `log/slog` logger for the file (can be overridden at runtime via `FW_LOG` and `FW_LOG_FORMAT`):
+- `level`: `.trace`, `.debug`, `.info` (default), `.warn`, `.error`
+- `format`: `.pretty` (default) or `.json`
+- `time`: `.relative` (default elapsed seconds), `.wall` (`HH:MM:SS`), or `.none`
 
 ### `color.*` — styled output helpers
 
@@ -726,9 +805,7 @@ fmt.Println(color.bold(color.red("FAILED")))
 fmt.Println(color.green("ok"))
 ```
 
-Available styles: `red`, `green`, `yellow`, `blue`, `magenta`, `cyan`, `gray`, `bold`, `dim`, `italic`, `underline`.
-
-> **Gotcha:** unlike the `with`/`time`/`info`/`warn`/etc. logging keywords (which are deliberately lexed as plain identifiers with the keyword text validated at transpile time — see `grammar.go`'s `log_with_block`/`log_time_block` comments), `color.*` is matched by a grammar rule that lexes `color` as a literal keyword token. That makes `color` a de facto reserved word: using it as *any* identifier — a variable (`color := "red"`), a function name (`func color() ...`), even just reading one (`fmt.Println(color)`) — currently fails to parse, not just calling `color.foo(...)`. There's no workaround short of renaming; this is a known, unfixed inconsistency in the logging/color DSL grammar (tracked for a follow-up that would apply the same identifier + runtime-validation pattern `with`/`time` already use).
+Available styles: `red`, `green`, `yellow`, `blue`, `magenta`, `cyan`, `gray`, `bold`, `dim`, `italic`, `underline`. Callees are matched as single `color.<style>` tokens, so `color` and style names remain ordinary identifiers (`let color = "blue"` works cleanly). Automatically disables ANSI escapes when stdout is not a TTY or `NO_COLOR`/`FW_NO_COLOR` is set.
 
 ---
 
@@ -830,18 +907,16 @@ func processCSV(path string) []Record {
 
 - All output is standard Go. No runtime library, no hidden dependencies.
 - `let` bindings are immutable by default; `let mut` opts into reassignment. Go-native `:=`/`var` remain unrestricted.
-- Bidirectional type inference with constraint solving resolves concrete types through FW constructs (ternary, match, if-expressions, lambdas, pipelines). `interface{}` in generated code only appears when the source actually uses `any`.
-- Lambda parameter types are inferred from call-site context — `Map(items, fn(x) x * 2)` infers `x` as `int` from `Map`'s signature.
+- Bidirectional type inference with constraint solving resolves concrete types through FW constructs (ternary, match, if-expressions, lambdas, pipelines, list/map literals & comprehensions, command templates). `interface{}` / `any` only appears when types are genuinely unresolved or explicitly `any`.
+- Lambda parameter types are inferred from call-site and pipeline context — `Map(items, fn(x) => x * 2)` and `"hi" |> fn(s) => s + "!"` infer parameter types automatically.
 - Generic support covers plain Go generics plus FW-native `enum`, `derive`, and `impl` constructs.
-- `??` uses typed zero-value checks when the type is resolved; falls back to `reflect.ValueOf` only when type information is unavailable.
-- `match` is exhaustive at runtime — unmatched values panic.
-- `?.` uses direct field access when the object type is resolved; falls back to reflection only for unresolved types.
-- Built-in `Result` and `Option` helpers are injected only when actually used.
+- `??` and `?.` evaluate their receiver once and use typed checks when the type is resolved; reflection fallback is emitted only for unresolved types.
+- `match` supports `_` wildcards, variable binders, guards, and enum payload destructuring; unmatched non-exhaustive expression matches panic at runtime.
+- Argv-safe command templates (``$`...` ``) tokenize directly into `[]string` argv arrays and never invoke a shell.
+- Built-in helpers (`Result`, `Option`, `_fwCmd`, `_fwlogHandler`, etc.) are injected only when actually used.
 - 19 built-in lint rules run automatically before transpilation. Errors block, warnings report.
-- Concurrency primitives compile to Go patterns (`sync.WaitGroup`, `select`, channels).
-- `arena` generates bump-allocation helpers; `mmap` validates `[]byte` targets.
-- Ferrous Wheel feature keywords are parsed contextually inside `.fw` files.
-- Auto-injected imports: `fmt`, `reflect`, `unsafe`, `runtime`, `os`, `syscall`, `sync`, `time` — only when the corresponding feature is used.
+- Embedded verified `grammar.bin` loads instantaneously with zero runtime grammar compilation (`GLR=0`).
+- Auto-injected imports: feature helpers plus common stdlib/`ops`/`hostfs` packages in script mode — only when actually referenced.
 
 ## How it works
 

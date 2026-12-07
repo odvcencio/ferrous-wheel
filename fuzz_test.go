@@ -128,6 +128,9 @@ func main() {
 		// package_clause siblings and was echoed straight through, which
 		// real Go rejects ("expected declaration, found 'package'").
 		"package A\npackage A",
+		// Scripting ergonomics seeds (PR #17 + scripting extras):
+		"#!/usr/bin/env ferrous-wheel\nflags! {\n\tport: int = 8080, short: \"p\", \"listen port\"\n}\nlet sq = map{n: n * n for n in 1..=4}\nlet out = $`echo {port}`?\nfmt.Println(f\"{port=} {out} {sq[2]}\")\n",
+		"log.config!(level: .debug, format: .json, time: .none)\ninfo \"ready\"\n",
 	}
 	for _, seed := range seeds {
 		f.Add(seed)

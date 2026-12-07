@@ -198,11 +198,28 @@ func (t *fwTranspiler) emitLogConfig(n *gotreesitter.Node) string {
 
 		switch key {
 		case "level":
-			t.logConfigLevel = val
+			switch val {
+			case "trace", "debug", "info", "warn", "error":
+				t.logConfigLevel = val
+			default:
+				t.transpileErrors = append(t.transpileErrors, fmt.Errorf("log.config!: invalid level .%s (expected .trace, .debug, .info, .warn, or .error)", val))
+			}
 		case "format":
-			t.logConfigFormat = val
+			switch val {
+			case "pretty", "json":
+				t.logConfigFormat = val
+			default:
+				t.transpileErrors = append(t.transpileErrors, fmt.Errorf("log.config!: invalid format .%s (expected .pretty or .json)", val))
+			}
 		case "time":
-			t.logConfigTime = val
+			switch val {
+			case "relative", "wall", "none":
+				t.logConfigTime = val
+			default:
+				t.transpileErrors = append(t.transpileErrors, fmt.Errorf("log.config!: invalid time .%s (expected .relative, .wall, or .none)", val))
+			}
+		default:
+			t.transpileErrors = append(t.transpileErrors, fmt.Errorf("log.config!: unknown option %q (expected level, format, or time)", key))
 		}
 	}
 	return "" // config is consumed at init-time, no inline code
@@ -226,6 +243,15 @@ func (t *fwTranspiler) buildLogHelper() string {
 		}
 	}
 
+	format := "pretty"
+	if t.logConfigFormat != "" {
+		format = t.logConfigFormat
+	}
+	timeMode := "relative"
+	if t.logConfigTime != "" {
+		timeMode = t.logConfigTime
+	}
+
 	// Set import flags needed by the helper
 	t.needsFmt = true
 	t.needsOS = true
@@ -233,7 +259,7 @@ func (t *fwTranspiler) buildLogHelper() string {
 	t.needsSlog = true
 	t.needsContext = true
 
-	return fmt.Sprintf(fwlogHelperTemplate, level)
+	return fmt.Sprintf(fwlogHelperTemplate, level, format, timeMode)
 }
 
 func (t *fwTranspiler) collectLogAttrs(n *gotreesitter.Node) []string {

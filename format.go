@@ -105,6 +105,12 @@ func (f *formatter) formatNode(n *gotreesitter.Node, depth int) {
 	case "enum_declaration":
 		f.formatEnumDecl(n, depth)
 		return
+	case "flag_field":
+		f.formatFlagField(n, depth)
+		return
+	case "flag_short_opt":
+		f.formatFlagShortOpt(n, depth)
+		return
 	}
 
 	childCount := n.ChildCount()
@@ -766,4 +772,45 @@ func (f *formatter) formatFnParam(n *gotreesitter.Node, depth int) {
 		}
 	}
 	f.emitChild(n, depth)
+}
+
+func (f *formatter) formatFlagField(n *gotreesitter.Node, depth int) {
+	f.emitGap(n.StartByte())
+	for i := 0; i < n.ChildCount(); i++ {
+		child := n.Child(i)
+		if child == nil {
+			continue
+		}
+		f.pos = child.StartByte()
+		switch f.nodeType(child) {
+		case ":":
+			f.out.WriteString(": ")
+			f.pos = child.EndByte()
+		case "=":
+			f.out.WriteString(" = ")
+			f.pos = child.EndByte()
+		case ",":
+			f.out.WriteString(", ")
+			f.pos = child.EndByte()
+		default:
+			f.emitChild(child, depth)
+		}
+	}
+}
+
+func (f *formatter) formatFlagShortOpt(n *gotreesitter.Node, depth int) {
+	f.emitGap(n.StartByte())
+	for i := 0; i < n.ChildCount(); i++ {
+		child := n.Child(i)
+		if child == nil {
+			continue
+		}
+		f.pos = child.StartByte()
+		if f.nodeType(child) == ":" {
+			f.out.WriteString(": ")
+			f.pos = child.EndByte()
+			continue
+		}
+		f.emitChild(child, depth)
+	}
 }

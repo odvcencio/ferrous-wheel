@@ -252,7 +252,10 @@ func packageSource(options packageOptions) (returnErr error) {
 		if err != nil {
 			return err
 		}
-		defer single.cleanup()
+		defer func() { single.cleanup() }()
+		if err := single.ensureBuildDir(); err != nil {
+			return err
+		}
 		source = single.source
 	}
 	outputDir, err := filepath.Abs(options.OutputDir)

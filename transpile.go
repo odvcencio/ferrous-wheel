@@ -395,11 +395,11 @@ func validateTryUsage(root *gotreesitter.Node, lang *gotreesitter.Language, src 
 	validateTryNode := func(n *gotreesitter.Node) error {
 		isPostfix := n.Type(lang) == "postfix_try"
 		expr := unwrapParens(n.ChildByFieldName("expr", lang))
-		if expr == nil || expr.Type(lang) != "call_expression" {
+		if expr == nil || (expr.Type(lang) != "call_expression" && expr.Type(lang) != "shell_command") {
 			if isPostfix {
-				return fmt.Errorf("? currently only supports direct call expressions")
+				return fmt.Errorf("? currently only supports direct call expressions or command templates")
 			}
-			return fmt.Errorf("try currently only supports direct call expressions")
+			return fmt.Errorf("try currently only supports direct call expressions or command templates")
 		}
 		if !trySiteSupported(n) {
 			if isPostfix {
@@ -717,13 +717,14 @@ func TranspileWithOptions(source []byte, opts TranspileOptions) (string, []Warni
 		env.InferCtx = inferCtx
 	}
 	t := &fwTranspiler{
-		src:          source,
-		lang:         lang,
-		sourceFile:   sourceLabel,
-		typeEnv:      env,
-		inferCtx:     inferCtx,
-		lintRan:      opts.LintRan,
-		extraImports: scriptExtraImports,
+		src:             source,
+		lang:            lang,
+		sourceFile:      sourceLabel,
+		typeEnv:         env,
+		inferCtx:        inferCtx,
+		lintRan:         opts.LintRan,
+		extraImports:    scriptExtraImports,
+		fileUsesLogging: treeUsesLogging(root, lang),
 	}
 	t.collectFnSignatures(root)
 
@@ -737,9 +738,9 @@ func TranspileWithOptions(source []byte, opts TranspileOptions) (string, []Warni
 	// Detect Result[T] and Option[T] usage in the transpiled output
 	t.detectGenericTypes(result)
 
-	result = t.injectImports(result)
 	result = t.injectGenericTypes(result, opts)
 	result = t.injectSupportCode(result)
+	result = t.injectImports(result)
 	if _, err := goparser.ParseFile(token.NewFileSet(), "generated.go", result, 0); err != nil {
 		if errSourceLabel != "" {
 			return "", t.warnings, fmt.Errorf("generated Go from %s is invalid: %w", errSourceLabel, err)
@@ -750,51 +751,55 @@ func TranspileWithOptions(source []byte, opts TranspileOptions) (string, []Warni
 }
 
 type fwTranspiler struct {
-	src                 []byte
-	lang                *gotreesitter.Language
-	sourceFile          string // original .fw filename for //line directives
-	typeEnv             *TypeEnv
-	inferCtx            *InferenceContext
-	warnings            []Warning
-	transpileErrors     []error
-	needsReflect        bool
-	needsFmt            bool
-	needsJSON           bool
-	needsResultType     bool
-	needsOptionType     bool
-	needsUnsafe         bool
-	needsRuntime        bool
-	needsOS             bool
-	needsSyscall        bool
-	needsSync           bool
-	needsTime           bool
-	needsBreaker        bool
-	needsThrottle       bool
-	needsFanIn          bool
-	needsUnsafeCast     bool
-	needsStrings        bool
-	needsSlices         bool
-	needsContainsHelper bool
-	needsSlog           bool   // log/slog import
-	needsContext        bool   // context import (for slog.Log with trace level)
-	needsLogHelper      bool   // pretty-print handler + init (defines _fwLevelTrace const)
-	needsColorHelper    bool   // fwcolor() helper
-	needsTimeBlock      bool   // tree-drawing prefix helper
-	needsFlagHelper     bool   // auto-injected -v/--quiet flags
-	logConfigLevel      string // from log.config! directive
-	logConfigFormat     string // from log.config! directive
-	logConfigTime       string // from log.config! directive
-	timeBlockCounter    int    // unique var names for time blocks
-	lintRan             bool   // true if lint already ran; skip duplicate checks
-	implReceiver        string // non-empty when inside an impl block
-	lastPipeValue       string // set by emitPipeline for selector reconstruction
-	tryTargets          []tryTarget
-	tryCounter          int
-	tempCounter         int
-	hoistTryStack       [][]string
-	fnSignatures        map[string]fwFnSig
-	expectedType        Type
-	extraImports        []string
+	src                  []byte
+	lang                 *gotreesitter.Language
+	sourceFile           string // original .fw filename for //line directives
+	typeEnv              *TypeEnv
+	inferCtx             *InferenceContext
+	warnings             []Warning
+	transpileErrors      []error
+	needsReflect         bool
+	needsFmt             bool
+	needsJSON            bool
+	needsResultType      bool
+	needsOptionType      bool
+	needsUnsafe          bool
+	needsRuntime         bool
+	needsOS              bool
+	needsSyscall         bool
+	needsSync            bool
+	needsTime            bool
+	needsBreaker         bool
+	needsThrottle        bool
+	needsFanIn           bool
+	needsUnsafeCast      bool
+	needsStrings         bool
+	needsSlices          bool
+	needsContainsHelper  bool
+	needsSlog            bool   // log/slog import
+	needsContext         bool   // context import (for slog.Log with trace level)
+	needsLogHelper       bool   // pretty-print handler + init (defines _fwLevelTrace const)
+	needsColorHelper     bool   // fwcolor() helper
+	needsTimeBlock       bool   // tree-drawing prefix helper
+	needsFlagHelper      bool   // auto-injected -v/--quiet flags
+	needsFlag            bool   // flag import
+	needsFlagSliceHelper bool   // _fwStringSliceFlag helper
+	needsCmdHelper       bool   // _fwCmd helper for $`...`
+	fileUsesLogging      bool   // true if file contains log statements/config
+	logConfigLevel       string // from log.config! directive
+	logConfigFormat      string // from log.config! directive
+	logConfigTime        string // from log.config! directive
+	timeBlockCounter     int    // unique var names for time blocks
+	lintRan              bool   // true if lint already ran; skip duplicate checks
+	implReceiver         string // non-empty when inside an impl block
+	lastPipeValue        string // set by emitPipeline for selector reconstruction
+	tryTargets           []tryTarget
+	tryCounter           int
+	tempCounter          int
+	hoistTryStack        [][]string
+	fnSignatures         map[string]fwFnSig
+	expectedType         Type
+	extraImports         []string
 }
 
 type tryTargetKind int
@@ -1255,6 +1260,9 @@ func (t *fwTranspiler) emitTryAssignment(lhs []string, op string, tryNode *gotre
 
 	errName := t.nextTryErrName()
 	callText := t.emit(expr)
+	if t.nodeType(expr) == "shell_command" {
+		callText += ".Text()"
+	}
 	var b strings.Builder
 
 	switch op {
@@ -1302,6 +1310,12 @@ func (t *fwTranspiler) emit(n *gotreesitter.Node) string {
 		return t.emitListLiteral(n)
 	case "map_literal":
 		return t.emitMapLiteral(n)
+	case "map_comprehension":
+		return t.emitMapComprehension(n)
+	case "shell_command":
+		return t.emitShellCommand(n)
+	case "flags_block":
+		return t.emitFlagsBlock(n)
 	case "in_expression":
 		return t.emitInExpression(n)
 	case "error_or_expression":
@@ -2012,6 +2026,10 @@ func (t *fwTranspiler) emitPostfixTry(n *gotreesitter.Node) string {
 	exprType := t.resolvedType(expr)
 
 	var b strings.Builder
+	if t.nodeType(expr) == "shell_command" {
+		fmt.Fprintf(&b, "if %s := %s.Run(); %s != nil {\n\t%s\n}", errName, callText, errName, t.tryReturnStatement(errName))
+		return b.String()
+	}
 	if isErrorType(exprType) {
 		fmt.Fprintf(&b, "if %s := %s; %s != nil {\n\t%s\n}", errName, callText, errName, t.tryReturnStatement(errName))
 		return b.String()

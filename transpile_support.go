@@ -346,17 +346,20 @@ const _fwLevelTrace = slog.Level(-8)
 var _fwlogStart = time.Now()
 
 var _fwlogLevel = %s
+var _fwlogFormat = %q
+var _fwlogTimeMode = %q
 
 type _fwlogHandler struct {
-	level  slog.Level
-	attrs  []slog.Attr
-	groups []string
-	mu     *sync.Mutex
-	w      *os.File
+	level    slog.Level
+	timeMode string
+	attrs    []slog.Attr
+	groups   []string
+	mu       *sync.Mutex
+	w        *os.File
 }
 
-func _fwlogNewHandler(w *os.File, level slog.Level) *_fwlogHandler {
-	return &_fwlogHandler{level: level, w: w, mu: &sync.Mutex{}}
+func _fwlogNewHandler(w *os.File, level slog.Level, timeMode string) *_fwlogHandler {
+	return &_fwlogHandler{level: level, timeMode: timeMode, w: w, mu: &sync.Mutex{}}
 }
 
 func (h *_fwlogHandler) Enabled(_ context.Context, level slog.Level) bool {
@@ -369,9 +372,17 @@ func (h *_fwlogHandler) Handle(_ context.Context, r slog.Record) error {
 
 	var b strings.Builder
 
-	// Relative timestamp
-	elapsed := time.Since(_fwlogStart).Seconds()
-	fmt.Fprintf(&b, "%%5.1fs  ", elapsed)
+	// Timestamp
+	switch h.timeMode {
+	case "none":
+		// omit timestamp
+	case "wall":
+		b.WriteString(time.Now().Format("15:04:05"))
+		b.WriteString("  ")
+	default:
+		elapsed := time.Since(_fwlogStart).Seconds()
+		fmt.Fprintf(&b, "%%5.1fs  ", elapsed)
+	}
 
 	// Colored level label
 	label := r.Level.String()
@@ -444,6 +455,32 @@ func _fwcolor(code string, s string) string {
 	return "\033[" + code + "m" + s + "\033[0m"
 }
 
+func _fwInstallLogger(level slog.Level, format, timeMode string) {
+	if format == "json" {
+		opts := &slog.HandlerOptions{Level: level}
+		if timeMode == "none" {
+			opts.ReplaceAttr = func(_ []string, a slog.Attr) slog.Attr {
+				if a.Key == slog.TimeKey {
+					return slog.Attr{}
+				}
+				return a
+			}
+		}
+		slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, opts)))
+		return
+	}
+	handler := _fwlogNewHandler(os.Stderr, level, timeMode)
+	slog.SetDefault(slog.New(handler))
+}
+
+func _fwSetLogLevel(level slog.Level) {
+	format := _fwlogFormat
+	if envFmt := os.Getenv("FW_LOG_FORMAT"); envFmt != "" {
+		format = strings.ToLower(envFmt)
+	}
+	_fwInstallLogger(level, format, _fwlogTimeMode)
+}
+
 func init() {
 	level := _fwlogLevel
 
@@ -463,8 +500,12 @@ func init() {
 		}
 	}
 
-	handler := _fwlogNewHandler(os.Stderr, level)
-	slog.SetDefault(slog.New(handler))
+	format := _fwlogFormat
+	if envFmt := os.Getenv("FW_LOG_FORMAT"); envFmt != "" {
+		format = strings.ToLower(envFmt)
+	}
+
+	_fwInstallLogger(level, format, _fwlogTimeMode)
 }
 `
 
@@ -546,6 +587,217 @@ func _fwUnsafeCast[To any, From any](from From) To {
 }
 `
 
+const fwCmdHelperDef = `
+type _fwCmdResult struct {
+	Stdout   string
+	Stderr   string
+	ExitCode int
+}
+
+type _fwCmd struct {
+	argv    []string
+	cwd     string
+	env     []string
+	stdin   io.Reader
+	timeout time.Duration
+}
+
+func _fwNewCmd(argv ...string) *_fwCmd {
+	return &_fwCmd{argv: argv}
+}
+
+func (c *_fwCmd) Cwd(dir string) *_fwCmd {
+	c.cwd = dir
+	return c
+}
+
+func (c *_fwCmd) Dir(dir string) *_fwCmd {
+	c.cwd = dir
+	return c
+}
+
+func (c *_fwCmd) Env(key, val string) *_fwCmd {
+	if len(c.env) == 0 {
+		c.env = append([]string(nil), os.Environ()...)
+	}
+	c.env = append(c.env, key+"="+val)
+	return c
+}
+
+func (c *_fwCmd) Stdin(r io.Reader) *_fwCmd {
+	c.stdin = r
+	return c
+}
+
+func (c *_fwCmd) StdinString(s string) *_fwCmd {
+	c.stdin = strings.NewReader(s)
+	return c
+}
+
+func (c *_fwCmd) Timeout(d time.Duration) *_fwCmd {
+	c.timeout = d
+	return c
+}
+
+func (c *_fwCmd) prepare() (*exec.Cmd, context.CancelFunc, error) {
+	if len(c.argv) == 0 || c.argv[0] == "" {
+		return nil, func() {}, fmt.Errorf("command has no executable")
+	}
+	ctx := context.Background()
+	cancel := func() {}
+	if c.timeout > 0 {
+		ctx, cancel = context.WithTimeout(ctx, c.timeout)
+	}
+	cmd := exec.CommandContext(ctx, c.argv[0], c.argv[1:]...)
+	if c.cwd != "" {
+		cmd.Dir = c.cwd
+	}
+	if len(c.env) > 0 {
+		cmd.Env = c.env
+	}
+	if c.stdin != nil {
+		cmd.Stdin = c.stdin
+	}
+	return cmd, cancel, nil
+}
+
+func (c *_fwCmd) formatErr(err error, stderr string) error {
+	msg := strings.TrimSpace(stderr)
+	if msg != "" {
+		return fmt.Errorf("%s: %w: %s", c.argv[0], err, msg)
+	}
+	return fmt.Errorf("%s: %w", c.argv[0], err)
+}
+
+func (c *_fwCmd) Output() (_fwCmdResult, error) {
+	cmd, cancel, err := c.prepare()
+	if err != nil {
+		return _fwCmdResult{ExitCode: -1}, err
+	}
+	defer cancel()
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	runErr := cmd.Run()
+	res := _fwCmdResult{
+		Stdout:   stdout.String(),
+		Stderr:   stderr.String(),
+		ExitCode: 0,
+	}
+	if runErr != nil {
+		res.ExitCode = -1
+		if exitErr, ok := runErr.(*exec.ExitError); ok {
+			res.ExitCode = exitErr.ExitCode()
+		}
+		return res, c.formatErr(runErr, res.Stderr)
+	}
+	return res, nil
+}
+
+func (c *_fwCmd) Bytes() ([]byte, error) {
+	res, err := c.Output()
+	if err != nil {
+		return nil, err
+	}
+	return []byte(res.Stdout), nil
+}
+
+func (c *_fwCmd) Raw() (string, error) {
+	res, err := c.Output()
+	if err != nil {
+		return "", err
+	}
+	return res.Stdout, nil
+}
+
+func (c *_fwCmd) Text() (string, error) {
+	res, err := c.Output()
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(res.Stdout), nil
+}
+
+func (c *_fwCmd) Lines() ([]string, error) {
+	res, err := c.Output()
+	if err != nil {
+		return nil, err
+	}
+	trimmed := strings.TrimRight(strings.ReplaceAll(res.Stdout, "\r\n", "\n"), "\n")
+	if trimmed == "" {
+		return nil, nil
+	}
+	return strings.Split(trimmed, "\n"), nil
+}
+
+func (c *_fwCmd) Decode(dst any) error {
+	raw, err := c.Bytes()
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(raw, dst)
+}
+
+func (c *_fwCmd) Run() error {
+	cmd, cancel, err := c.prepare()
+	if err != nil {
+		return err
+	}
+	defer cancel()
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if c.stdin == nil {
+		cmd.Stdin = os.Stdin
+	}
+	if err := cmd.Run(); err != nil {
+		return c.formatErr(err, "")
+	}
+	return nil
+}
+
+func (c *_fwCmd) Quiet() error {
+	cmd, cancel, err := c.prepare()
+	if err != nil {
+		return err
+	}
+	defer cancel()
+	var stderr bytes.Buffer
+	cmd.Stdout = io.Discard
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return c.formatErr(err, stderr.String())
+	}
+	return nil
+}
+
+func (c *_fwCmd) Ok() bool {
+	return c.Quiet() == nil
+}
+`
+
+const fwFlagSliceHelperDef = `
+type _fwStringSliceFlag struct {
+	dst *[]string
+	set bool
+}
+
+func (f *_fwStringSliceFlag) String() string {
+	if f == nil || f.dst == nil {
+		return ""
+	}
+	return strings.Join(*f.dst, ",")
+}
+
+func (f *_fwStringSliceFlag) Set(val string) error {
+	if !f.set {
+		*f.dst = nil
+		f.set = true
+	}
+	*f.dst = append(*f.dst, val)
+	return nil
+}
+`
+
 // injectGenericTypes appends Result and Option type definitions at the end of
 // the file when the transpiled code references them.
 func (t *fwTranspiler) injectGenericTypes(code string, opts TranspileOptions) string {
@@ -564,7 +816,7 @@ func (t *fwTranspiler) injectGenericTypes(code string, opts TranspileOptions) st
 }
 
 func (t *fwTranspiler) injectSupportCode(code string) string {
-	if !t.needsBreaker && !t.needsThrottle && !t.needsFanIn && !t.needsUnsafeCast && !t.needsContainsHelper && !t.needsColorHelper && !t.needsTimeBlock && !t.needsLogHelper {
+	if !t.needsBreaker && !t.needsThrottle && !t.needsFanIn && !t.needsUnsafeCast && !t.needsContainsHelper && !t.needsColorHelper && !t.needsTimeBlock && !t.needsLogHelper && !t.needsCmdHelper && !t.needsFlagSliceHelper {
 		return code
 	}
 	var b strings.Builder
@@ -583,6 +835,12 @@ func (t *fwTranspiler) injectSupportCode(code string) string {
 	}
 	if t.needsContainsHelper {
 		b.WriteString(containsHelperDef)
+	}
+	if t.needsCmdHelper {
+		b.WriteString(fwCmdHelperDef)
+	}
+	if t.needsFlagSliceHelper {
+		b.WriteString(fwFlagSliceHelperDef)
 	}
 	if t.needsLogHelper {
 		b.WriteString(t.buildLogHelper())
@@ -659,92 +917,70 @@ func (t *fwTranspiler) injectImports(code string) string {
 	imported := importedPaths(code)
 
 	var needed []string
-	if t.needsReflect {
-		if _, ok := imported["reflect"]; !ok {
-			needed = append(needed, `"reflect"`)
+	seenNeeded := make(map[string]bool)
+	addNeeded := func(pkg string) {
+		if _, ok := imported[pkg]; ok {
+			return
 		}
-	}
-	if t.needsFmt {
-		if _, ok := imported["fmt"]; !ok {
-			needed = append(needed, `"fmt"`)
-		}
-	}
-	if t.needsJSON {
-		if _, ok := imported["encoding/json"]; !ok {
-			needed = append(needed, `"encoding/json"`)
-		}
-	}
-	if t.needsUnsafe {
-		if _, ok := imported["unsafe"]; !ok {
-			needed = append(needed, `"unsafe"`)
-		}
-	}
-	if t.needsStrings {
-		if _, ok := imported["strings"]; !ok {
-			needed = append(needed, `"strings"`)
-		}
-	}
-	if t.needsSlices {
-		if _, ok := imported["slices"]; !ok {
-			needed = append(needed, `"slices"`)
-		}
-	}
-	if t.needsRuntime {
-		if _, ok := imported["runtime"]; !ok {
-			needed = append(needed, `"runtime"`)
-		}
-	}
-	if t.needsOS {
-		if _, ok := imported["os"]; !ok {
-			needed = append(needed, `"os"`)
-		}
-	}
-	if t.needsSyscall {
-		if _, ok := imported["syscall"]; !ok {
-			needed = append(needed, `"syscall"`)
-		}
-	}
-	if t.needsSync {
-		if _, ok := imported["sync"]; !ok {
-			needed = append(needed, `"sync"`)
-		}
-	}
-	if t.needsTime {
-		if _, ok := imported["time"]; !ok {
-			needed = append(needed, `"time"`)
-		}
-	}
-	if t.needsSlog {
-		if _, ok := imported["log/slog"]; !ok {
-			needed = append(needed, `"log/slog"`)
-		}
-	}
-	if t.needsContext {
-		if _, ok := imported["context"]; !ok {
-			needed = append(needed, `"context"`)
-		}
-	}
-	if t.needsLogHelper {
-		if _, ok := imported["strings"]; !ok {
-			needed = append(needed, `"strings"`)
-		}
-		if _, ok := imported["sync"]; !ok {
-			needed = append(needed, `"sync"`)
-		}
-	}
-	seenNeeded := make(map[string]bool, len(needed))
-	for _, imp := range needed {
-		seenNeeded[imp] = true
-	}
-	for _, extraPath := range t.extraImports {
-		if _, ok := imported[extraPath]; ok {
-			continue
-		}
-		quoted := strconv.Quote(extraPath)
+		quoted := strconv.Quote(pkg)
 		if !seenNeeded[quoted] {
 			seenNeeded[quoted] = true
 			needed = append(needed, quoted)
 		}
+	}
+	if t.needsReflect {
+		addNeeded("reflect")
+	}
+	if t.needsFmt {
+		addNeeded("fmt")
+	}
+	if t.needsJSON {
+		addNeeded("encoding/json")
+	}
+	if t.needsUnsafe {
+		addNeeded("unsafe")
+	}
+	if t.needsStrings {
+		addNeeded("strings")
+	}
+	if t.needsSlices {
+		addNeeded("slices")
+	}
+	if t.needsRuntime {
+		addNeeded("runtime")
+	}
+	if t.needsOS {
+		addNeeded("os")
+	}
+	if t.needsSyscall {
+		addNeeded("syscall")
+	}
+	if t.needsSync {
+		addNeeded("sync")
+	}
+	if t.needsTime {
+		addNeeded("time")
+	}
+	if t.needsSlog {
+		addNeeded("log/slog")
+	}
+	if t.needsContext {
+		addNeeded("context")
+	}
+	if t.needsFlag {
+		addNeeded("flag")
+	}
+	if t.needsCmdHelper {
+		addNeeded("bytes")
+		addNeeded("io")
+		addNeeded("os/exec")
+	}
+	if t.needsLogHelper {
+		addNeeded("strings")
+		addNeeded("sync")
+	}
+	for _, extraPath := range t.extraImports {
+		addNeeded(extraPath)
 	}
 	if len(needed) == 0 {
 		return code

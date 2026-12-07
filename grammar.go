@@ -538,6 +538,14 @@ func Grammar() *GrammarType {
 			Seq(Str("f`"), Repeat(fRawPart), Str("`")),
 		)))
 
+		// --- argv-safe command expression ---
+		// $`git -C {dir} status --porcelain` or $"echo {msg}"
+		// Tokenized into discrete argv elements (no /bin/sh shell expansion).
+		g.Define("shell_command", Token(Choice(
+			Seq(Str(`$"`), Repeat(fDqPart), Str(`"`)),
+			Seq(Str("$`"), Repeat(fRawPart), Str("`")),
+		)))
+
 		// --- guard statement ---
 		// guard cond else return err
 		g.Define("guard_statement", Seq(
@@ -652,6 +660,55 @@ func Grammar() *GrammarType {
 				CommaSep1(Sym("map_literal_entry")),
 				Optional(Str(",")),
 			)),
+			Str("}"),
+		))
+
+		// map{k: v for x in items if cond}
+		// Shares map_literal_entry prefix with map_literal so LR(1) decides on `,`/`}` vs `for`.
+		g.Define("map_comprehension", Seq(
+			Str("map"),
+			Str("{"),
+			Field("entry", Sym("map_literal_entry")),
+			Str("for"),
+			Choice(
+				Seq(Field("index", Sym("identifier")), Str(","), Field("var", Sym("identifier"))),
+				Field("var", Sym("identifier")),
+			),
+			Str("in"),
+			Field("iterable", Sym("_expression")),
+			Optional(Seq(Str("if"), Field("filter", Sym("_expression")))),
+			Str("}"),
+		))
+
+		// --- declarative CLI flags block ---
+		// flags! {
+		//     dry_run: bool = false, short: "n", "preview without executing"
+		//     port: int = 8080, "listen port"
+		// }
+		g.Define("flag_short_opt", Seq(
+			Field("option", Sym("identifier")),
+			Str(":"),
+			Field("value", Sym("_string_literal")),
+		))
+
+		g.Define("flag_field", Seq(
+			Field("name", Sym("identifier")),
+			Str(":"),
+			Field("type", Sym("_simple_type")),
+			Optional(Seq(Str("="), Field("default", Sym("_expression")))),
+			Optional(Seq(
+				Str(","),
+				Choice(
+					Seq(Field("short", Sym("flag_short_opt")), Optional(Seq(Str(","), Field("usage", Sym("_string_literal"))))),
+					Field("usage", Sym("_string_literal")),
+				),
+			)),
+		))
+
+		g.Define("flags_block", Seq(
+			Str("flags!"),
+			Str("{"),
+			Repeat(Seq(Sym("flag_field"), Optional(Str(";")))),
 			Str("}"),
 		))
 
@@ -935,9 +992,11 @@ func Grammar() *GrammarType {
 			Sym("range_expression"),
 			Sym("in_expression"),
 			Sym("fstring"),
+			Sym("shell_command"),
 			Sym("list_comprehension"),
 			Sym("list_literal"),
 			Sym("map_literal"),
+			Sym("map_comprehension"),
 			// Low-level
 			Sym("unsafe_cast"),
 			// Concurrency
@@ -987,6 +1046,8 @@ func Grammar() *GrammarType {
 			Sym("log_statement"),
 			Sym("log_with_block"),
 			Sym("log_time_block"),
+			// CLI flags
+			Sym("flags_block"),
 		} {
 			AppendChoice(g, "_statement", r)
 		}

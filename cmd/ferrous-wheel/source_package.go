@@ -297,6 +297,8 @@ type stagedFWPackage struct {
 	buildDir    string
 	overlayPath string
 	source      []byte
+	goCode      string
+	sourcePath  string
 	cleanup     func()
 }
 
@@ -316,21 +318,40 @@ func stageCLIInputWithPolicy(path string, target gobuild.Context, check *loadedP
 	if err != nil {
 		return nil, fmt.Errorf("read source %s: %w", path, err)
 	}
+	return stageInlineSourceWithPolicy(path, path, source, check)
+}
+
+func stageInlineSourceWithPolicy(label, sourcePath string, source []byte, check *loadedPolicy) (*stagedFWPackage, error) {
 	if check != nil {
-		if err := check.checkSource(path, source); err != nil {
+		if err := check.checkSource(label, source); err != nil {
 			return nil, err
 		}
 	}
-	goCode, warnings, err := transpileSource(path, source)
+	goCode, warnings, err := transpileSource(label, source)
 	if err != nil {
 		return nil, err
 	}
 	printWarnings(os.Stderr, warnings)
-	tmpDir, cleanup, err := writeTempProject(goCode, path)
-	if err != nil {
-		return nil, err
+	return &stagedFWPackage{
+		source:     source,
+		goCode:     goCode,
+		sourcePath: sourcePath,
+		cleanup:    func() {},
+	}, nil
+}
+
+func (s *stagedFWPackage) ensureBuildDir() error {
+	if s.buildDir != "" {
+		return nil
 	}
-	return &stagedFWPackage{stageDir: tmpDir, buildDir: tmpDir, source: source, cleanup: cleanup}, nil
+	tmpDir, cleanup, err := writeTempProject(s.goCode, s.sourcePath)
+	if err != nil {
+		return err
+	}
+	s.stageDir = tmpDir
+	s.buildDir = tmpDir
+	s.cleanup = cleanup
+	return nil
 }
 
 // stageFWPackage stores generated Go outside the source tree. The Go overlay

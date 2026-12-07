@@ -23,22 +23,33 @@ type fwFnSig struct {
 }
 
 var scriptAutoStdlibPackages = map[string]string{
+	"bufio":    "bufio",
 	"bytes":    "bytes",
+	"context":  "context",
 	"errors":   "errors",
+	"exec":     "os/exec",
 	"filepath": "path/filepath",
+	"flag":     "flag",
 	"fmt":      "fmt",
+	"hostfs":   "m31labs.dev/ferrous-wheel/hostfs",
+	"http":     "net/http",
 	"io":       "io",
 	"json":     "encoding/json",
 	"maps":     "maps",
 	"math":     "math",
+	"ops":      "m31labs.dev/ferrous-wheel/ops",
 	"os":       "os",
 	"regexp":   "regexp",
 	"slices":   "slices",
 	"sort":     "sort",
 	"strconv":  "strconv",
 	"strings":  "strings",
+	"sync":     "sync",
 	"time":     "time",
+	"url":      "net/url",
 }
+
+var inlineSelectorIdentRe = regexp.MustCompile(`\b([A-Za-z_][A-Za-z0-9_]*)\.[A-Z]`)
 
 var printfSpecRe = regexp.MustCompile(`^[+\-# 0]*(\*|[0-9]+)?(\.(\*|[0-9]+))?[vTtbcdoqxXUeEfFgGsp]$`)
 
@@ -275,6 +286,17 @@ func detectScriptStdlibImports(root *gotreesitter.Node, lang *gotreesitter.Langu
 					referenced[ident] = pkgPath
 				}
 			}
+		case "fstring", "shell_command":
+			scanTemplateStdlibRefs(text(n), referenced)
+		case "flags_block":
+			for i := 0; i < int(n.NamedChildCount()); i++ {
+				c := n.NamedChild(i)
+				if c != nil && c.Type(lang) == "flag_field" {
+					if name := c.ChildByFieldName("name", lang); name != nil {
+						declared[text(name)] = true
+					}
+				}
+			}
 		}
 		for i := 0; i < int(n.NamedChildCount()); i++ {
 			walk(n.NamedChild(i))
@@ -291,6 +313,44 @@ func detectScriptStdlibImports(root *gotreesitter.Node, lang *gotreesitter.Langu
 	}
 	sort.Strings(out)
 	return out
+}
+
+// scanTemplateStdlibRefs scans { ... } interpolation holes inside f-strings and
+// command templates for unimported package qualifiers (e.g. os.Args[1]).
+func scanTemplateStdlibRefs(raw string, referenced map[string]string) {
+	if len(raw) < 3 {
+		return
+	}
+	inner := raw[2 : len(raw)-1]
+	rawMode := raw[1] == '`'
+	for i := 0; i < len(inner); {
+		if !rawMode && inner[i] == '\\' && i+1 < len(inner) {
+			i += 2
+			continue
+		}
+		if inner[i] == '{' {
+			if i+1 < len(inner) && inner[i+1] == '{' {
+				i += 2
+				continue
+			}
+			end := scanInterpolationEnd(inner, i+1)
+			if end < 0 {
+				i++
+				continue
+			}
+			hole := inner[i+1 : end]
+			for _, m := range inlineSelectorIdentRe.FindAllStringSubmatch(hole, -1) {
+				if len(m) >= 2 {
+					if pkgPath, ok := scriptAutoStdlibPackages[m[1]]; ok {
+						referenced[m[1]] = pkgPath
+					}
+				}
+			}
+			i = end + 1
+			continue
+		}
+		i++
+	}
 }
 
 func collectParamDeclNames(params *gotreesitter.Node, lang *gotreesitter.Language, src []byte, out map[string]bool) {
@@ -1766,6 +1826,9 @@ func (t *fwTranspiler) tryHoistPostfix(n *gotreesitter.Node) string {
 	}
 
 	callText := t.emit(expr)
+	if t.nodeType(expr) == "shell_command" {
+		callText += ".Text()"
+	}
 	errName := t.nextTryErrName()
 	typ := t.resolvedType(expr)
 
@@ -1835,6 +1898,14 @@ func (t *fwTranspiler) emitErrorOr(n *gotreesitter.Node) string {
 	}
 
 	valExpr := t.emit(expr)
+	if t.nodeType(expr) == "shell_command" {
+		if isStmtPos {
+			valExpr += ".Run()"
+			isSingleError = true
+		} else {
+			valExpr += ".Text()"
+		}
+	}
 	valVar := t.nextTempName("OrVal")
 	errVar := t.nextTempName("OrErr")
 
@@ -2013,7 +2084,17 @@ func (t *fwTranspiler) emitFString(n *gotreesitter.Node) string {
 				continue
 			}
 			flushLit()
-			hole := strings.TrimSpace(inner[i+1 : end])
+			rawHole := inner[i+1 : end]
+			debugPrefix, holeAfterDebug, isDebug := splitFStringDebugEquals(rawHole)
+			if isDebug {
+				if rawMode {
+					escaped := strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`, "\r", `\r`, "\t", `\t`).Replace(debugPrefix)
+					chunks = append(chunks, chunk{text: escaped})
+				} else {
+					chunks = append(chunks, chunk{text: debugPrefix})
+				}
+			}
+			hole := strings.TrimSpace(holeAfterDebug)
 			exprSrc, spec := splitFStringFormatSpec(hole)
 			if transpiled, err := t.transpileInlineFWExpr(exprSrc); err == nil {
 				exprSrc = transpiled

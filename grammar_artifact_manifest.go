@@ -1,4 +1,4 @@
 package ferrouswheel
 
 // The grammar generator updates this checksum with grammar.bin.
-const fwGrammarBlobSHA256 = "6f67a04d23dddbb579205227b6af0786c04091bf33d664df82c39fcddd9943bc"
+const fwGrammarBlobSHA256 = "642987b2dc2248f490db3025f40ad78b4711a4630d91b44d05639c7faa9b29b2"

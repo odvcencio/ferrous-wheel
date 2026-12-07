@@ -197,6 +197,17 @@ func (e *TypeEnv) Resolve(n *gotreesitter.Node, lang *gotreesitter.Language, src
 		if fn == nil {
 			return nil, fmt.Errorf("call has no function")
 		}
+		if fn.Type(lang) == "identifier" {
+			switch text(fn) {
+			case "len", "cap", "copy":
+				return Primitive("int"), nil
+			case "string", "bool", "byte", "rune",
+				"int", "int8", "int16", "int32", "int64",
+				"uint", "uint8", "uint16", "uint32", "uint64", "uintptr",
+				"float32", "float64", "complex64", "complex128":
+				return Primitive(text(fn)), nil
+			}
+		}
 		fnType, err := e.Resolve(fn, lang, src)
 		if err != nil {
 			return nil, err
@@ -322,6 +333,75 @@ func (e *TypeEnv) Resolve(n *gotreesitter.Node, lang *gotreesitter.Language, src
 		}
 		return &MapType{Key: keyType, Value: valType}, nil
 
+	case "shell_command":
+		return fwCmdPointerType(), nil
+
+	case "map_comprehension":
+		entry := field("entry")
+		varNode := field("var")
+		indexNode := field("index")
+		iterable := field("iterable")
+		if entry == nil || varNode == nil || iterable == nil {
+			return nil, fmt.Errorf("map comprehension incomplete")
+		}
+		keyNode := entry.ChildByFieldName("key", lang)
+		valNode := entry.ChildByFieldName("value", lang)
+		if keyNode == nil || valNode == nil {
+			return nil, fmt.Errorf("map comprehension entry incomplete")
+		}
+		var indexType, elemType Type
+		if iterable.Type(lang) == "range_expression" {
+			elemType = Primitive("int")
+			if indexNode != nil {
+				indexType = Primitive("int")
+			}
+		} else if iterType, err := e.Resolve(iterable, lang, src); err == nil {
+			switch it := iterType.(type) {
+			case *SliceType:
+				elemType = it.Elem
+				if indexNode != nil {
+					indexType = Primitive("int")
+				}
+			case *MapType:
+				if indexNode != nil {
+					indexType = it.Key
+					elemType = it.Value
+				} else {
+					elemType = it.Key
+				}
+			case Primitive:
+				if string(it) == "string" {
+					elemType = Primitive("rune")
+					if indexNode != nil {
+						indexType = Primitive("int")
+					}
+				}
+			}
+		}
+		e.PushScope()
+		if elemType != nil {
+			e.RegisterVar(text(varNode), elemType)
+		}
+		if indexNode != nil && indexType != nil {
+			e.RegisterVar(text(indexNode), indexType)
+		}
+		kt, kerr := e.Resolve(keyNode, lang, src)
+		vt, verr := e.Resolve(valNode, lang, src)
+		e.PopScope()
+		if kerr != nil {
+			return nil, kerr
+		}
+		if verr != nil {
+			return nil, verr
+		}
+		if u, ok := kt.(*UntypedConstType); ok {
+			kt = u.Default()
+		}
+		if u, ok := vt.(*UntypedConstType); ok {
+			vt = u.Default()
+		}
+		return &MapType{Key: kt, Value: vt}, nil
+
 	case "unary_expression":
 		operator := field("operator")
 		operand := field("operand")
@@ -409,6 +489,9 @@ func (e *TypeEnv) Resolve(n *gotreesitter.Node, lang *gotreesitter.Language, src
 		if err != nil {
 			return nil, err
 		}
+		if methodType, ok := resolveFWCmdMethod(objType, text(sel)); ok {
+			return methodType, nil
+		}
 		return e.ResolveFieldAccess(objType, text(sel))
 
 	// --- Try / postfix ? (error propagation) ---
@@ -416,6 +499,9 @@ func (e *TypeEnv) Resolve(n *gotreesitter.Node, lang *gotreesitter.Language, src
 		expr := field("expr")
 		if expr == nil {
 			return nil, fmt.Errorf("try has no expression")
+		}
+		if expr.Type(lang) == "shell_command" {
+			return Primitive("string"), nil
 		}
 		typ, err := e.Resolve(expr, lang, src)
 		if err != nil {
@@ -442,7 +528,9 @@ func (e *TypeEnv) Resolve(n *gotreesitter.Node, lang *gotreesitter.Language, src
 			return nil, fmt.Errorf("or has no expression")
 		}
 		var lhsType Type
-		if typ, err := e.Resolve(expr, lang, src); err == nil {
+		if expr.Type(lang) == "shell_command" {
+			lhsType = Primitive("string")
+		} else if typ, err := e.Resolve(expr, lang, src); err == nil {
 			if tup, ok := typ.(*TupleType); ok && len(tup.Elems) >= 2 && tup.Elems[len(tup.Elems)-1].String() == "error" {
 				rem := tup.Elems[:len(tup.Elems)-1]
 				if len(rem) == 1 {

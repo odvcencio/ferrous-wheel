@@ -63,6 +63,12 @@
 ;; ─── Literals ────────────────────────────────────────────────────────────────
 (map_literal "map" @keyword)
 (map_literal_entry key: (identifier) @property)
+(map_comprehension "map" @keyword)
+(map_comprehension "for" @keyword)
+(map_comprehension "in" @keyword)
+(map_comprehension "if" @keyword)
+(map_comprehension index: (identifier) @variable.definition)
+(map_comprehension var: (identifier) @variable.definition)
 
 ;; ─── Pattern matching ────────────────────────────────────────────────────────
 (match_expression "match" @keyword)
@@ -91,6 +97,7 @@
 (ternary_expression ":" @operator)
 
 (fstring) @string.special
+(shell_command) @string.special
 
 (range_expression [".." "..="] @operator)
 
@@ -137,6 +144,11 @@
 (log_config_option key: (identifier) @property)
 (log_config_enum_value name: (identifier) @constant)
 (color_call (color_callee) @function.builtin)
+
+;; ─── CLI flags ───────────────────────────────────────────────────────────────
+(flags_block "flags!" @keyword)
+(flag_field name: (identifier) @variable.definition)
+(flag_short_opt option: (identifier) @property)
 
 ;; ─── Low-level memory ────────────────────────────────────────────────────────
 (arena_block "arena" @keyword)

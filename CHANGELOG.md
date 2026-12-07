@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Scripting ergonomics & CLI runner
+
+- **Script mode & CLI shorthand**: `#!` shebangs, implicit `package main` with top-level statements (`_fwScript()`), auto-imported Go stdlib + `ops`/`hostfs` packages (including inside `f"..."` and ``$`...` `` templates), top-level `?`/`defer!`, and direct `ferrous-wheel <script.fw> [args]` execution.
+- **Content-addressed binary cache & one-liners**: `run` and direct script execution cache compiled binaries by content, `go.mod`/`go.sum`, local module imports, and Go toolchain version (`FW_CACHE_DIR`, `FW_NO_CACHE=1`, `ferrous-wheel cache dir|clean`). Added `ferrous-wheel -e` / `eval` one-liners and stdin support (`run -`, `emit -`).
+- **Argv-safe command templates**: ``$`git -C {dir} status` `` and `$"..."` tokenize into discrete `argv` arrays (never invoking `/bin/sh`) with `{...slice}` arg spreading, chainable `.Cwd`/`.Env`/`.StdinString`/`.Timeout`, execution helpers (`.Text`, `.Lines`, `.Bytes`, `.Raw`, `.Decode`, `.Run`, `.Quiet`, `.Ok`, `.Output`), and `?` / `or` shorthands.
+- **Declarative `flags! { ... }` blocks**: Typed CLI flags (`bool`, `string`, `int`, `int64`, `uint`, `uint64`, `float64`, `time.Duration`, repeatable `[]string`) with defaults, `short:` aliases, snake-to-kebab naming, and automatic `verbose`/`quiet` log-level hookup.
+- **`fn` declarations, defaults, named args & `impl` self**: `fn add(a: int, b: int = 10) -> int => a + b`, `fn main { ... }`, `fn main() -> error`, named arguments, `self`/`mut self`/`Self` in `impl` blocks.
+- **Collections, destructuring, ranges & membership**: `[a, b]` / `map{k: v}` literals, typed `map{k: v for ... in ... if ...}` comprehensions, `let { Field: alias }` and `let [head, ...rest]` destructuring, inclusive `..=` ranges, indexed ranges/comprehensions, and `x in container`.
+- **Lambdas, pipelines, error flow & `match`**: 0-arg `fn() 42`, `fn(x) => expr`, pipeline `_` placeholders & lambda inference, inline `expr or fallback` / `expr or err => handler`, statement-level `?` hoisting + single-`error` `?`, safe method calls `obj?.Method(...)`, upgraded `match` (newline arms, `_`, binders, enum destructuring, block & void arms).
+- **Rich f-strings & logging**: raw multiline ``f`...` ``, escaped quotes, `{{`/`}}`, automatic `%%` escaping, format specifiers (`{ratio:.2f}`), Python-style debug shorthand (`{count=}`), non-reserved `color.*` callees, and wired-up `log.config!` `format: .json`/`.pretty` and `time: .relative`/`.wall`/`.none` options (plus `FW_LOG_FORMAT`).
+
 ## v0.8.0 — 2026-09-24
 
 ### Operations and host files

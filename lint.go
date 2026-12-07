@@ -451,9 +451,9 @@ func countIdentifierReads(root *gotreesitter.Node, lang *gotreesitter.Language, 
 		if n.Type(lang) == "identifier" && !writeLHS[n] {
 			reads[text(n)]++
 		}
-		// f-strings: identifiers inside {expr} are reads but not separate CST nodes.
-		// Parse the raw token text to extract them.
-		if n.Type(lang) == "fstring" {
+		// f-strings and command templates: identifiers inside {expr} are reads
+		// but not separate CST nodes. Parse the raw token text to extract them.
+		if n.Type(lang) == "fstring" || n.Type(lang) == "shell_command" {
 			countFStringReads(text(n), reads)
 		}
 		for i := 0; i < int(n.NamedChildCount()); i++ {
@@ -469,7 +469,7 @@ func countIdentifierReads(root *gotreesitter.Node, lang *gotreesitter.Language, 
 // and counts them as reads. Supports both f"..." and f`...`, {{ / }} escapes,
 // and format specifiers like {x:.2f}.
 func countFStringReads(raw string, reads map[string]int) {
-	if len(raw) < 3 || raw[0] != 'f' || (raw[1] != '"' && raw[1] != '`') {
+	if len(raw) < 3 || (raw[0] != 'f' && raw[0] != '$') || (raw[1] != '"' && raw[1] != '`') {
 		return
 	}
 	rawMode := raw[1] == '`'
@@ -700,6 +700,8 @@ func lintIsExpressionPosition(n *gotreesitter.Node, lang *gotreesitter.Language)
 		return parent.ChildByFieldName("fallback", lang) == n
 	case "error_or_handler", "lambda_expression", "fn_declaration":
 		return parent.ChildByFieldName("body", lang) == n
+	case "flag_field":
+		return parent.ChildByFieldName("default", lang) == n
 	case "expression_list":
 		gp := parent.Parent()
 		if gp != nil {
@@ -735,7 +737,7 @@ func (r *redundantTryRule) Check(n *gotreesitter.Node, ctx *LintContext) []LintD
 		return nil
 	}
 	operand := n.NamedChild(0)
-	if operand == nil {
+	if operand == nil || operand.Type(ctx.Lang) == "shell_command" {
 		return nil
 	}
 	// Try to resolve the operand's type
