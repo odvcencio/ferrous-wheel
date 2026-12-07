@@ -168,7 +168,9 @@ func Check(source []byte, sourceFile string, config Config) ([]Diagnostic, error
 		imports: make(map[string]*sourceImport),
 	}
 	checker.walk(root, checker.collectImport)
+	checker.collectScriptAutoImports(root)
 	checker.walk(root, checker.checkSelector)
+	checker.walk(root, checker.checkLanguageConstruct)
 	checker.checkImportFallbacks()
 	sort.SliceStable(checker.diagnostics, func(i, j int) bool {
 		a, b := checker.diagnostics[i], checker.diagnostics[j]
@@ -244,6 +246,91 @@ func (c *sourceChecker) collectImport(node *gotreesitter.Node) {
 	if alias == "." && (c.config.DenyProcess || c.config.DenyNetwork || c.config.FileRoots != nil) && !ref.deny {
 		c.add(node, "import", fmt.Sprintf("dot import %q cannot be checked", importPath))
 		ref.deny = true
+	}
+}
+
+func (c *sourceChecker) collectScriptAutoImports(root *gotreesitter.Node) {
+	autoPaths := ferrouswheel.DetectScriptAutoImports(root, c.language, c.source)
+	if len(autoPaths) == 0 {
+		return
+	}
+	autoByPath := make(map[string]string, len(autoPaths))
+	for ident, pkgPath := range ferrouswheel.ScriptAutoStdlibPackages() {
+		autoByPath[pkgPath] = ident
+	}
+	firstRef := make(map[string]*gotreesitter.Node)
+	c.walk(root, func(node *gotreesitter.Node) {
+		if node.Type(c.language) == "selector_expression" {
+			if op := node.ChildByFieldName("operand", c.language); op != nil && op.Type(c.language) == "identifier" {
+				alias := c.text(op)
+				if _, seen := firstRef[alias]; !seen {
+					firstRef[alias] = node
+				}
+			}
+		}
+	})
+	for _, pkgPath := range autoPaths {
+		alias := autoByPath[pkgPath]
+		if alias == "" {
+			alias = path.Base(pkgPath)
+		}
+		if _, exists := c.imports[alias]; exists {
+			continue
+		}
+		anchor := firstRef[alias]
+		if anchor == nil {
+			anchor = root
+		}
+		ref := &sourceImport{path: pkgPath, alias: alias, node: anchor}
+		c.allImports = append(c.allImports, ref)
+		c.imports[alias] = ref
+		if c.config.AllowedImports != nil && !contains(c.config.AllowedImports, pkgPath) {
+			c.add(anchor, "import", fmt.Sprintf("implicit script import %q is not allowed", pkgPath))
+			ref.deny = true
+		}
+		// If the package was only referenced inside a template interpolation (no CST
+		// selector_expression), fail closed for filesystem/process/network policies.
+		if firstRef[alias] == nil && !ref.deny && c.config.FileRoots != nil && isFileSystemPackage(pkgPath) {
+			c.add(anchor, "filesystem", fmt.Sprintf("interpolated call to %q cannot be checked against file roots", pkgPath))
+			ref.used = true
+		}
+	}
+}
+
+func isFileSystemPackage(pkgPath string) bool {
+	switch pkgPath {
+	case "os", "path/filepath", "io/ioutil", "m31labs.dev/ferrous-wheel/hostfs", "m31labs.dev/ferrous-wheel/ops":
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *sourceChecker) checkLanguageConstruct(node *gotreesitter.Node) {
+	switch node.Type(c.language) {
+	case "shell_command":
+		if c.config.DenyProcess {
+			c.add(node, "process", "command template executes a subprocess and is denied")
+		}
+		if c.config.AllowedImports != nil && !contains(c.config.AllowedImports, "os/exec") {
+			c.add(node, "import", `command template requires implicit import "os/exec" which is not allowed`)
+		}
+	case "mmap_block":
+		if c.config.FileRoots != nil {
+			pathNode := node.ChildByFieldName("path", c.language)
+			if pathNode == nil {
+				c.add(node, "filesystem", "mmap file has no path argument")
+			} else {
+				c.checkPath(pathNode, "mmap file")
+			}
+		}
+		if c.config.AllowedImports != nil {
+			for _, imp := range []string{"os", "syscall"} {
+				if !contains(c.config.AllowedImports, imp) {
+					c.add(node, "import", fmt.Sprintf("mmap file requires implicit import %q which is not allowed", imp))
+				}
+			}
+		}
 	}
 }
 

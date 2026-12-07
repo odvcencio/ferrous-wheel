@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.9.0 — 2026-12-07
+
 ### Scripting ergonomics & CLI runner
 
 - **Script mode & CLI shorthand**: `#!` shebangs, implicit `package main` with top-level statements (`_fwScript()`), auto-imported Go stdlib + `ops`/`hostfs` packages (including inside `f"..."` and ``$`...` `` templates), top-level `?`/`defer!`, and direct `ferrous-wheel <script.fw> [args]` execution.
@@ -9,7 +11,10 @@
 - **Argv-safe command templates**: ``$`git -C {dir} status` `` and `$"..."` tokenize into discrete `argv` arrays (never invoking `/bin/sh`) with `{...slice}` arg spreading, chainable `.Cwd`/`.Env`/`.StdinString`/`.Timeout`, execution helpers (`.Text`, `.Lines`, `.Bytes`, `.Raw`, `.Decode`, `.Run`, `.Quiet`, `.Ok`, `.Output`), and `?` / `or` shorthands.
 - **Declarative `flags! { ... }` blocks**: Typed CLI flags (`bool`, `string`, `int`, `int64`, `uint`, `uint64`, `float64`, `time.Duration`, repeatable `[]string`) with defaults, `short:` aliases, snake-to-kebab naming, and automatic `verbose`/`quiet` log-level hookup.
 - **`fn` declarations, defaults, named args & `impl` self**: `fn add(a: int, b: int = 10) -> int => a + b`, `fn main { ... }`, `fn main() -> error`, named arguments, `self`/`mut self`/`Self` in `impl` blocks.
-- **Collections, destructuring, ranges & membership**: `[a, b]` / `map{k: v}` literals, typed `map{k: v for ... in ... if ...}` comprehensions, `let { Field: alias }` and `let [head, ...rest]` destructuring, inclusive `..=` ranges, indexed ranges/comprehensions, and `x in container`.
+- **Collections, destructuring, ranges & membership**: `[a, b]` / `map{k: v}` literals, typed `map{k: v for ... in ... if ...}` comprehensions, `let { Field: alias }` and `let [head, ...rest]` destructuring, inclusive `..=` ranges, indexed ranges/comprehensions, and `in` / `!in` membership.
+- **Native `Result[T]` / `Option[T]` & pattern matching**: `?` / `try` unwraps `Result[T]` into `Result[U]` or `error`-returning functions, `Result[T].UnwrapErr()`, `match` supports `Ok(v)`/`Err(e)`/`Some(v)`/`None` plus `|` multi-pattern arms (`".go" | ".fw" => ...`), and `if let` supports variant destructuring (`if let Some(v) = opt`, `if let Blue(n) = c`).
+- **Native `.fw` tests & watch mode**: Added `ferrous-wheel test [dir|file_test.fw] [go test flags...]` (transpiling `.fw` + `*_test.fw` via Go overlay) and `ferrous-wheel run --watch`.
+- **Policy hardening, LSP & editor parity**: Hardened `--policy` to check ``$`...` `` command templates, script-mode auto-imports, and `mmap file` blocks. Added LSP `textDocument/formatting`, local variable / `_fwCmd` / `color.*` / script auto-import completions, and accurate diagnostic line/column ranges. Updated VS Code TextMate grammar, fixed outdated snippets, refreshed Playground examples + WASM, pruned unused `field_name_list` grammar rule (`GLR=0`, zero warnings), and removed stale tracked binaries from the repo root.
 - **Lambdas, pipelines, error flow & `match`**: 0-arg `fn() 42`, `fn(x) => expr`, pipeline `_` placeholders & lambda inference, inline `expr or fallback` / `expr or err => handler`, statement-level `?` hoisting + single-`error` `?`, safe method calls `obj?.Method(...)`, upgraded `match` (newline arms, `_`, binders, enum destructuring, block & void arms).
 - **Rich f-strings & logging**: raw multiline ``f`...` ``, escaped quotes, `{{`/`}}`, automatic `%%` escaping, format specifiers (`{ratio:.2f}`), Python-style debug shorthand (`{count=}`), non-reserved `color.*` callees, and wired-up `log.config!` `format: .json`/`.pretty` and `time: .relative`/`.wall`/`.none` options (plus `FW_LOG_FORMAT`).
 

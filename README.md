@@ -33,11 +33,11 @@ Or use Ferrous Wheel as a full Go superset for libraries and binaries (`enum`, `
 ## Install
 
 Use Go 1.25.0 or newer. The Go module path is `m31labs.dev/ferrous-wheel`.
-Pin the Ferrous Wheel release in build scripts. This example uses v0.8.0:
+Pin the Ferrous Wheel release in build scripts. This example uses v0.9.0:
 
 ```bash
 mkdir -p .bin
-GOBIN="$PWD/.bin" GOWORK=off go install m31labs.dev/ferrous-wheel/cmd/ferrous-wheel@v0.8.0
+GOBIN="$PWD/.bin" GOWORK=off go install m31labs.dev/ferrous-wheel/cmd/ferrous-wheel@v0.9.0
 ```
 
 The pinned compiler can build or run a script:
@@ -63,10 +63,12 @@ exit code.
 ```bash
 ferrous-wheel myfile.fw --arg value                # direct script shorthand (shebang-ready)
 ferrous-wheel run   myfile.fw                      # transpile + cached compile + execute
+ferrous-wheel run   --watch myfile.fw              # re-run automatically on .fw changes
 ferrous-wheel run   --cwd ./work myfile.fw -- "two words"
 ferrous-wheel run   - -- arg1 < script.fw          # run a script from stdin
 ferrous-wheel -e    'fmt.Println(2 + 40)'          # inline one-liner (or `eval`)
 ferrous-wheel eval  --cwd ./work 'fmt.Println($`pwd`?)'
+ferrous-wheel test  ./pkg -v                       # run .fw + *_test.fw via go test overlay
 ferrous-wheel emit  myfile.fw                      # transpile to Go on stdout (`-` for stdin)
 ferrous-wheel build myfile.fw -o dist/myapp        # compile a native binary
 ferrous-wheel package --compiler-sha256 HEX --go-version go1.25.1 --go-sha256 HEX --target linux/amd64 --out dist/pkg myfile.fw
@@ -79,9 +81,9 @@ ferrous-wheel lint  myfile.fw                      # run lint rules
 ferrous-wheel lsp                                  # start language server
 ```
 
-`run` (and direct `ferrous-wheel <script.fw> [args]`) starts in the caller's working directory unless `--cwd` is set, forwards arguments, propagates signals to the child process group, and returns the script's exact exit code. Single-file and inline runs cache compiled binaries by content, `go.mod`/`go.sum`, local module imports, and Go toolchain hash (override with `FW_CACHE_DIR` or disable with `FW_NO_CACHE=1`), so unchanged scripts start in milliseconds.
+`run` (and direct `ferrous-wheel <script.fw> [args]`) starts in the caller's working directory unless `--cwd` is set, forwards arguments, propagates signals to the child process group, and returns the script's exact exit code. Add `--watch` (`-w`) to automatically re-run on `.fw` edits. Single-file and inline runs cache compiled binaries by content, `go.mod`/`go.sum`, local module imports, and Go toolchain hash (override with `FW_CACHE_DIR` or disable with `FW_NO_CACHE=1`), so unchanged scripts start in milliseconds.
 
-`emit` writes standard Go source to stdout with a generated-file header (accepts `-` for stdin). `build` accepts `-o` for the output path. `fmt` formats `.fw` source files (tabs, operator spacing, match arm alignment, `flags!` fields). `lint` runs 19 built-in rules and reports diagnostics; errors block transpilation while warnings do not.
+`test` transpiles `.fw` and `*_test.fw` files into an out-of-tree Go overlay (mapping `foo_test.fw` to `foo_fw_test.go`) and runs `go test` with any trailing flags (`-v`, `-run`, `-race`, etc.). `emit` writes standard Go source to stdout with a generated-file header (accepts `-` for stdin). `build` accepts `-o` for the output path. `fmt` formats `.fw` source files (tabs, operator spacing, match arm alignment, `flags!` fields). `lint` runs 19 built-in rules and reports diagnostics; errors block transpilation while warnings do not.
 
 `package` checks the SHA-256 values of the running compiler and Go executable.
 It also checks the exact Go version. Pass `--go PATH` to select the Go
@@ -143,8 +145,11 @@ ferrous-wheel build --policy agent-policy.json ./cmd/tool -o dist/tool
 `package` also accepts `--policy FILE` before its input. It writes the policy
 file's SHA-256 hash as `policySHA256` in the manifest. For a directory input,
 the policy checks each reachable `.fw` file. For a file input, it checks only
-that file. A denied call reports its file, line, and column. The policy path
-is relative to the caller's working directory. `--cwd` changes only the
+that file. Policy checks cover explicit imports, script-mode auto-imports,
+``$`...` `` command templates (`denyProcess` and implicit `os/exec`), and
+`mmap file` blocks (`fileRoots` and implicit `os`/`syscall`). A denied call
+reports its file, line, and column. The policy path is relative to the caller's
+working directory. `--cwd` changes only the
 program's working directory.
 
 This policy is a build gate, not a sandbox. It checks direct source calls.
@@ -355,19 +360,33 @@ fn describe(shape Shape) string => match shape {
     Rect(w, h) => f"rect {w}x{h}"
     _ => "other"
 }
+
+fn kind(ext: string) -> string => match ext {
+    ".go" | ".fw" => "code"
+    ".md" | ".txt" => "docs"
+    _ => "other"
+}
 ```
 
-`match` supports newline-separated or comma-separated arms, `_` catch-alls, variable binders with guards (`n if n > 0`), enum variant payload destructuring, multi-statement block arms, and void statement-position matches.
+`match` supports newline-separated or comma-separated arms, `|` multi-pattern arms, `_` catch-alls, variable binders with guards (`n if n > 0`), enum variant payload destructuring, `Result[T]` (`Ok(v)`/`Err(e)`) and `Option[T]` (`Some(v)`/`None`) patterns, multi-statement block arms, and void statement-position matches.
 
-### If-let — conditional binding
+### If-let — conditional binding and variant destructuring
 
 ```fw
-func process(user *User) {
-    if let u = user {
-        fmt.Println(f"Hello, {u.Name}")
-    } else {
-        fmt.Println("No user")
-    }
+if let u = user {
+    fmt.Println(f"Hello, {u.Name}")
+} else {
+    fmt.Println("No user")
+}
+
+if let Some(nick) = findNickname(id) {
+    fmt.Println(nick)
+}
+if let Ok(cfg) = loadConfig(path) {
+    fmt.Println(cfg)
+}
+if let Blue(n) = color {
+    fmt.Println(n)
 }
 ```
 
@@ -465,9 +484,9 @@ let data = fetch(url) or err => {
 }
 ```
 
-Both `try` and `?` strip the error from `(T, error)` (or check single-`error` calls) and propagate on failure. `?` works inline in statements, in `fn main() -> error`, and at top level in script mode.
+Both `try` and `?` strip the error from `(T, error)` (or check single-`error` calls, or unwrap `Result[T]` values into either `error`-returning or `Result[U]`-returning functions) and propagate on failure. `?` works inline in statements, in `fn main() -> error`, and at top level in script mode.
 
-### Collection literals, comprehensions, ranges, and `in`
+### Collection literals, comprehensions, ranges, and `in` / `!in`
 
 ```fw
 let nums = [1, 2, 3, 4]                                   // typed []int literal
@@ -478,7 +497,7 @@ let labeled = [f"{i}:{w}" for i, w in words if len(w) > 2]
 let by_len = map{w: len(w) for w in words if len(w) > 2}  // typed map comprehension
 let inverted = map{v: k for k, v in ages}
 
-if 3 in 1..=5 && "alice" in ages && "go" in "golang" {
+if 3 in 1..=5 && "alice" in ages && "rust" !in ages {
     fmt.Println("all matched")
 }
 ```
@@ -936,7 +955,7 @@ Install from the [VS Code Marketplace](https://marketplace.visualstudio.com/item
 cd editor/vscode && npm install && npx vsce package
 ```
 
-Features: syntax highlighting, LSP integration (hover, completion, go-to-definition, diagnostics), and snippets for all FW constructs.
+Features: syntax highlighting (including `#!`, `f\`...\``, `$\`...\``, `flags!`, `color.*`, `!in`), LSP integration (formatting, hover, member/command/auto-import completion, go-to-definition, accurate diagnostics), and up-to-date snippets for all FW constructs.
 
 ### Playground
 

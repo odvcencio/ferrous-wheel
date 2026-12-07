@@ -402,3 +402,89 @@ func TestExtractFuncName(t *testing.T) {
 		}
 	}
 }
+
+func TestLSPFormattingAndScriptingCompletions(t *testing.T) {
+	srv := newTestServer()
+
+	// 1. Formatting
+	uri := "file:///tmp/fmt_test.fw"
+	srv.openDoc(uri, "let   x   =   1\n")
+	id := json.RawMessage(`1`)
+	params, _ := json.Marshal(map[string]any{"textDocument": map[string]string{"uri": uri}})
+	resp := srv.handle(&jsonrpcMessage{JSONRPC: "2.0", ID: &id, Method: "textDocument/formatting", Params: params})
+	if resp == nil || resp.Error != nil {
+		t.Fatalf("formatting error: %+v", resp)
+	}
+	var edits []textEdit
+	if err := json.Unmarshal(resp.Result, &edits); err != nil {
+		t.Fatalf("unmarshal edits: %v", err)
+	}
+	if len(edits) != 1 || edits[0].NewText != "let x = 1\n" {
+		t.Fatalf("unexpected format edits: %+v", edits)
+	}
+
+	// 2. color.* completion
+	colorURI := "file:///tmp/color_test.fw"
+	srv.openDoc(colorURI, "fmt.Println(color.)\n")
+	cResp := srv.completion(&id, colorURI, position{Line: 0, Character: 18})
+	var cItems []completionItem
+	if err := json.Unmarshal(cResp.Result, &cItems); err != nil {
+		t.Fatalf("unmarshal color completions: %v", err)
+	}
+	hasGreen := false
+	for _, it := range cItems {
+		if it.Label == "green" {
+			hasGreen = true
+		}
+	}
+	if !hasGreen {
+		t.Fatalf("expected color.green completion, got %+v", cItems)
+	}
+
+	// 3. $`...`. command completion
+	cmdURI := "file:///tmp/cmd_test.fw"
+	srv.openDoc(cmdURI, "let out = $`git status`.\n")
+	cmdResp := srv.completion(&id, cmdURI, position{Line: 0, Character: 24})
+	var cmdItems []completionItem
+	if err := json.Unmarshal(cmdResp.Result, &cmdItems); err != nil {
+		t.Fatalf("unmarshal cmd completions: %v", err)
+	}
+	hasLines := false
+	for _, it := range cmdItems {
+		if it.Label == "Lines" {
+			hasLines = true
+		}
+	}
+	if !hasLines {
+		t.Fatalf("expected _fwCmd.Lines completion, got %+v", cmdItems)
+	}
+
+	// 4. Local struct variable completion
+	varURI := "file:///tmp/var_test.fw"
+	srv.openDoc(varURI, "package main\ntype User struct { Name string }\nfunc f(u *User) {\n\t_ = u.\n}\n")
+	varResp := srv.completion(&id, varURI, position{Line: 3, Character: 7})
+	var varItems []completionItem
+	if err := json.Unmarshal(varResp.Result, &varItems); err != nil {
+		t.Fatalf("unmarshal var completions: %v", err)
+	}
+	hasName := false
+	for _, it := range varItems {
+		if it.Label == "Name" {
+			hasName = true
+		}
+	}
+	if !hasName {
+		t.Fatalf("expected User.Name completion on local variable u, got %+v", varItems)
+	}
+}
+
+func TestParseDiagnosticPosition(t *testing.T) {
+	line, col := parseDiagnosticPosition("parse errors in ferrous-wheel source:\nfoo.fw:12:5: unexpected syntax")
+	if line != 11 || col != 4 {
+		t.Fatalf("expected (11, 4), got (%d, %d)", line, col)
+	}
+	line2, col2 := parseDiagnosticPosition("line 3:9: cannot assign to immutable binding 'x'")
+	if line2 != 2 || col2 != 8 {
+		t.Fatalf("expected (2, 8), got (%d, %d)", line2, col2)
+	}
+}

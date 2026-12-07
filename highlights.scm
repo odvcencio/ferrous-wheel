@@ -80,6 +80,8 @@
 (if_let_statement "if" @keyword)
 (if_let_statement "let" @keyword)
 (if_let_statement pattern: (identifier) @variable.definition)
+(if_let_variant variant: (identifier) @constructor)
+(if_let_variant binding: (identifier) @variable.definition)
 
 ;; ─── Expressions & error handling ────────────────────────────────────────────
 (error_propagation "try" @keyword)
@@ -101,7 +103,7 @@
 
 (range_expression [".." "..="] @operator)
 
-(in_expression "in" @keyword)
+(in_expression ["in" "!in"] @keyword)
 
 (list_comprehension "for" @keyword)
 (list_comprehension "in" @keyword)

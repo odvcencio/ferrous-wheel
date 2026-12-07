@@ -261,7 +261,7 @@ func validateTopLevelOnly(root *gotreesitter.Node, lang *gotreesitter.Language, 
 	return walk(root, validationState{})
 }
 
-func validateTryUsage(root *gotreesitter.Node, lang *gotreesitter.Language, src []byte) error {
+func validateTryUsage(root *gotreesitter.Node, lang *gotreesitter.Language, src []byte, env *TypeEnv) error {
 	text := func(n *gotreesitter.Node) string {
 		return string(src[n.StartByte():n.EndByte()])
 	}
@@ -392,14 +392,25 @@ func validateTryUsage(root *gotreesitter.Node, lang *gotreesitter.Language, src 
 		return n
 	}
 
+	isResultExpr := func(expr *gotreesitter.Node) bool {
+		if env == nil || expr == nil {
+			return false
+		}
+		if typ, err := env.ResolveAt(root, expr, lang, src); err == nil {
+			_, ok := isResultType(typ)
+			return ok
+		}
+		return false
+	}
+
 	validateTryNode := func(n *gotreesitter.Node) error {
 		isPostfix := n.Type(lang) == "postfix_try"
 		expr := unwrapParens(n.ChildByFieldName("expr", lang))
-		if expr == nil || (expr.Type(lang) != "call_expression" && expr.Type(lang) != "shell_command") {
+		if expr == nil || (expr.Type(lang) != "call_expression" && expr.Type(lang) != "shell_command" && !isResultExpr(expr)) {
 			if isPostfix {
-				return fmt.Errorf("? currently only supports direct call expressions or command templates")
+				return fmt.Errorf("? currently only supports direct call expressions, Result values, or command templates")
 			}
-			return fmt.Errorf("try currently only supports direct call expressions or command templates")
+			return fmt.Errorf("try currently only supports direct call expressions, Result values, or command templates")
 		}
 		if !trySiteSupported(n) {
 			if isPostfix {
@@ -418,8 +429,13 @@ func validateTryUsage(root *gotreesitter.Node, lang *gotreesitter.Language, src 
 				return fmt.Errorf("try is not supported directly inside %s; wrap the call in retry or handle the error explicitly", cur.Type(lang))
 			case "function_declaration", "fn_declaration", "method_declaration", "func_literal":
 				types := resultTypes(cur.ChildByFieldName("result", lang))
+				if len(types) == 1 {
+					if _, isRes := resultTypeInnerText(types[0]); isRes {
+						return nil
+					}
+				}
 				if len(types) == 0 || types[len(types)-1] != "error" {
-					return fmt.Errorf("try requires the enclosing %s to return a trailing error", cur.Type(lang))
+					return fmt.Errorf("try requires the enclosing %s to return a trailing error or Result[T]", cur.Type(lang))
 				}
 				return nil
 			}
@@ -512,6 +528,7 @@ var gapCheckOpaqueNodeTypes = map[string]bool{
 	"lambda_expression":   true,
 	"fn_declaration":      true,
 	"range_expression":    true,
+	"in_expression":       true,
 	"pipeline_expression": true,
 }
 
@@ -703,7 +720,7 @@ func TranspileWithOptions(source []byte, opts TranspileOptions) (string, []Warni
 	if err := validateTopLevelOnly(root, lang, source, env); err != nil {
 		return "", nil, err
 	}
-	if err := validateTryUsage(root, lang, source); err != nil {
+	if err := validateTryUsage(root, lang, source, env); err != nil {
 		return "", nil, err
 	}
 	if err := validateMemoryUsage(root, lang, source); err != nil {
@@ -807,11 +824,13 @@ type tryTargetKind int
 const (
 	tryTargetFunction tryTargetKind = iota
 	tryTargetRetry
+	tryTargetResult
 )
 
 type tryTarget struct {
-	kind        tryTargetKind
-	returnTypes []string
+	kind            tryTargetKind
+	returnTypes     []string
+	resultInnerType string
 }
 
 func (t *fwTranspiler) text(n *gotreesitter.Node) string {
@@ -1132,6 +1151,11 @@ func (t *fwTranspiler) typeParameterDeclAndArgs(listNode *gotreesitter.Node) (de
 func (t *fwTranspiler) callableTryTarget(n *gotreesitter.Node) (tryTarget, bool) {
 	resultNode := t.childByField(n, "result")
 	returnTypes := t.resultTypes(resultNode)
+	if len(returnTypes) == 1 {
+		if inner, isRes := resultTypeInnerText(returnTypes[0]); isRes {
+			return tryTarget{kind: tryTargetResult, returnTypes: returnTypes, resultInnerType: inner}, true
+		}
+	}
 	if len(returnTypes) == 0 || returnTypes[len(returnTypes)-1] != "error" {
 		return tryTarget{}, false
 	}
@@ -1233,6 +1257,8 @@ func (t *fwTranspiler) tryReturnStatement(errName string) string {
 	switch target.kind {
 	case tryTargetRetry:
 		return "return " + errName
+	case tryTargetResult:
+		return fmt.Sprintf("return Err[%s](%s)", target.resultInnerType, errName)
 	case tryTargetFunction:
 		if len(target.returnTypes) == 1 {
 			return "return " + errName
@@ -1260,6 +1286,14 @@ func (t *fwTranspiler) emitTryAssignment(lhs []string, op string, tryNode *gotre
 
 	errName := t.nextTryErrName()
 	callText := t.emit(expr)
+	if _, isRes := isResultType(t.resolvedType(expr)); isRes {
+		resVar := t.nextTempName("TryRes")
+		var b strings.Builder
+		fmt.Fprintf(&b, "%s := %s\n", resVar, callText)
+		fmt.Fprintf(&b, "if %s.IsErr() {\n\t%s\n}\n", resVar, t.tryReturnStatement(resVar+".UnwrapErr()"))
+		fmt.Fprintf(&b, "%s %s %s.Unwrap()", strings.Join(lhs, ", "), op, resVar)
+		return b.String()
+	}
 	if t.nodeType(expr) == "shell_command" {
 		callText += ".Text()"
 	}
@@ -2030,6 +2064,11 @@ func (t *fwTranspiler) emitPostfixTry(n *gotreesitter.Node) string {
 		fmt.Fprintf(&b, "if %s := %s.Run(); %s != nil {\n\t%s\n}", errName, callText, errName, t.tryReturnStatement(errName))
 		return b.String()
 	}
+	if _, isRes := isResultType(exprType); isRes {
+		resVar := t.nextTempName("TryRes")
+		fmt.Fprintf(&b, "if %s := %s; %s.IsErr() {\n\t%s\n}", resVar, callText, resVar, t.tryReturnStatement(resVar+".UnwrapErr()"))
+		return b.String()
+	}
 	if isErrorType(exprType) {
 		fmt.Fprintf(&b, "if %s := %s; %s != nil {\n\t%s\n}", errName, callText, errName, t.tryReturnStatement(errName))
 		return b.String()
@@ -2630,6 +2669,9 @@ func (t *fwTranspiler) emitIfLet(n *gotreesitter.Node) string {
 	value := t.childByField(n, "value")
 	if pattern == nil || value == nil {
 		return t.text(n)
+	}
+	if t.nodeType(pattern) == "if_let_variant" {
+		return t.emitIfLetVariant(n, pattern, value)
 	}
 	varName := t.text(pattern)
 	valExpr := t.emit(value)

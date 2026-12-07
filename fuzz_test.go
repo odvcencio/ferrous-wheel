@@ -131,6 +131,7 @@ func main() {
 		// Scripting ergonomics seeds (PR #17 + scripting extras):
 		"#!/usr/bin/env ferrous-wheel\nflags! {\n\tport: int = 8080, short: \"p\", \"listen port\"\n}\nlet sq = map{n: n * n for n in 1..=4}\nlet out = $`echo {port}`?\nfmt.Println(f\"{port=} {out} {sq[2]}\")\n",
 		"log.config!(level: .debug, format: .json, time: .none)\ninfo \"ready\"\n",
+		"fn f(n: int) -> Result[int] => Ok(n)\nlet x = f(1)?\nif let Some(v) = Some(x) { _ = v }\nlet ok = 2 !in [1, 3]\n",
 	}
 	for _, seed := range seeds {
 		f.Add(seed)

@@ -173,6 +173,30 @@ func isSimpleIdent(s string) bool {
 	return true
 }
 
+// ScriptAutoStdlibPackages returns a copy of the identifier-to-import-path map
+// that script mode auto-imports on reference.
+func ScriptAutoStdlibPackages() map[string]string {
+	out := make(map[string]string, len(scriptAutoStdlibPackages))
+	for k, v := range scriptAutoStdlibPackages {
+		out[k] = v
+	}
+	return out
+}
+
+// IsScriptMode reports whether root represents a package-less Ferrous Wheel script.
+func IsScriptMode(root *gotreesitter.Node, lang *gotreesitter.Language) bool {
+	return isScriptMode(root, lang)
+}
+
+// DetectScriptAutoImports returns the sorted Go import paths that script mode
+// would auto-import for root.
+func DetectScriptAutoImports(root *gotreesitter.Node, lang *gotreesitter.Language, src []byte) []string {
+	if !isScriptMode(root, lang) {
+		return nil
+	}
+	return detectScriptStdlibImports(root, lang, src)
+}
+
 // detectScriptStdlibImports finds unimported common Go stdlib package qualifiers
 // used in a package-less Ferrous Wheel script (e.g. fmt.Println, os.ReadFile).
 func detectScriptStdlibImports(root *gotreesitter.Node, lang *gotreesitter.Language, src []byte) []string {
@@ -1717,6 +1741,13 @@ func (t *fwTranspiler) emitInExpression(n *gotreesitter.Node) string {
 	if elem == nil || container == nil {
 		return t.text(n)
 	}
+	negated := inExprIsNegated(n, t.lang, t.src)
+	wrap := func(res string) string {
+		if negated {
+			return "!(" + res + ")"
+		}
+		return res
+	}
 
 	if t.nodeType(container) == "range_expression" {
 		start := t.childByField(container, "start")
@@ -1727,10 +1758,10 @@ func (t *fwTranspiler) emitInExpression(n *gotreesitter.Node) string {
 			startText := t.emit(start)
 			endText := t.emit(end)
 			if t.nodeType(elem) == "identifier" || strings.HasSuffix(t.nodeType(elem), "_literal") {
-				return fmt.Sprintf("(%s >= %s && %s %s %s)", elemText, startText, elemText, op, endText)
+				return wrap(fmt.Sprintf("(%s >= %s && %s %s %s)", elemText, startText, elemText, op, endText))
 			}
-			return fmt.Sprintf("func() bool { _inV := %s; return _inV >= %s && _inV %s %s }()",
-				elemText, startText, op, endText)
+			return wrap(fmt.Sprintf("func() bool { _inV := %s; return _inV >= %s && _inV %s %s }()",
+				elemText, startText, op, endText))
 		}
 	}
 
@@ -1744,18 +1775,18 @@ func (t *fwTranspiler) emitInExpression(n *gotreesitter.Node) string {
 		}
 		switch ct := contType.(type) {
 		case *MapType:
-			return fmt.Sprintf("func() bool { _, _ok := %s[%s]; return _ok }()", contExpr, elemExpr)
+			return wrap(fmt.Sprintf("func() bool { _, _ok := %s[%s]; return _ok }()", contExpr, elemExpr))
 		case *SliceType:
 			t.needsSlices = true
-			return fmt.Sprintf("slices.Contains(%s, %s)", contExpr, elemExpr)
+			return wrap(fmt.Sprintf("slices.Contains(%s, %s)", contExpr, elemExpr))
 		case Primitive:
 			if ct == Primitive("string") {
 				t.needsStrings = true
 				elemType := t.resolvedType(elem)
 				if elemType == Primitive("rune") || t.nodeType(elem) == "rune_literal" {
-					return fmt.Sprintf("strings.ContainsRune(%s, %s)", contExpr, elemExpr)
+					return wrap(fmt.Sprintf("strings.ContainsRune(%s, %s)", contExpr, elemExpr))
 				}
-				return fmt.Sprintf("strings.Contains(%s, %s)", contExpr, elemExpr)
+				return wrap(fmt.Sprintf("strings.Contains(%s, %s)", contExpr, elemExpr))
 			}
 		}
 	}
@@ -1763,7 +1794,7 @@ func (t *fwTranspiler) emitInExpression(n *gotreesitter.Node) string {
 	t.needsContainsHelper = true
 	t.needsReflect = true
 	t.needsStrings = true
-	return fmt.Sprintf("_fwContains(%s, %s)", contExpr, elemExpr)
+	return wrap(fmt.Sprintf("_fwContains(%s, %s)", contExpr, elemExpr))
 }
 
 func (t *fwTranspiler) withStatementHoist(emitStmt func() string) string {
@@ -1826,11 +1857,21 @@ func (t *fwTranspiler) tryHoistPostfix(n *gotreesitter.Node) string {
 	}
 
 	callText := t.emit(expr)
+	typ := t.resolvedType(expr)
+	if _, isRes := isResultType(typ); isRes {
+		resVar := t.nextTempName("TryRes")
+		valName := t.nextTempName("TryVal")
+		stmt := fmt.Sprintf("%s := %s\nif %s.IsErr() {\n\t%s\n}\n%s := %s.Unwrap()",
+			resVar, callText, resVar, t.tryReturnStatement(resVar+".UnwrapErr()"), valName, resVar)
+		if t.appendHoist(stmt) {
+			return valName
+		}
+		return callText
+	}
 	if t.nodeType(expr) == "shell_command" {
 		callText += ".Text()"
 	}
 	errName := t.nextTryErrName()
-	typ := t.resolvedType(expr)
 
 	if tup, ok := typ.(*TupleType); ok && len(tup.Elems) > 2 {
 		valNames := make([]string, len(tup.Elems)-1)
@@ -2340,6 +2381,7 @@ func (t *fwTranspiler) emitMatch(n *gotreesitter.Node) string {
 	type parsedArm struct {
 		node         *gotreesitter.Node
 		pattern      *gotreesitter.Node
+		orPatterns   []*gotreesitter.Node
 		guard        *gotreesitter.Node
 		body         *gotreesitter.Node
 		isWildcard   bool
@@ -2350,10 +2392,17 @@ func (t *fwTranspiler) emitMatch(n *gotreesitter.Node) string {
 		enumFieldPfx string
 		enumBindings []string
 		enumTypes    []Type
+		resOptKind   string // "Ok", "Err", "Some", "None"
+		resOptBind   string
+		resOptType   Type
 	}
 
 	var subjectType Type
 	var enumType *EnumType
+	var resultInner Type
+	var optionInner Type
+	isResultSubj := false
+	isOptionSubj := false
 	if t.typeEnv != nil {
 		if st, err := t.typeEnv.Resolve(subject, t.lang, t.src); err == nil {
 			if t.inferCtx != nil {
@@ -2361,6 +2410,43 @@ func (t *fwTranspiler) emitMatch(n *gotreesitter.Node) string {
 			}
 			subjectType = t.normalizeBindingType(st)
 			enumType = t.typeEnv.resolveEnumForType(subjectType)
+			resultInner, isResultSubj = isResultType(subjectType)
+			optionInner, isOptionSubj = isOptionType(subjectType)
+		}
+		// Fallback: infer enum type from arm variant patterns when subject type wasn't resolved.
+		if enumType == nil {
+			for i := 0; i < int(n.NamedChildCount()) && enumType == nil; i++ {
+				c := n.NamedChild(i)
+				if c == nil || t.nodeType(c) != "match_arm" {
+					continue
+				}
+				pat := t.childByField(c, "pattern")
+				if pat == nil {
+					continue
+				}
+				for _, part := range flattenOrPatterns(pat, t.lang, t.src) {
+					var vName string
+					if t.nodeType(part) == "call_expression" {
+						if fn := t.childByField(part, "function"); fn != nil {
+							vName = t.text(fn)
+						}
+					} else if t.nodeType(part) == "identifier" {
+						vName = t.text(part)
+					}
+					if vName == "" || vName == "_" {
+						continue
+					}
+					for _, e := range t.typeEnv.Enums() {
+						if _, ok := e.Variants[vName]; ok {
+							enumType = e
+							break
+						}
+					}
+					if enumType != nil {
+						break
+					}
+				}
+			}
 		}
 	}
 
@@ -2419,7 +2505,62 @@ func (t *fwTranspiler) emitMatch(n *gotreesitter.Node) string {
 			}
 		}
 
-		if !arm.isWildcard && !arm.isEnum && pt == "identifier" {
+		// Built-in Result[T] (Ok(v)/Err(e)) and Option[T] (Some(v)/None) patterns
+		if !arm.isWildcard && !arm.isEnum {
+			if pt == "call_expression" {
+				fn := t.childByField(pattern, "function")
+				args := t.childByField(pattern, "arguments")
+				if fn != nil {
+					vName := t.text(fn)
+					switch vName {
+					case "Ok":
+						if isResultSubj || subjectType == nil {
+							arm.resOptKind = "Ok"
+							arm.resOptType = resultInner
+							needsIfChain = true
+						}
+					case "Err":
+						if isResultSubj || subjectType == nil {
+							arm.resOptKind = "Err"
+							arm.resOptType = Primitive("error")
+							needsIfChain = true
+						}
+					case "Some":
+						if isOptionSubj || subjectType == nil {
+							arm.resOptKind = "Some"
+							arm.resOptType = optionInner
+							needsIfChain = true
+						}
+					case "None":
+						if isOptionSubj || subjectType == nil {
+							arm.resOptKind = "None"
+							needsIfChain = true
+						}
+					}
+					if arm.resOptKind != "" && arm.resOptKind != "None" && args != nil && args.NamedChildCount() > 0 {
+						arg := args.NamedChild(0)
+						if arg != nil && t.nodeType(arg) == "identifier" {
+							arm.resOptBind = t.text(arg)
+						}
+					}
+				}
+			} else if pt == "identifier" && pText == "None" && (isOptionSubj || subjectType == nil) {
+				arm.resOptKind = "None"
+				needsIfChain = true
+			}
+		}
+
+		// Multi-pattern OR arms: `"a" | "b" => ...`, `1 | 2 | 3 => ...`, `Red | Green => ...`
+		if !arm.isWildcard && !arm.isEnum && arm.resOptKind == "" {
+			if parts := flattenOrPatterns(pattern, t.lang, t.src); len(parts) > 1 {
+				arm.orPatterns = parts
+				if enumType != nil {
+					needsIfChain = true
+				}
+			}
+		}
+
+		if !arm.isWildcard && !arm.isEnum && arm.resOptKind == "" && len(arm.orPatterns) == 0 && pt == "identifier" {
 			knownSymbol := false
 			if t.typeEnv != nil {
 				if _, err := t.typeEnv.LookupVar(pText); err == nil {
@@ -2433,11 +2574,21 @@ func (t *fwTranspiler) emitMatch(n *gotreesitter.Node) string {
 			}
 		}
 
-		if !arm.isWildcard && !arm.isEnum && !arm.isBinder {
-			if seenPatterns[pText] {
-				needsIfChain = true
+		if !arm.isWildcard && !arm.isEnum && arm.resOptKind == "" && !arm.isBinder {
+			if len(arm.orPatterns) > 0 {
+				for _, op := range arm.orPatterns {
+					key := t.text(op)
+					if seenPatterns[key] {
+						needsIfChain = true
+					}
+					seenPatterns[key] = true
+				}
+			} else {
+				if seenPatterns[pText] {
+					needsIfChain = true
+				}
+				seenPatterns[pText] = true
 			}
-			seenPatterns[pText] = true
 		}
 		arms = append(arms, arm)
 	}
@@ -2478,6 +2629,8 @@ func (t *fwTranspiler) emitMatch(n *gotreesitter.Node) string {
 			t.typeEnv.PushScope()
 			if arm.isBinder && subjectType != nil {
 				t.typeEnv.RegisterVar(arm.binderName, subjectType)
+			} else if arm.resOptKind != "" && arm.resOptBind != "" && arm.resOptBind != "_" && arm.resOptType != nil {
+				t.typeEnv.RegisterVar(arm.resOptBind, arm.resOptType)
 			} else if arm.isEnum {
 				for idx, bn := range arm.enumBindings {
 					if bn != "_" && idx < len(arm.enumTypes) {
@@ -2564,6 +2717,13 @@ func (t *fwTranspiler) emitMatch(n *gotreesitter.Node) string {
 				continue
 			}
 			patText := t.emit(arm.pattern)
+			if len(arm.orPatterns) > 0 {
+				parts := make([]string, len(arm.orPatterns))
+				for idx, op := range arm.orPatterns {
+					parts[idx] = t.emit(op)
+				}
+				patText = strings.Join(parts, ", ")
+			}
 			if arm.guard != nil {
 				fmt.Fprintf(&b, "case %s:\n\tif %s {\n%s\n\t}\n", patText, t.emit(arm.guard), indentLines(bodyOut, "\t\t"))
 			} else {
@@ -2603,6 +2763,34 @@ func (t *fwTranspiler) emitMatch(n *gotreesitter.Node) string {
 			} else {
 				hasUnguardedCatchAll = true
 			}
+		case arm.resOptKind != "":
+			switch arm.resOptKind {
+			case "Ok":
+				cond = fmt.Sprintf("%s.IsOk()", subjVar)
+				if arm.resOptBind != "" && arm.resOptBind != "_" {
+					preBind = append(preBind, fmt.Sprintf("%s := %s.Unwrap()", arm.resOptBind, subjVar))
+					preBind = append(preBind, fmt.Sprintf("_ = %s", arm.resOptBind))
+				}
+			case "Err":
+				cond = fmt.Sprintf("%s.IsErr()", subjVar)
+				if arm.resOptBind != "" && arm.resOptBind != "_" {
+					preBind = append(preBind, fmt.Sprintf("%s := %s.UnwrapErr()", arm.resOptBind, subjVar))
+					preBind = append(preBind, fmt.Sprintf("_ = %s", arm.resOptBind))
+				}
+			case "Some":
+				cond = fmt.Sprintf("%s.IsSome()", subjVar)
+				if arm.resOptBind != "" && arm.resOptBind != "_" {
+					preBind = append(preBind, fmt.Sprintf("%s := %s.Unwrap()", arm.resOptBind, subjVar))
+					preBind = append(preBind, fmt.Sprintf("_ = %s", arm.resOptBind))
+				}
+			case "None":
+				cond = fmt.Sprintf("%s.IsNone()", subjVar)
+			}
+			scopeRegister = func() {
+				if arm.resOptBind != "" && arm.resOptBind != "_" && arm.resOptType != nil {
+					t.registerBinding(arm.resOptBind, arm.resOptType)
+				}
+			}
 		case arm.isEnum:
 			cond = fmt.Sprintf("%s.tag == %s", subjVar, arm.enumTag)
 			for idx, bn := range arm.enumBindings {
@@ -2630,7 +2818,21 @@ func (t *fwTranspiler) emitMatch(n *gotreesitter.Node) string {
 				hasUnguardedCatchAll = true
 			}
 		default:
-			cond = fmt.Sprintf("%s == %s", subjVar, t.emit(arm.pattern))
+			if len(arm.orPatterns) > 0 {
+				checks := make([]string, 0, len(arm.orPatterns))
+				for _, op := range arm.orPatterns {
+					if enumType != nil && t.nodeType(op) == "identifier" {
+						if _, ok := enumType.Variants[t.text(op)]; ok {
+							checks = append(checks, fmt.Sprintf("%s.tag == %s%s", subjVar, enumType.Name, t.text(op)))
+							continue
+						}
+					}
+					checks = append(checks, fmt.Sprintf("%s == %s", subjVar, t.emit(op)))
+				}
+				cond = "(" + strings.Join(checks, " || ") + ")"
+			} else {
+				cond = fmt.Sprintf("%s == %s", subjVar, t.emit(arm.pattern))
+			}
 			if arm.guard != nil {
 				cond = fmt.Sprintf("(%s) && (%s)", cond, t.emit(arm.guard))
 			}
@@ -2639,9 +2841,7 @@ func (t *fwTranspiler) emitMatch(n *gotreesitter.Node) string {
 		var armBody string
 		var guardExpr string
 		t.withTypeScope(scopeRegister, func() string {
-			if arm.isBinder && arm.guard != nil {
-				guardExpr = t.emit(arm.guard)
-			} else if arm.isEnum && arm.guard != nil {
+			if (arm.isBinder || arm.isEnum || arm.resOptKind != "") && arm.guard != nil {
 				guardExpr = t.emit(arm.guard)
 			}
 			armBody = emitArmBody(arm.body)

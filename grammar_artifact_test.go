@@ -130,6 +130,8 @@ let m = map{"ok": true}
 let sq = map{n: n * n for n in 1..=4}
 let out = $` + "`echo {host}`" + `?
 let ok = 2 in 1..=5
+let missing = 9 !in 1..=5
+if let Some(v) = opt { _ = v }
 let n = parse("x") or err => { return 0 }
 info "status", s: color.green("ok")
 `)

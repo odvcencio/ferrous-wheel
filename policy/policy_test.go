@@ -187,6 +187,91 @@ func TestCheckRejectsBadSourceAndConfig(t *testing.T) {
 	}
 }
 
+func TestCheckScriptingConstructsAndAutoImports(t *testing.T) {
+	root := t.TempDir()
+	outside := filepath.Join(filepath.Dir(root), "outside.txt")
+	inside := filepath.Join(root, "ok.txt")
+
+	t.Run("shell command denied by DenyProcess", func(t *testing.T) {
+		src := []byte("#!/usr/bin/env ferrous-wheel\nlet out = $`echo hi`?\nfmt.Println(out)\n")
+		diags, err := Check(src, "script.fw", Config{DenyProcess: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(diags) != 1 || diags[0].Kind != "process" || diags[0].Line != 2 {
+			t.Fatalf("expected process denial on line 2, got %+v", diags)
+		}
+	})
+
+	t.Run("shell command denied by AllowedImports", func(t *testing.T) {
+		src := []byte("let out = $`echo hi`?\nfmt.Println(out)\n")
+		diags, err := Check(src, "script.fw", Config{AllowedImports: []string{"fmt"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(diags) != 1 || diags[0].Kind != "import" || !strings.Contains(diags[0].Message, "os/exec") {
+			t.Fatalf("expected os/exec import denial, got %+v", diags)
+		}
+	})
+
+	t.Run("script auto-imported os/http/exec checked", func(t *testing.T) {
+		src := []byte(fmt.Sprintf("let _ = os.ReadFile(%q)\nlet (_, _) = http.Get(\"https://example.test\")\nlet _ = exec.Command(\"sh\")\n", outside))
+		diags, err := Check(src, "script.fw", Config{
+			DenyProcess: true,
+			DenyNetwork: true,
+			FileRoots:   []string{root},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(diags) != 3 {
+			t.Fatalf("expected 3 policy diagnostics, got %+v", diags)
+		}
+		if diags[0].Kind != "filesystem" || diags[1].Kind != "network" || diags[2].Kind != "process" {
+			t.Fatalf("unexpected diagnostic kinds: %+v", diags)
+		}
+	})
+
+	t.Run("script auto-import checked by AllowedImports", func(t *testing.T) {
+		src := []byte(fmt.Sprintf("let _ = os.ReadFile(%q)\n", inside))
+		diags, err := Check(src, "script.fw", Config{AllowedImports: []string{"fmt"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(diags) != 1 || diags[0].Kind != "import" || !strings.Contains(diags[0].Message, `"os"`) {
+			t.Fatalf("expected implicit os import denial, got %+v", diags)
+		}
+	})
+
+	t.Run("interpolated os call fails closed under FileRoots", func(t *testing.T) {
+		src := []byte(fmt.Sprintf("fmt.Println(f\"{os.Getenv(\"HOME\")}\")\n"))
+		diags, err := Check(src, "script.fw", Config{FileRoots: []string{root}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(diags) != 1 || diags[0].Kind != "filesystem" {
+			t.Fatalf("expected interpolated filesystem denial, got %+v", diags)
+		}
+	})
+
+	t.Run("mmap_block checked against FileRoots and AllowedImports", func(t *testing.T) {
+		src := []byte(fmt.Sprintf("package main\nfunc main() {\n\tmmap file %q as data []byte {\n\t\t_ = data\n\t}\n}\n", outside))
+		diags, err := Check(src, "mmap.fw", Config{FileRoots: []string{root}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(diags) != 1 || diags[0].Kind != "filesystem" || diags[0].Line != 3 {
+			t.Fatalf("expected mmap filesystem denial on line 3, got %+v", diags)
+		}
+
+		insideSrc := []byte(fmt.Sprintf("package main\nfunc main() {\n\tmmap file %q as data []byte {\n\t\t_ = data\n\t}\n}\n", inside))
+		diags, err = Check(insideSrc, "mmap.fw", Config{FileRoots: []string{root}})
+		if err != nil || len(diags) != 0 {
+			t.Fatalf("expected inside mmap allowed, got diags=%+v err=%v", diags, err)
+		}
+	})
+}
+
 func ExampleCheck() {
 	source := []byte("package main\nimport \"os/exec\"\nfunc main() {\n    exec.Command(\"sh\")\n}\n")
 	diagnostics, err := Check(source, "agent.fw", Config{DenyProcess: true})

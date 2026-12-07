@@ -750,6 +750,9 @@ func (r *redundantTryRule) Check(n *gotreesitter.Node, ctx *LintContext) []LintD
 	if isErrorType(typ) {
 		return nil
 	}
+	if _, isRes := isResultType(typ); isRes {
+		return nil
+	}
 	if tuple, ok := typ.(*TupleType); ok && len(tuple.Elems) >= 2 {
 		if tuple.Elems[len(tuple.Elems)-1].String() == "error" {
 			return nil

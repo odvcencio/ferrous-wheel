@@ -1,4 +1,7 @@
 .claude/
+.ferrous-wheel-build/
+/ferrous-wheel
+/backend
 docs/blog-outlines/
 docs/plans/
 docs/superpowers/

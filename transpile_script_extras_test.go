@@ -259,3 +259,103 @@ fmt.Println(f"{count=} | {a + b = } | {ratio=:.2f} | eq={a == b} neq={a != b}")
 		t.Fatalf("expected %q, got %q", want, strings.TrimSpace(stdout))
 	}
 }
+
+func TestNotInMembershipOperator(t *testing.T) {
+	fw := `let nums = [1, 2, 3]
+let m = map{"a": 1, "b": 2}
+let out = [x for x in 1..=5 if x !in nums]
+fmt.Println(f"{4 !in nums} {2 !in nums} {"c" !in m} {"a" !in m} {"z" !in "abc"} {10 !in 1..=5} len={len(out)}")
+`
+	stdout, _ := compileAndRunFW(t, fw)
+	want := "true false true false true true len=2"
+	if strings.TrimSpace(stdout) != want {
+		t.Fatalf("expected %q, got %q", want, strings.TrimSpace(stdout))
+	}
+}
+
+func TestIfLetVariantAndResultOptionMatchTry(t *testing.T) {
+	fw := `enum Color {
+	Red,
+	Green,
+	Blue(int),
+}
+
+fn parsePositive(n: int) -> Result[int] {
+	if n <= 0 {
+		return Err[int](errors.New("must be positive"))
+	}
+	return Ok(n * 10)
+}
+
+fn doublePositive(n: int) -> Result[int] {
+	let v = parsePositive(n)?
+	return Ok(v * 2)
+}
+
+fn lookup(key: string) -> Option[string] {
+	if key == "fw" {
+		return Some("ferrous-wheel")
+	}
+	return None[string]()
+}
+
+fn classifyExt(ext: string) -> string => match ext {
+	".go" | ".fw" => "code"
+	".md" | ".txt" => "docs"
+	_ => "other"
+}
+
+// Result ? in Result-returning fn and script-level error-returning fn
+let r1 = doublePositive(3)
+let r2 = doublePositive(-1)
+let direct = parsePositive(4)?
+
+let m1 = match r1 {
+	Ok(v) => f"ok:{v}"
+	Err(e) => f"err:{e}"
+}
+let m2 = match r2 {
+	Ok(v) => f"ok:{v}"
+	Err(e) => f"err:{e}"
+}
+
+// Option match & if let Some(v)
+let o1 = lookup("fw")
+let o2 = lookup("none")
+let om1 = match o1 {
+	Some(v) => f"some:{v}"
+	None => "none"
+}
+let om2 = match o2 {
+	Some(v) => f"some:{v}"
+	None => "none"
+}
+
+let mut gotSome = ""
+if let Some(v) = o1 {
+	gotSome = v
+}
+let mut gotErr = ""
+if let Err(e) = r2 {
+	gotErr = e.Error()
+}
+
+// Enum if let & multi-pattern match
+let c = Blue(42)
+let mut gotBlue = 0
+if let Blue(n) = c {
+	gotBlue = n
+}
+let colorKind = match c {
+	Red | Green => "warm-or-mid"
+	Blue(n) => f"blue:{n}"
+}
+
+fmt.Println(f"{direct}|{m1}|{m2}|{om1}|{om2}|{gotSome}|{gotErr}|{gotBlue}|{colorKind}|{classifyExt(".fw")}|{classifyExt(".md")}|{classifyExt(".png")}")
+`
+	stdout, _ := compileAndRunFW(t, fw)
+	want := "40|ok:60|err:must be positive|some:ferrous-wheel|none|ferrous-wheel|must be positive|42|blue:42|code|docs|other"
+	if strings.TrimSpace(stdout) != want {
+		t.Fatalf("expected %q, got %q", want, strings.TrimSpace(stdout))
+	}
+}

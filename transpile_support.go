@@ -140,7 +140,8 @@ type Result[T any] struct {
 
 func Ok[T any](v T) Result[T]    { return Result[T]{val: v, ok: true} }
 func Err[T any](e error) Result[T] { return Result[T]{err: e} }
-func (r Result[T]) Unwrap() T     { if !r.ok { panic(r.err) }; return r.val }
+func (r Result[T]) Unwrap() T      { if !r.ok { panic(r.err) }; return r.val }
+func (r Result[T]) UnwrapErr() error { return r.err }
 func (r Result[T]) UnwrapOr(def T) T {
 	if !r.ok {
 		return def

@@ -1,10 +1,49 @@
 {
+  "Executable Script Header": {
+    "prefix": "script",
+    "body": [
+      "#!/usr/bin/env ferrous-wheel",
+      "",
+      "flags! {",
+      "\t${1:verbose}: bool = false, short: \"${2:v}\", \"${3:enable debug logging}\"",
+      "}",
+      "",
+      "$0"
+    ],
+    "description": "Ferrous Wheel zero-boilerplate executable script"
+  },
+  "Declarative Flags Block": {
+    "prefix": "flags",
+    "body": [
+      "flags! {",
+      "\t${1:dry_run}: bool = false, short: \"${2:n}\", \"${3:preview without applying}\"",
+      "\t$0",
+      "}"
+    ],
+    "description": "Declarative CLI flags! block"
+  },
+  "Argv-Safe Command Template": {
+    "prefix": "cmd",
+    "body": [
+      "let ${1:out} = $`${2:git status}`?"
+    ],
+    "description": "Argv-safe command template (no /bin/sh)"
+  },
+  "Concise Function": {
+    "prefix": "fn",
+    "body": [
+      "fn ${1:name}(${2:arg}: ${3:string}) -> ${4:string} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "FW fn declaration"
+  },
   "Enum Declaration": {
     "prefix": "enum",
     "body": [
       "enum ${1:Name} {",
       "\t${2:Variant1},",
-      "\t${3:Variant2},",
+      "\t${3:Variant2}(${4:int}),",
       "}"
     ],
     "description": "FW enum (sum type) declaration"
@@ -13,16 +52,28 @@
     "prefix": "match",
     "body": [
       "match ${1:expr} {",
-      "\t${2:pattern} => ${3:body},",
+      "\t${2:pattern} => ${3:body}",
+      "\t_ => ${4:fallback}",
       "}"
     ],
     "description": "FW match expression"
+  },
+  "If Let Variant": {
+    "prefix": "iflet",
+    "body": [
+      "if let ${1:Some}(${2:v}) = ${3:expr} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "FW if-let variant destructuring"
   },
   "Impl Block": {
     "prefix": "impl",
     "body": [
       "impl ${1:Type} {",
-      "\t$0",
+      "\tfn ${2:method}(self) -> ${3:string} {",
+      "\t\t$0",
+      "\t}",
       "}"
     ],
     "description": "FW impl block for method definitions"
@@ -37,6 +88,11 @@
     "body": ["let mut ${1:name} = ${2:value}"],
     "description": "FW mutable let binding"
   },
+  "Map Comprehension": {
+    "prefix": "mapcomp",
+    "body": ["let ${1:m} = map{${2:k}: ${3:v} for ${4:x} in ${5:items}}"],
+    "description": "FW typed map comprehension"
+  },
   "Guard Statement": {
     "prefix": "guard",
     "body": [
@@ -49,26 +105,25 @@
   "Fan Out": {
     "prefix": "fan",
     "body": [
-      "fan {",
-      "\t${1:task1}",
-      "\t${2:task2}",
+      "fan out ${1:workers}, ${2:4} {",
+      "\t$0",
       "}"
     ],
-    "description": "FW fan-out concurrency block"
+    "description": "FW fan-out worker pool"
   },
   "Retry": {
     "prefix": "retry",
     "body": [
-      "retry(${1:3}) {",
+      "retry ${1:3} {",
       "\t$0",
       "}"
     ],
-    "description": "FW retry block with attempt count"
+    "description": "FW retry block with exponential backoff"
   },
   "Breaker": {
     "prefix": "breaker",
     "body": [
-      "breaker ${1:name} {",
+      "breaker \"${1:service}\" {",
       "\t$0",
       "}"
     ],
@@ -77,19 +132,27 @@
   "Mmap": {
     "prefix": "mmap",
     "body": [
-      "mmap ${1:name} = open(${2:\"path\"}, ${3:size})",
-      "${1:name}.write(${4:offset}, ${5:data})"
+      "mmap file \"${1:data.bin}\" as ${2:data} []byte {",
+      "\t$0",
+      "}"
     ],
-    "description": "FW writable memory-mapped file"
+    "description": "FW memory-mapped file block"
   },
   "Select": {
     "prefix": "select",
     "body": [
       "select! {",
-      "\t${1:chan1} => ${2:body1},",
-      "\t${3:chan2} => ${4:body2},",
+      "\t${1:msg} from ${2:ch} => ${3:handle(msg)},",
+      "\ttimeout ${4:time.Second} => ${5:onTimeout()},",
       "}"
     ],
     "description": "FW select! channel multiplexing"
+  },
+  "Log Config": {
+    "prefix": "logcfg",
+    "body": [
+      "log.config!(level: .${1|info,debug,trace,warn,error|}, format: .${2|pretty,json|}, time: .${3|relative,wall,none|})"
+    ],
+    "description": "FW structured logger configuration"
   }
 }

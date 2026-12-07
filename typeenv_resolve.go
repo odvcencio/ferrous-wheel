@@ -206,6 +206,50 @@ func (e *TypeEnv) Resolve(n *gotreesitter.Node, lang *gotreesitter.Language, src
 				"uint", "uint8", "uint16", "uint32", "uint64", "uintptr",
 				"float32", "float64", "complex64", "complex128":
 				return Primitive(text(fn)), nil
+			case "Ok":
+				if ta := field("type_arguments"); ta != nil && ta.NamedChildCount() >= 1 {
+					if inner, err := e.resolveTypeExpr(ta.NamedChild(0), lang, src); err == nil {
+						return &GenericType{Name: "Result", TypeParams: []Type{inner}}, nil
+					}
+				}
+				if args := field("arguments"); args != nil && args.NamedChildCount() >= 1 {
+					if vt, verr := e.Resolve(args.NamedChild(0), lang, src); verr == nil {
+						if u, ok := vt.(*UntypedConstType); ok {
+							vt = u.Default()
+						}
+						return &GenericType{Name: "Result", TypeParams: []Type{vt}}, nil
+					}
+				}
+				return &GenericType{Name: "Result"}, nil
+			case "Err":
+				if ta := field("type_arguments"); ta != nil && ta.NamedChildCount() >= 1 {
+					if inner, err := e.resolveTypeExpr(ta.NamedChild(0), lang, src); err == nil {
+						return &GenericType{Name: "Result", TypeParams: []Type{inner}}, nil
+					}
+				}
+				return &GenericType{Name: "Result"}, nil
+			case "Some":
+				if ta := field("type_arguments"); ta != nil && ta.NamedChildCount() >= 1 {
+					if inner, err := e.resolveTypeExpr(ta.NamedChild(0), lang, src); err == nil {
+						return &GenericType{Name: "Option", TypeParams: []Type{inner}}, nil
+					}
+				}
+				if args := field("arguments"); args != nil && args.NamedChildCount() >= 1 {
+					if vt, verr := e.Resolve(args.NamedChild(0), lang, src); verr == nil {
+						if u, ok := vt.(*UntypedConstType); ok {
+							vt = u.Default()
+						}
+						return &GenericType{Name: "Option", TypeParams: []Type{vt}}, nil
+					}
+				}
+				return &GenericType{Name: "Option"}, nil
+			case "None":
+				if ta := field("type_arguments"); ta != nil && ta.NamedChildCount() >= 1 {
+					if inner, err := e.resolveTypeExpr(ta.NamedChild(0), lang, src); err == nil {
+						return &GenericType{Name: "Option", TypeParams: []Type{inner}}, nil
+					}
+				}
+				return &GenericType{Name: "Option"}, nil
 			}
 		}
 		fnType, err := e.Resolve(fn, lang, src)
@@ -506,6 +550,12 @@ func (e *TypeEnv) Resolve(n *gotreesitter.Node, lang *gotreesitter.Language, src
 		typ, err := e.Resolve(expr, lang, src)
 		if err != nil {
 			return nil, err
+		}
+		if inner, isRes := isResultType(typ); isRes {
+			if inner != nil {
+				return inner, nil
+			}
+			return Primitive("any"), nil
 		}
 		tup, ok := typ.(*TupleType)
 		if !ok {
@@ -933,6 +983,33 @@ func (e *TypeEnv) registerMatchArmBindings(pattern, guard *gotreesitter.Node, su
 					}
 				}
 				return
+			}
+		}
+	}
+	if pattern.Type(lang) == "call_expression" {
+		fn := pattern.ChildByFieldName("function", lang)
+		args := pattern.ChildByFieldName("arguments", lang)
+		if fn != nil && args != nil && args.NamedChildCount() > 0 {
+			vName := text(fn)
+			arg := args.NamedChild(0)
+			if arg != nil && arg.Type(lang) == "identifier" && text(arg) != "_" {
+				switch vName {
+				case "Ok":
+					if inner, ok := isResultType(subjectType); ok && inner != nil {
+						e.RegisterVar(text(arg), inner)
+						return
+					}
+				case "Err":
+					if _, ok := isResultType(subjectType); ok {
+						e.RegisterVar(text(arg), Primitive("error"))
+						return
+					}
+				case "Some":
+					if inner, ok := isOptionType(subjectType); ok && inner != nil {
+						e.RegisterVar(text(arg), inner)
+						return
+					}
+				}
 			}
 		}
 	}

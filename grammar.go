@@ -355,10 +355,18 @@ func Grammar() *GrammarType {
 
 		// --- if let statement ---
 		// if let x = expr { body } else { body }
+		// if let Some(v) = opt { body } / if let Ok(v) = res { body } / if let Blue(n) = color { body }
+		g.Define("if_let_variant", Seq(
+			Field("variant", Sym("identifier")),
+			Str("("),
+			CommaSep1(Field("binding", Sym("identifier"))),
+			Str(")"),
+		))
+
 		g.Define("if_let_statement", Seq(
 			Str("if"),
 			Str("let"),
-			Field("pattern", Sym("identifier")),
+			Field("pattern", Choice(Sym("if_let_variant"), Sym("identifier"))),
 			Str("="),
 			Field("value", Sym("_expression")),
 			Sym("block"),
@@ -398,10 +406,14 @@ func Grammar() *GrammarType {
 		)))
 
 		// --- membership expression ---
-		// x in container
+		// x in container  /  x !in container
+		g.Define("_fw_not_in_op", Token(Prec(11, Seq(Str("!"), Str("in")))))
 		g.Define("in_expression", PrecLeft(8, Seq(
 			Field("elem", Sym("_expression")),
-			Str("in"),
+			Choice(
+				Str("in"),
+				Alias(Sym("_fw_not_in_op"), "!in", false),
+			),
 			Field("container", Sym("_expression")),
 		)))
 
@@ -1195,8 +1207,21 @@ func Grammar() *GrammarType {
 			Pat(`[ \t\r\n]`),
 		)
 
+		// Prune unused Go grammar helper rule so grammar validation reports zero warnings.
+		deleteRule(g, "field_name_list")
+
 		g.EnableLRSplitting = true
 	})
+}
+
+func deleteRule(g *GrammarType, name string) {
+	delete(g.Rules, name)
+	for i, n := range g.RuleOrder {
+		if n == name {
+			g.RuleOrder = append(g.RuleOrder[:i], g.RuleOrder[i+1:]...)
+			return
+		}
+	}
 }
 
 // restrictBareTrailingDotFloat rewrites the decimal branch of Go's

@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -44,8 +45,14 @@ type serverCapabilities struct {
 	CompletionProvider *struct {
 		TriggerChars []string `json:"triggerCharacters,omitempty"`
 	} `json:"completionProvider,omitempty"`
-	DefinitionProvider     bool `json:"definitionProvider"`
-	DocumentSymbolProvider bool `json:"documentSymbolProvider"`
+	DefinitionProvider         bool `json:"definitionProvider"`
+	DocumentSymbolProvider     bool `json:"documentSymbolProvider"`
+	DocumentFormattingProvider bool `json:"documentFormattingProvider"`
+}
+
+type textEdit struct {
+	Range   lspRange `json:"range"`
+	NewText string   `json:"newText"`
 }
 
 type textDocumentItem struct {
@@ -144,10 +151,11 @@ func (s *lspServer) handle(msg *jsonrpcMessage) *jsonrpcMessage {
 	switch msg.Method {
 	case "initialize":
 		caps := serverCapabilities{
-			TextDocumentSync:       1, // full sync
-			HoverProvider:          true,
-			DefinitionProvider:     true,
-			DocumentSymbolProvider: true,
+			TextDocumentSync:           1, // full sync
+			HoverProvider:              true,
+			DefinitionProvider:         true,
+			DocumentSymbolProvider:     true,
+			DocumentFormattingProvider: true,
 			CompletionProvider: &struct {
 				TriggerChars []string `json:"triggerCharacters,omitempty"`
 			}{TriggerChars: []string{"."}},
@@ -219,6 +227,13 @@ func (s *lspServer) handle(msg *jsonrpcMessage) *jsonrpcMessage {
 		}
 		json.Unmarshal(msg.Params, &p)
 		return s.documentSymbols(msg.ID, p.TextDocument.URI)
+
+	case "textDocument/formatting":
+		var p struct {
+			TextDocument struct{ URI string } `json:"textDocument"`
+		}
+		json.Unmarshal(msg.Params, &p)
+		return s.formatting(msg.ID, p.TextDocument.URI)
 
 	default:
 		if msg.ID != nil {
@@ -378,6 +393,15 @@ func (s *lspServer) ensureDocBuiltLocked(uri string) (*document, bool) {
 		}
 	}
 	doc.env = dirState.env
+	if doc.tree != nil && doc.lang != nil && doc.env != nil {
+		if autoImports := ferrouswheel.DetectScriptAutoImports(doc.tree.RootNode(), doc.lang, doc.src); len(autoImports) > 0 {
+			moduleDir := ""
+			if doc.dir != "" {
+				moduleDir = ferrouswheel.FindModuleDir(filepath.Join(doc.dir, "dummy.fw"))
+			}
+			_ = doc.env.LoadImports(autoImports, moduleDir)
+		}
+	}
 	doc.dirty = false
 	return doc, true
 }
@@ -439,8 +463,9 @@ func (s *lspServer) publishDiagnostics(uri string) {
 		LintRan:    true,
 	})
 	if err != nil {
+		line, col := parseDiagnosticPosition(err.Error())
 		diags = append(diags, diagnostic{
-			Range:    lspRange{Start: position{0, 0}, End: position{0, 1}},
+			Range:    lspRange{Start: position{line, col}, End: position{line, col + 1}},
 			Message:  err.Error(),
 			Severity: 1,
 		})
@@ -541,6 +566,11 @@ func (s *lspServer) completion(id *json.RawMessage, uri string, pos position) *j
 
 	// Check if the character before cursor is '.' for member completion
 	if col > 0 && col <= len(line) && line[col-1] == '.' {
+		// Detect command template receiver: $`...`. or $"...".
+		if col >= 2 && (line[col-2] == '`' || line[col-2] == '"') && strings.Contains(line[:col-1], "$") {
+			return s.respond(id, fwCmdCompletionItems())
+		}
+
 		// Find the word before the dot
 		dotPos := col - 1
 		start := dotPos
@@ -549,18 +579,35 @@ func (s *lspServer) completion(id *json.RawMessage, uri string, pos position) *j
 		}
 		prefix := line[start:dotPos]
 
+		if prefix == "color" {
+			return s.respond(id, fwColorCompletionItems())
+		}
+
 		if doc.env != nil && prefix != "" {
-			// Check if it's a struct - offer fields
-			if st, err := doc.env.LookupStruct(prefix); err == nil {
-				for fname := range st.Fields {
-					items = append(items, completionItem{
-						Label:  fname,
-						Kind:   5, // Field
-						Detail: st.Fields[fname].String(),
-					})
+			// Check if prefix is a local variable or expression at cursor position
+			if doc.tree != nil && doc.lang != nil {
+				if prevNode := nodeAtPosition(doc.tree.RootNode(), position{Line: pos.Line, Character: max(0, dotPos-1)}); prevNode != nil {
+					if typ, err := doc.env.ResolveAt(doc.tree.RootNode(), prevNode, doc.lang, doc.src); err == nil && typ != nil {
+						if isFWCmdType(typ) {
+							return s.respond(id, fwCmdCompletionItems())
+						}
+						items = appendStructFieldCompletions(items, doc.env, typ)
+					}
 				}
 			}
-			// Check if it's an imported package - offer exports
+			// Check if it's a struct type name - offer fields
+			if len(items) == 0 {
+				if st, err := doc.env.LookupStruct(prefix); err == nil {
+					for fname := range st.Fields {
+						items = append(items, completionItem{
+							Label:  fname,
+							Kind:   5, // Field
+							Detail: st.Fields[fname].String(),
+						})
+					}
+				}
+			}
+			// Check if it's an imported (or script auto-imported) package - offer exports
 			imports := doc.env.Imports()
 			if imp, ok := imports[prefix]; ok {
 				for name, fn := range imp.Funcs {
@@ -788,6 +835,119 @@ func symbolLabel(symbol ferrouswheel.SymbolInfo) string {
 
 func isIdentChar(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+var diagLineColRe = regexp.MustCompile(`(?:line\s+|:)(\d+):(\d+)`)
+
+func parseDiagnosticPosition(msg string) (line, col int) {
+	m := diagLineColRe.FindStringSubmatch(msg)
+	if len(m) < 3 {
+		return 0, 0
+	}
+	l, err1 := strconv.Atoi(m[1])
+	c, err2 := strconv.Atoi(m[2])
+	if err1 != nil || err2 != nil || l <= 0 {
+		return 0, 0
+	}
+	if c <= 0 {
+		c = 1
+	}
+	return l - 1, c - 1
+}
+
+func (s *lspServer) formatting(id *json.RawMessage, uri string) *jsonrpcMessage {
+	s.mu.Lock()
+	doc, ok := s.docs[uri]
+	text := ""
+	if ok {
+		text = doc.text
+	}
+	s.mu.Unlock()
+	if !ok {
+		return s.respond(id, []textEdit{})
+	}
+	formatted, err := ferrouswheel.Format([]byte(text))
+	if err != nil || string(formatted) == text {
+		return s.respond(id, []textEdit{})
+	}
+	lines := strings.Split(text, "\n")
+	endLine := len(lines) - 1
+	endChar := len(lines[endLine])
+	return s.respond(id, []textEdit{{
+		Range: lspRange{
+			Start: position{Line: 0, Character: 0},
+			End:   position{Line: endLine, Character: endChar},
+		},
+		NewText: string(formatted),
+	}})
+}
+
+func isFWCmdType(typ ferrouswheel.Type) bool {
+	if ptr, ok := typ.(*ferrouswheel.PointerType); ok {
+		if named, ok := ptr.Elem.(*ferrouswheel.NamedType); ok && named.Name == "_fwCmd" {
+			return true
+		}
+	}
+	return false
+}
+
+func appendStructFieldCompletions(items []completionItem, env *ferrouswheel.TypeEnv, typ ferrouswheel.Type) []completionItem {
+	for {
+		ptr, ok := typ.(*ferrouswheel.PointerType)
+		if !ok {
+			break
+		}
+		typ = ptr.Elem
+	}
+	switch t := typ.(type) {
+	case *ferrouswheel.StructType:
+		for fname, ftype := range t.Fields {
+			items = append(items, completionItem{Label: fname, Kind: 5, Detail: ftype.String()})
+		}
+	case *ferrouswheel.NamedType:
+		if st, err := env.LookupStruct(t.Name); err == nil {
+			for fname, ftype := range st.Fields {
+				items = append(items, completionItem{Label: fname, Kind: 5, Detail: ftype.String()})
+			}
+		} else if t.Underlying != nil {
+			return appendStructFieldCompletions(items, env, t.Underlying)
+		}
+	}
+	return items
+}
+
+func fwCmdCompletionItems() []completionItem {
+	methods := []struct{ name, detail string }{
+		{"Text", "func() (string, error) — trimmed stdout"},
+		{"Lines", "func() ([]string, error) — stdout lines"},
+		{"Bytes", "func() ([]byte, error) — stdout bytes"},
+		{"Raw", "func() (string, error) — untrimmed stdout"},
+		{"Output", "func() (_fwCmdResult, error) — stdout, stderr, exit code"},
+		{"Decode", "func(dst any) error — unmarshal JSON stdout"},
+		{"Run", "func() error — stream to terminal"},
+		{"Quiet", "func() error — discard output"},
+		{"Ok", "func() bool — true iff exit code 0"},
+		{"Cwd", "func(dir string) *_fwCmd — set working directory"},
+		{"Dir", "func(dir string) *_fwCmd — alias for Cwd"},
+		{"Env", "func(key, val string) *_fwCmd — set env variable"},
+		{"Stdin", "func(r io.Reader) *_fwCmd — set stdin reader"},
+		{"StdinString", "func(s string) *_fwCmd — pass string to stdin"},
+		{"Timeout", "func(d time.Duration) *_fwCmd — set command timeout"},
+	}
+	items := make([]completionItem, 0, len(methods))
+	for _, m := range methods {
+		items = append(items, completionItem{Label: m.name, Kind: 2, Detail: m.detail})
+	}
+	return items
+}
+
+func fwColorCompletionItems() []completionItem {
+	styles := []string{"red", "green", "yellow", "blue", "magenta", "cyan", "gray", "bold", "dim", "italic", "underline"}
+	items := make([]completionItem, 0, len(styles))
+	for _, st := range styles {
+		items = append(items, completionItem{Label: st, Kind: 3, Detail: "func(v any) string — ANSI " + st})
+	}
+	return items
 }
 
 // --- JSON-RPC helpers ---

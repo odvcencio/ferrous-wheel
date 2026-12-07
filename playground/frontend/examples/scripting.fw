@@ -1,0 +1,30 @@
+#!/usr/bin/env ferrous-wheel
+
+log.config!(level: .info, time: .none)
+
+fn greet(name: string, excited: bool = true) -> string =>
+	f"Hello, {name}{excited ? "!" : "."}"
+
+fn parseScore(n: int) -> Result[int] {
+	if n < 0 {
+		return Err[int](errors.New("negative score"))
+	}
+	return Ok(n * 10)
+}
+
+let users = ["alice", "bob", "charlie"]
+let banned = ["bob"]
+let active = [u for u in users if u !in banned]
+let lengths = map{u: len(u) for u in active}
+
+for i, u in active {
+	info f"{greet(u, excited: i == 0)}", chars: lengths[u]
+}
+
+let score = parseScore(7)?
+let label = match score {
+	0 | 10 => "starter"
+	s if s >= 50 => f"high ({s=})"
+	_ => "normal"
+}
+fmt.Println(label)

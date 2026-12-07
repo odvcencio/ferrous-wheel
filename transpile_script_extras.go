@@ -812,3 +812,206 @@ func resolveFWCmdMethod(objType Type, methodName string) (Type, bool) {
 		return nil, false
 	}
 }
+
+// isResultType checks if typ is Result[T] and returns T (may be nil if unknown).
+func isResultType(typ Type) (Type, bool) {
+	if typ == nil {
+		return nil, false
+	}
+	switch t := typ.(type) {
+	case *GenericType:
+		if t.Name == "Result" {
+			if len(t.TypeParams) == 1 {
+				return t.TypeParams[0], true
+			}
+			return nil, true
+		}
+	case *NamedType:
+		if t.Pkg == "" && (t.Name == "Result" || strings.HasPrefix(t.Name, "Result[")) {
+			return nil, true
+		}
+	}
+	return nil, false
+}
+
+// isOptionType checks if typ is Option[T] and returns T (may be nil if unknown).
+func isOptionType(typ Type) (Type, bool) {
+	if typ == nil {
+		return nil, false
+	}
+	switch t := typ.(type) {
+	case *GenericType:
+		if t.Name == "Option" {
+			if len(t.TypeParams) == 1 {
+				return t.TypeParams[0], true
+			}
+			return nil, true
+		}
+	case *NamedType:
+		if t.Pkg == "" && (t.Name == "Option" || strings.HasPrefix(t.Name, "Option[")) {
+			return nil, true
+		}
+	}
+	return nil, false
+}
+
+// resultTypeInnerText extracts T from a return type text like "Result[string]".
+func resultTypeInnerText(typeText string) (string, bool) {
+	s := strings.TrimSpace(typeText)
+	if strings.HasPrefix(s, "Result[") && strings.HasSuffix(s, "]") {
+		inner := strings.TrimSpace(s[len("Result[") : len(s)-1])
+		if inner != "" {
+			return inner, true
+		}
+	}
+	return "", false
+}
+
+// flattenOrPatterns splits top-level `a | b | c` binary expressions in match arm patterns.
+func flattenOrPatterns(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte) []*gotreesitter.Node {
+	if n == nil || n.Type(lang) != "binary_expression" {
+		return []*gotreesitter.Node{n}
+	}
+	op := n.ChildByFieldName("operator", lang)
+	if op == nil || string(src[op.StartByte():op.EndByte()]) != "|" {
+		return []*gotreesitter.Node{n}
+	}
+	left := n.ChildByFieldName("left", lang)
+	right := n.ChildByFieldName("right", lang)
+	if left == nil || right == nil {
+		return []*gotreesitter.Node{n}
+	}
+	out := flattenOrPatterns(left, lang, src)
+	out = append(out, flattenOrPatterns(right, lang, src)...)
+	return out
+}
+
+// inExprIsNegated reports whether an in_expression uses the `!in` operator.
+func inExprIsNegated(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte) bool {
+	if n == nil || lang == nil {
+		return false
+	}
+	elem := n.ChildByFieldName("elem", lang)
+	cont := n.ChildByFieldName("container", lang)
+	if elem == nil || cont == nil || elem.EndByte() >= cont.StartByte() || int(cont.StartByte()) > len(src) {
+		return false
+	}
+	between := string(stripLineComments(src[elem.EndByte():cont.StartByte()]))
+	return strings.Contains(between, "!in")
+}
+
+// emitIfLetVariant lowers `if let Variant(a, b) = expr { ... } else { ... }`:
+// supports Option's Some(v), Result's Ok(v)/Err(e), and user-defined enum variants.
+func (t *fwTranspiler) emitIfLetVariant(n, pattern, value *gotreesitter.Node) string {
+	variantNode := t.childByField(pattern, "variant")
+	if variantNode == nil {
+		return t.text(n)
+	}
+	variantName := t.text(variantNode)
+	var bindings []string
+	for i := 0; i < int(pattern.ChildCount()); i++ {
+		if pattern.FieldNameForChild(i, t.lang) == "binding" {
+			if c := pattern.Child(i); c != nil {
+				bindings = append(bindings, t.text(c))
+			}
+		}
+	}
+
+	valExpr := t.emit(value)
+	valType := t.resolvedType(value)
+	tmpVar := t.nextTempName("IfLet")
+
+	var cond string
+	var preBind []string
+	var bindTypes []Type
+
+	switch variantName {
+	case "Some":
+		cond = fmt.Sprintf("%s.IsSome()", tmpVar)
+		if len(bindings) > 0 && bindings[0] != "_" {
+			preBind = append(preBind, fmt.Sprintf("%s := %s.Unwrap()", bindings[0], tmpVar))
+			if inner, ok := isOptionType(valType); ok && inner != nil {
+				bindTypes = []Type{inner}
+			}
+		}
+	case "Ok":
+		cond = fmt.Sprintf("%s.IsOk()", tmpVar)
+		if len(bindings) > 0 && bindings[0] != "_" {
+			preBind = append(preBind, fmt.Sprintf("%s := %s.Unwrap()", bindings[0], tmpVar))
+			if inner, ok := isResultType(valType); ok && inner != nil {
+				bindTypes = []Type{inner}
+			}
+		}
+	case "Err":
+		cond = fmt.Sprintf("%s.IsErr()", tmpVar)
+		if len(bindings) > 0 && bindings[0] != "_" {
+			preBind = append(preBind, fmt.Sprintf("%s := %s.UnwrapErr()", bindings[0], tmpVar))
+			bindTypes = []Type{Primitive("error")}
+		}
+	default:
+		var enumType *EnumType
+		if t.typeEnv != nil {
+			enumType = t.typeEnv.resolveEnumForType(valType)
+			if enumType == nil {
+				for _, e := range t.typeEnv.Enums() {
+					if _, ok := e.Variants[variantName]; ok {
+						enumType = e
+						break
+					}
+				}
+			}
+		}
+		if enumType == nil {
+			t.transpileErrors = append(t.transpileErrors, fmt.Errorf("unknown variant %q in if let", variantName))
+			return t.text(n)
+		}
+		cond = fmt.Sprintf("%s.tag == %s%s", tmpVar, enumType.Name, variantName)
+		fieldPfx := strings.ToLower(variantName)
+		payloadTypes := enumType.Variants[variantName]
+		for idx, bn := range bindings {
+			if bn != "_" {
+				preBind = append(preBind, fmt.Sprintf("%s := %s.%s%d", bn, tmpVar, fieldPfx, idx))
+			}
+		}
+		bindTypes = payloadTypes
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "if %s := %s; %s", tmpVar, valExpr, cond)
+
+	blockFound := false
+	for i := 0; i < int(n.NamedChildCount()); i++ {
+		c := n.NamedChild(i)
+		if t.nodeType(c) != "block" {
+			continue
+		}
+		if !blockFound {
+			bodyOut := t.emitScopedNode(c, func() {
+				for idx, bn := range bindings {
+					if bn == "_" {
+						continue
+					}
+					var bt Type
+					if idx < len(bindTypes) {
+						bt = bindTypes[idx]
+					}
+					t.registerLetBinding(bn, bt, false)
+				}
+			})
+			inner := strings.TrimSpace(stripOuterBraces(bodyOut))
+			b.WriteString(" {\n")
+			for _, pb := range preBind {
+				b.WriteString("\t" + pb + "\n")
+			}
+			if inner != "" {
+				b.WriteString(indentLines(inner, "\t") + "\n")
+			}
+			b.WriteString("}")
+			blockFound = true
+		} else {
+			b.WriteString(" else ")
+			b.WriteString(t.emit(c))
+		}
+	}
+	return b.String()
+}
