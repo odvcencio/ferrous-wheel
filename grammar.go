@@ -31,6 +31,20 @@ package ferrouswheel
 func Grammar() *GrammarType {
 	return ExtendGrammar("ferrous_wheel", GoGrammar(), func(g *GrammarType) {
 
+		// --- shebang + source_file ---
+		// Allows #!/usr/bin/env ferrous-wheel on line 1 for executable scripts,
+		// plus statement-level scripting without package/func main boilerplate.
+		g.Define("shebang", Token(Pat(`#![^\n]*`)))
+
+		g.Define("source_file", Seq(
+			Optional(Sym("shebang")),
+			Repeat(Choice(
+				Seq(Sym("_statement"), Choice(Pat(`\n`), Str(";"), Str("\x00"))),
+				Seq(Sym("_top_level_declaration"), Choice(Pat(`\n`), Str(";"), Str("\x00"))),
+			)),
+			Choice(Sym("_top_level_declaration"), Sym("_statement"), Blank()),
+		))
+
 		// --- enum declaration ---
 		// enum Color { Red, Green, Blue(int) }
 		g.Define("enum_variant", Choice(
@@ -57,10 +71,9 @@ func Grammar() *GrammarType {
 
 		// --- ternary expression ---
 		// cond ? trueVal : falseVal
-		// PrecRight(0) binds looser than Go binary operators (levels 1..5) so
-		// comparisons stay inside the condition, while nested ternaries still
-		// associate right: a ? b : c ? d : e => a ? b : (c ? d : e).
-		g.Define("ternary_expression", PrecRight(0, Seq(
+		// PrecRight(2) binds looser than Go binary operators (scaled to 4..12) so
+		// comparisons stay inside the condition while beating statement-list/expr-list (0).
+		g.Define("ternary_expression", PrecRight(2, Seq(
 			Field("condition", Sym("_expression")),
 			Str("?"),
 			Field("consequence", Sym("_expression")),
@@ -82,7 +95,14 @@ func Grammar() *GrammarType {
 			Str("match"),
 			Field("subject", Sym("_expression")),
 			Str("{"),
-			Optional(Seq(CommaSep1(Sym("match_arm")), Optional(Str(",")))),
+			Optional(Seq(
+				Sym("match_arm"),
+				Repeat(Seq(
+					Choice(Str(","), Pat(`\n`), Str(";"), Str("\x00")),
+					Sym("match_arm"),
+				)),
+				Optional(Choice(Str(","), Pat(`\n`), Str(";"), Str("\x00"))),
+			)),
 			Str("}"),
 		)))
 
@@ -97,10 +117,10 @@ func Grammar() *GrammarType {
 		// so that ?? is always matched as a single token rather than two ? tokens.
 		g.Define("_fw_null_coalesce_op", Token(Prec(11, Seq(Str("?"), Str("?")))))
 
-		g.Define("null_coalesce", PrecLeft(2,
+		g.Define("null_coalesce", PrecLeft(6,
 			Seq(
 				Field("left", Sym("_expression")),
-				Sym("_fw_null_coalesce_op"),
+				Alias(Sym("_fw_null_coalesce_op"), "??", false),
 				Field("right", Sym("_expression")),
 			),
 		))
@@ -108,8 +128,8 @@ func Grammar() *GrammarType {
 		// --- safe navigation: expr?.field ---
 		// ImmToken ensures ?. is treated as a single immediate token attached
 		// to the preceding expression without whitespace.
-		// PrecLeft(8) binds tighter than most operators.
-		g.Define("safe_navigation", PrecLeft(8,
+		// PrecLeft(18) binds tighter than Go's postfix/call operators (scaled to 16).
+		g.Define("safe_navigation", PrecLeft(18,
 			Seq(
 				Field("object", Sym("_expression")),
 				ImmToken(Str("?.")),
@@ -171,6 +191,41 @@ func Grammar() *GrammarType {
 			Field("value", Sym("_expression")),
 		))
 
+		// --- let destructuring: struct fields and slice elements ---
+		// let { host, port: p } = cfg
+		g.Define("let_struct_field", Seq(
+			Field("field", Sym("identifier")),
+			Optional(Seq(Str(":"), Field("alias", Sym("identifier")))),
+		))
+
+		g.Define("let_struct_declaration", Seq(
+			Str("let"),
+			Optional(Field("mutable", Alias(Str("mut"), `"mut"`, true))),
+			Str("{"),
+			CommaSep1(Sym("let_struct_field")),
+			Optional(Str(",")),
+			Str("}"),
+			Str("="),
+			Field("value", Sym("_expression")),
+		))
+
+		// let [head, ...tail] = items
+		g.Define("let_slice_rest", Seq(
+			Str("..."),
+			Field("name", Sym("identifier")),
+		))
+
+		g.Define("let_slice_declaration", Seq(
+			Str("let"),
+			Optional(Field("mutable", Alias(Str("mut"), `"mut"`, true))),
+			Str("["),
+			CommaSep1(Choice(Sym("let_slice_rest"), Sym("identifier"))),
+			Optional(Str(",")),
+			Str("]"),
+			Str("="),
+			Field("value", Sym("_expression")),
+		))
+
 		// --- lambda typed param: name: Type ---
 		g.Define("lambda_typed_param", Seq(
 			Field("name", Sym("identifier")),
@@ -178,19 +233,22 @@ func Grammar() *GrammarType {
 			Field("type", Sym("_type")),
 		))
 
-		// --- lambda: fn(params) body ---
+		// --- lambda: fn(params) [-> ret] (body | => body) ---
 		// Uses fn keyword to avoid conflict with bitwise OR operator |.
-		// fn(x, y) x + y  or  fn(x: int, y: int) x + y  or  fn(x) { return x * 2 }
+		// Supports 0-arg fn() 42, fn(x) => x * 2, fn(x: int) -> int { return x * 2 }
 		g.Define("lambda_params", Seq(
 			Str("("),
-			CommaSep1(Choice(Sym("lambda_typed_param"), Sym("identifier"))),
+			Optional(Seq(
+				CommaSep1(Choice(Sym("lambda_typed_param"), Sym("identifier"))),
+				Optional(Str(",")),
+			)),
 			Str(")"),
 		))
 
-		// _lambda_body is a thin wrapper that gives the lambda body very low
-		// precedence, forcing binary operators to be absorbed into it rather
-		// than wrapping the lambda.
-		g.Define("_lambda_body", PrecRight(-100, Sym("_expression")))
+		// _lambda_body is a thin wrapper giving the lambda body precedence 2
+		// (tighter than pipeline_expression at 1, looser than `or`/binary ops >= 3)
+		// so operators bind inside the body while pipelines chain after it.
+		g.Define("_lambda_body", PrecRight(2, Sym("_expression")))
 
 		// Token for -> to prevent splitting into - and >
 		g.Define("_fw_arrow_op", Token(Seq(Str("-"), Str(">"))))
@@ -198,9 +256,93 @@ func Grammar() *GrammarType {
 		g.Define("lambda_expression", PrecRight(-1, Seq(
 			Str("fn"),
 			Field("params", Sym("lambda_params")),
-			Optional(Seq(Sym("_fw_arrow_op"), Field("return_type", Sym("_type")))),
-			Field("body", Choice(Sym("block"), Sym("_lambda_body"))),
+			Optional(Seq(Alias(Sym("_fw_arrow_op"), "->", false), Field("return_type", Sym("_type")))),
+			Choice(
+				Field("body", Sym("block")),
+				Seq(Str("=>"), Field("body", Choice(Sym("block"), Sym("_lambda_body")))),
+				Field("body", Sym("_lambda_body")),
+			),
 		)))
+
+		// --- fn declaration & named arguments ---
+		// fn greet(name: string = "world") -> string => f"hello, {name}"
+		// fn main { ... }
+		g.Define("fn_typed_param", Seq(
+			Field("name", Sym("identifier")),
+			Str(":"),
+			Optional(Field("variadic", Str("..."))),
+			Field("type", Sym("_type")),
+			Optional(Seq(Str("="), Field("default", Sym("_expression")))),
+		))
+
+		g.Define("fn_mut_self_param", Seq(
+			Field("mutable", Alias(Str("mut"), `"mut"`, true)),
+			Field("name", Sym("identifier")),
+		))
+
+		g.Define("fn_go_param", Seq(
+			Sym("parameter_declaration"),
+			Optional(Seq(Str("="), Field("default", Sym("_expression")))),
+		))
+
+		g.Define("fn_parameter", Choice(
+			Sym("fn_typed_param"),
+			Sym("fn_mut_self_param"),
+			Sym("fn_go_param"),
+			Sym("variadic_parameter_declaration"),
+		))
+
+		g.Define("fn_parameter_list", Seq(
+			Str("("),
+			Optional(Seq(
+				CommaSep1(Sym("fn_parameter")),
+				Optional(Str(",")),
+			)),
+			Str(")"),
+		))
+
+		g.Define("fn_declaration", PrecRight(1, Seq(
+			Str("fn"),
+			Field("name", Sym("identifier")),
+			Field("type_parameters", Optional(Sym("type_parameter_list"))),
+			Choice(
+				Seq(
+					Field("parameters", Sym("fn_parameter_list")),
+					Optional(Choice(
+						Seq(Alias(Sym("_fw_arrow_op"), "->", false), Field("result", Choice(Sym("parameter_list"), Sym("_simple_type")))),
+						Field("result", Choice(Sym("parameter_list"), Sym("_simple_type"))),
+					)),
+				),
+				Optional(Seq(
+					Alias(Sym("_fw_arrow_op"), "->", false),
+					Field("result", Choice(Sym("parameter_list"), Sym("_simple_type"))),
+				)),
+			),
+			Choice(
+				Field("body", Sym("block")),
+				Seq(Str("=>"), Field("body", Choice(Sym("block"), Sym("_lambda_body")))),
+			),
+		)))
+
+		// Named arguments inside call expressions: connect(port: 8080)
+		g.Define("named_argument", Seq(
+			Field("name", Sym("identifier")),
+			Str(":"),
+			Field("value", Sym("_expression")),
+		))
+
+		g.Define("argument_list", Seq(
+			Str("("),
+			Optional(Seq(
+				CommaSep1(Choice(
+					Sym("named_argument"),
+					Sym("_expression"),
+					Sym("variadic_argument"),
+				)),
+				Optional(Str(",")),
+			)),
+			Str(")"),
+		))
 
 		// --- derive declaration ---
 		// derive Stringer for Color
@@ -223,15 +365,64 @@ func Grammar() *GrammarType {
 			Optional(Seq(Str("else"), Sym("block"))),
 		))
 
-		// --- range expression ---
-		// 0..10
-		// Use Token for ".." to avoid conflict with Go's "." selector and float parsing.
-		g.Define("_fw_range_op", Token(Seq(Str("."), Str("."))))
+		// Scale Go's expression precedences (1..7 -> 4..16) so every infix/postfix
+		// FW operator stays strictly positive (> expression_list prec 0) while
+		// giving range (9) clean separation between + (10) and == / in (8).
+		for _, exprRule := range []string{
+			"binary_expression",
+			"unary_expression",
+			"call_expression",
+			"selector_expression",
+			"index_expression",
+			"slice_expression",
+			"type_assertion_expression",
+		} {
+			if r, ok := g.Rules[exprRule]; ok {
+				g.Define(exprRule, scaleExprPrecedence(r))
+			}
+		}
 
-		g.Define("range_expression", PrecLeft(3, Seq(
+		// --- range expression ---
+		// 0..10 (half-open) and 0..=10 (inclusive)
+		// Use Token for ".."/"..=" to avoid conflict with Go's "." selector and float parsing.
+		g.Define("_fw_range_op", Token(Seq(Str("."), Str("."))))
+		g.Define("_fw_range_inclusive_op", Token(Prec(11, Seq(Str("."), Str("."), Str("=")))))
+
+		g.Define("range_expression", PrecLeft(9, Seq(
 			Field("start", Sym("_expression")),
-			Sym("_fw_range_op"),
+			Choice(
+				Alias(Sym("_fw_range_op"), "..", false),
+				Alias(Sym("_fw_range_inclusive_op"), "..=", false),
+			),
 			Field("end", Sym("_expression")),
+		)))
+
+		// --- membership expression ---
+		// x in container
+		g.Define("in_expression", PrecLeft(8, Seq(
+			Field("elem", Sym("_expression")),
+			Str("in"),
+			Field("container", Sym("_expression")),
+		)))
+
+		// --- inline error fallback: expr or fallback / expr or err => handler ---
+		g.Define("error_or_handler", Seq(
+			Field("err", Sym("identifier")),
+			Str("=>"),
+			Field("body", Choice(Sym("block"), Sym("_expression"))),
+		))
+
+		g.Define("error_or_expression", PrecRight(3, Seq(
+			Field("expr", Sym("_expression")),
+			Str("or"),
+			Field("fallback", Choice(
+				Sym("error_or_handler"),
+				Sym("block"),
+				Sym("return_statement"),
+				Sym("break_statement"),
+				Sym("continue_statement"),
+				Sym("_expression"),
+			)),
 		)))
 
 		// --- float_literal override: forbid the bare "digits." form ---
@@ -263,13 +454,13 @@ func Grammar() *GrammarType {
 
 		// --- for in statement (single variable) ---
 		// for v in iterable { body }
-		g.Define("for_in_statement", Seq(
+		g.Define("for_in_statement", Prec(10, Seq(
 			Str("for"),
 			Field("var", Sym("identifier")),
 			Str("in"),
 			Field("iterable", Sym("_expression")),
 			Sym("block"),
-		))
+		)))
 
 		// --- for in with index ---
 		// for i, v in iterable { body }
@@ -285,8 +476,67 @@ func Grammar() *GrammarType {
 
 		// --- f-string ---
 		// f"hello {name}, you are {age} years old"
-		// Defined as a single token pattern to avoid "f" conflicting with identifiers.
-		g.Define("fstring", Token(Pat(`f"[^"]*"`)))
+		// f`raw multiline {expr} with "quotes"`
+		// Supports escaped quotes, {{ / }} literal braces, and nested quotes/braces in {...}.
+		fInterpStr := Seq(Str(`"`), Repeat(Choice(Pat(`[^"\n\\]+`), Pat(`\\[^\n]`))), Str(`"`))
+		fInterpRaw := Seq(Str("`"), Pat("[^`]*"), Str("`"))
+		fDqNested := Seq(
+			Str("{"),
+			Repeat(Choice(
+				Pat("[^\"{}\x60\\\\\\n]+"),
+				Pat(`\\[^\n]`),
+				fInterpStr,
+				fInterpRaw,
+			)),
+			Str("}"),
+		)
+		fDqInterp := Seq(
+			Str("{"),
+			Repeat(Choice(
+				Pat("[^\"{}\x60\\\\\\n]+"),
+				Pat(`\\[^\n]`),
+				fInterpStr,
+				fInterpRaw,
+				fDqNested,
+			)),
+			Str("}"),
+		)
+		fDqPart := Choice(
+			Pat(`[^"\\{}\n]+`),
+			Pat(`\\[^\n]`),
+			Seq(Str("{"), Str("{")),
+			Seq(Str("}"), Str("}")),
+			fDqInterp,
+		)
+		fRawNested := Seq(
+			Str("{"),
+			Repeat(Choice(
+				Pat("[^\"{}\x60\\\\]+"),
+				Pat(`\\.`),
+				fInterpStr,
+			)),
+			Str("}"),
+		)
+		fRawInterp := Seq(
+			Str("{"),
+			Repeat(Choice(
+				Pat("[^\"{}\x60\\\\]+"),
+				Pat(`\\.`),
+				fInterpStr,
+				fRawNested,
+			)),
+			Str("}"),
+		)
+		fRawPart := Choice(
+			Pat("[^`{}]+"),
+			Seq(Str("{"), Str("{")),
+			Seq(Str("}"), Str("}")),
+			fRawInterp,
+		)
+		g.Define("fstring", Token(Choice(
+			Seq(Str(`f"`), Repeat(fDqPart), Str(`"`)),
+			Seq(Str("f`"), Repeat(fRawPart), Str("`")),
+		)))
 
 		// --- guard statement ---
 		// guard cond else return err
@@ -314,6 +564,7 @@ func Grammar() *GrammarType {
 		// without ERROR nodes).
 		g.Define("_impl_item", Choice(
 			Sym("function_declaration"),
+			Sym("fn_declaration"),
 			Sym("_statement"),
 		))
 		g.Define("_impl_statement_list", Seq(
@@ -361,15 +612,47 @@ func Grammar() *GrammarType {
 
 		// --- list comprehension ---
 		// [x * 2 for x in items if x > 0]
+		// [f"{i}:{v}" for i, v in items if i > 0]
 		g.Define("list_comprehension", Seq(
 			Str("["),
 			Field("expr", Sym("_expression")),
 			Str("for"),
-			Field("var", Sym("identifier")),
+			Choice(
+				Seq(Field("index", Sym("identifier")), Str(","), Field("var", Sym("identifier"))),
+				Field("var", Sym("identifier")),
+			),
 			Str("in"),
 			Field("iterable", Sym("_expression")),
 			Optional(Seq(Str("if"), Field("filter", Sym("_expression")))),
 			Str("]"),
+		))
+
+		// --- collection literals ---
+		// [1, 2, 3], []
+		g.Define("list_literal", PrecDynamic(-2, Seq(
+			Str("["),
+			Optional(Seq(
+				CommaSep1(Sym("_expression")),
+				Optional(Str(",")),
+			)),
+			Str("]"),
+		)))
+
+		// map{"a": 1, "b": 2}, map{}
+		g.Define("map_literal_entry", Seq(
+			Field("key", Sym("_expression")),
+			Str(":"),
+			Field("value", Sym("_expression")),
+		))
+
+		g.Define("map_literal", Seq(
+			Str("map"),
+			Str("{"),
+			Optional(Seq(
+				CommaSep1(Sym("map_literal_entry")),
+				Optional(Str(",")),
+			)),
+			Str("}"),
 		))
 
 		// --- swap statement ---
@@ -491,9 +774,9 @@ func Grammar() *GrammarType {
 		// --- pipeline: chained channel processing ---
 		// data |> filter(valid) |> transform(normalize)
 		g.Define("_pipe_op", Token(Seq(Str("|"), Str(">"))))
-		g.Define("pipeline_expression", PrecLeft(-5, Seq(
+		g.Define("pipeline_expression", PrecLeft(1, Seq(
 			Field("left", Sym("_expression")),
-			Sym("_pipe_op"),
+			Alias(Sym("_pipe_op"), "|>", false),
 			Field("right", Sym("_expression")),
 		)))
 
@@ -612,13 +895,18 @@ func Grammar() *GrammarType {
 
 		// --- logging: color.* expression helpers ---
 		// color.red(expr), color.bold(expr), color.cyan(expr), etc.
-		g.Define("color_call", Seq(
+		// Combined into a single token so color/red/bold/etc. are not reserved keywords.
+		g.Define("color_callee", Token(Prec(11, Seq(
 			Str("color"), Str("."),
-			Field("style", Choice(
+			Choice(
 				Str("red"), Str("green"), Str("yellow"), Str("blue"),
 				Str("magenta"), Str("cyan"), Str("gray"),
 				Str("bold"), Str("dim"), Str("italic"), Str("underline"),
-			)),
+			),
+		))))
+
+		g.Define("color_call", Seq(
+			Field("callee", Sym("color_callee")),
 			Str("("),
 			Field("value", Sym("_expression")),
 			Str(")"),
@@ -630,6 +918,7 @@ func Grammar() *GrammarType {
 			Sym("derive_declaration"),
 			Sym("impl_block"),
 			Sym("log_config"),
+			Sym("fn_declaration"),
 		} {
 			AppendChoice(g, "_top_level_declaration", r)
 		}
@@ -640,11 +929,15 @@ func Grammar() *GrammarType {
 			Sym("safe_navigation"),
 			Sym("error_propagation"),
 			Sym("postfix_try"),
+			Sym("error_or_expression"),
 			Sym("lambda_expression"),
 			Sym("ternary_expression"),
 			Sym("range_expression"),
+			Sym("in_expression"),
 			Sym("fstring"),
 			Sym("list_comprehension"),
+			Sym("list_literal"),
+			Sym("map_literal"),
 			// Low-level
 			Sym("unsafe_cast"),
 			// Concurrency
@@ -661,6 +954,8 @@ func Grammar() *GrammarType {
 		for _, r := range []*Rule{
 			Sym("let_declaration"),
 			Sym("let_multi_declaration"),
+			Sym("let_struct_declaration"),
+			Sym("let_slice_declaration"),
 			Sym("enum_declaration"),
 			Sym("match_expression"),
 			Sym("if_let_statement"),
@@ -699,6 +994,8 @@ func Grammar() *GrammarType {
 		// GLR conflicts for keyword ambiguities
 		AddConflict(g, "_statement", "let_declaration")
 		AddConflict(g, "_statement", "let_multi_declaration")
+		AddConflict(g, "_statement", "let_struct_declaration")
+		AddConflict(g, "_statement", "let_slice_declaration")
 		AddConflict(g, "_statement", "enum_declaration")
 		AddConflict(g, "_statement", "match_expression")
 		AddConflict(g, "_expression", "error_propagation")
@@ -707,6 +1004,8 @@ func Grammar() *GrammarType {
 		AddConflict(g, "_expression", "lambda_expression")
 		AddConflict(g, "_expression", "match_expression")
 		AddConflict(g, "_expression", "ternary_expression")
+		AddConflict(g, "_expression", "list_literal")
+		AddConflict(g, "_simple_type", "list_literal")
 
 		// ternary ? vs safe_navigation ?. vs null_coalesce ??
 		AddConflict(g, "ternary_expression", "safe_navigation")
@@ -732,8 +1031,10 @@ func Grammar() *GrammarType {
 		// ensures fn(x) x * 2 parses as fn(x) (x * 2)
 		AddConflict(g, "lambda_expression", "binary_expression")
 
-		// let_multi conflicts with let_declaration on the "let" keyword
+		// let_multi/struct/slice conflict with let_declaration on the "let" keyword
 		AddConflict(g, "let_declaration", "let_multi_declaration")
+		AddConflict(g, "let_declaration", "let_struct_declaration")
+		AddConflict(g, "let_declaration", "let_slice_declaration")
 
 		// typed annotations: identifier can start both typed and untyped alternatives
 		AddConflict(g, "lambda_typed_param", "identifier")
@@ -751,12 +1052,7 @@ func Grammar() *GrammarType {
 		AddConflict(g, "_statement", "swap_statement")
 		AddConflict(g, "_statement", "derive_declaration")
 		AddConflict(g, "_statement", "impl_block")
-		AddConflict(g, "_expression", "range_expression")
 		AddConflict(g, "_expression", "list_comprehension")
-
-		// range_expression ".." vs other binary operators
-		AddConflict(g, "range_expression", "binary_expression")
-		AddConflict(g, "ternary_expression", "range_expression")
 
 		// for_in conflicts with for_in_index on "for" keyword
 		AddConflict(g, "for_in_statement", "for_in_index_statement")
@@ -801,11 +1097,6 @@ func Grammar() *GrammarType {
 		AddConflict(g, "_statement", "retry_block")
 		AddConflict(g, "_statement", "breaker_block")
 		AddConflict(g, "_expression", "fan_in_expression")
-		AddConflict(g, "_expression", "pipeline_expression")
-
-		// pipeline_expression has PrecLeft(1) like other binary operators
-		AddConflict(g, "pipeline_expression", "binary_expression")
-		AddConflict(g, "pipeline_expression", "_expression")
 
 		// --- Logging feature conflicts ---
 		AddConflict(g, "_statement", "log_statement")
@@ -909,4 +1200,24 @@ func restrictBareTrailingDotFloat(floatRule *Rule) (*Rule, bool) {
 	)
 
 	return Token(Choice(Choice(newAltA, altB, altC), hexFloat)), true
+}
+
+func scaleExprPrecedence(r *Rule) *Rule {
+	if r == nil {
+		return nil
+	}
+	if r.Kind == RuleToken || r.Kind == RuleImmToken {
+		return r
+	}
+	clone := *r
+	if (r.Kind == RulePrec || r.Kind == RulePrecLeft || r.Kind == RulePrecRight) && r.Prec > 0 {
+		clone.Prec = (r.Prec + 1) * 2
+	}
+	if len(r.Children) > 0 {
+		clone.Children = make([]*Rule, len(r.Children))
+		for i, c := range r.Children {
+			clone.Children[i] = scaleExprPrecedence(c)
+		}
+	}
+	return &clone
 }

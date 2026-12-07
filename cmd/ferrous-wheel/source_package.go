@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -234,8 +235,22 @@ func (pkg *fwSourcePackage) importName(dir string) string {
 }
 
 func sourceImports(path string, source []byte) ([]sourceImport, error) {
+	cleaned := source
+	if bytes.HasPrefix(cleaned, []byte("#!")) {
+		if nl := bytes.IndexByte(cleaned, '\n'); nl >= 0 {
+			cleaned = append(append([]byte("//"), bytes.Repeat([]byte(" "), max(0, nl-2))...), cleaned[nl:]...)
+		} else {
+			cleaned = []byte("package main\n")
+		}
+	}
+	lineOffset := 0
+	if !hasGoPackageHeader(cleaned) {
+		cleaned = append([]byte("package main\n"), cleaned...)
+		lineOffset = -1
+	}
+
 	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, path, source, parser.ImportsOnly)
+	file, err := parser.ParseFile(fset, path, cleaned, parser.ImportsOnly)
 	if err != nil {
 		return nil, fmt.Errorf("read imports in %s: %w", path, err)
 	}
@@ -245,9 +260,35 @@ func sourceImports(path string, source []byte) ([]sourceImport, error) {
 		if err != nil {
 			return nil, fmt.Errorf("%s: invalid import path: %w", fset.Position(item.Pos()), err)
 		}
-		imports = append(imports, sourceImport{path: importPath, file: path, line: fset.Position(item.Pos()).Line})
+		line := fset.Position(item.Pos()).Line + lineOffset
+		if line < 1 {
+			line = 1
+		}
+		imports = append(imports, sourceImport{path: importPath, file: path, line: line})
 	}
 	return imports, nil
+}
+
+func hasGoPackageHeader(src []byte) bool {
+	s := strings.TrimSpace(string(src))
+	for len(s) > 0 {
+		if strings.HasPrefix(s, "//") {
+			if nl := strings.IndexByte(s, '\n'); nl >= 0 {
+				s = strings.TrimSpace(s[nl+1:])
+				continue
+			}
+			return false
+		}
+		if strings.HasPrefix(s, "/*") {
+			if end := strings.Index(s, "*/"); end >= 0 {
+				s = strings.TrimSpace(s[end+2:])
+				continue
+			}
+			return false
+		}
+		break
+	}
+	return strings.HasPrefix(s, "package ") || strings.HasPrefix(s, "package\t")
 }
 
 type stagedFWPackage struct {

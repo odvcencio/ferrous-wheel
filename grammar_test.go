@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	gotreesitter "github.com/odvcencio/gotreesitter"
+	"github.com/odvcencio/gotreesitter/grammargen"
 )
 
 var fwLang *gotreesitter.Language
@@ -1460,5 +1461,141 @@ func f() {
 	}
 	if strings.Contains(sexp, "ERROR") {
 		t.Errorf("ERROR: %s", sexp)
+	}
+}
+
+func TestGrammarGenerationReport(t *testing.T) {
+	g := Grammar()
+	valWarnings := grammargen.Validate(g)
+	report, err := grammargen.GenerateWithReport(g)
+	if err != nil {
+		t.Fatalf("GenerateWithReport: %v", err)
+	}
+	if report.Language == nil {
+		t.Fatal("nil language")
+	}
+	glrCount := 0
+	for _, c := range report.Conflicts {
+		if c.Resolution == "GLR" {
+			glrCount++
+			t.Logf("GLR conflict: state=%d lookahead=%d kind=%v merged=%v", c.State, c.LookaheadSym, c.Kind, c.IsMergedState)
+		}
+	}
+	t.Logf("States=%d Symbols=%d Tokens=%d TotalConflicts=%d GLR=%d ValidateWarnings=%v ReportWarnings=%v",
+		report.StateCount, report.SymbolCount, report.TokenCount, len(report.Conflicts), glrCount, valWarnings, report.Warnings)
+	if glrCount != 0 {
+		t.Fatalf("expected 0 GLR conflicts, got %d", glrCount)
+	}
+	if len(valWarnings) > 1 {
+		t.Fatalf("unexpected grammar validation warnings: %v", valWarnings)
+	}
+}
+
+func TestParseScriptingErgonomics(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+		want []string
+	}{
+		{
+			name: "shebang_and_script_statements",
+			src:  "#!/usr/bin/env ferrous-wheel\nlet name = \"world\"\nlet nums = [1, 2, 3]\nprintln(nums)\n",
+			want: []string{"shebang", "let_declaration", "list_literal"},
+		},
+		{
+			name: "fn_declarations_and_named_args",
+			src: `#!/usr/bin/env ferrous-wheel
+fn add(a: int, b: int = 10) -> int => a + b
+fn main {
+	let res = add(1, b: 2)
+	let f0 = fn() 42
+	let f1 = fn(x) => x * 2
+	let f2 = fn(x: int) -> int => x + 1
+}
+`,
+			want: []string{"fn_declaration", "fn_typed_param", "named_argument", "lambda_expression"},
+		},
+		{
+			name: "collections_and_comprehensions",
+			src: `package main
+func f() {
+	let empty = []
+	let xs = [1, 2, 3,]
+	let m0 = map{}
+	let m1 = map{"a": 1, "b": 2}
+	let idx = [i + v for i, v in xs if i > 0]
+}
+`,
+			want: []string{"list_literal", "map_literal", "map_literal_entry", "list_comprehension"},
+		},
+		{
+			name: "range_inclusive_and_in_precedence",
+			src: `package main
+func f() {
+	for i in 0..=10 {}
+	let ok = flag && x + 1 in 0..n-1
+	let ok2 = y in [1, 2, 3]
+}
+`,
+			want: []string{
+				"(in_expression (binary_expression (identifier) (int_literal)) (range_expression (int_literal) (binary_expression (identifier) (int_literal))))",
+			},
+		},
+		{
+			name: "error_or_and_destructuring",
+			src: `package main
+func f() {
+	let p = parse(s) or 8080
+	let d = read() or err => { warn("bad"); return err }
+	let { host, port: pt } = cfg
+	let [head, ...tail] = items
+}
+`,
+			want: []string{"error_or_expression", "error_or_handler", "let_struct_declaration", "let_slice_declaration"},
+		},
+		{
+			name: "fstrings_rich",
+			src:  "package main\nfunc f() {\n\tlet a = f\"hi \\\"world\\\" {{literal}} {x ?? \"anon\"}\"\n\tlet b = f`line1\nline2 {a}`\n}\n",
+			want: []string{"fstring"},
+		},
+		{
+			name: "match_newline_arms",
+			src: `package main
+func f(x int) string {
+	return match x {
+		1 => "one"
+		2 => "two"
+		_ => "other"
+	}
+}
+`,
+			want: []string{"match_expression", "match_arm"},
+		},
+		{
+			name: "color_non_reserved",
+			src: `package main
+func f() {
+	let color = "red"
+	let red = 1
+	let bold = color.red(color)
+}
+`,
+			want: []string{"let_declaration", "color_call"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sexp := parseFW(t, tc.src)
+			t.Logf("SExpr: %s", sexp)
+			if strings.Contains(sexp, "ERROR") || strings.Contains(sexp, "MISSING") {
+				t.Fatalf("unexpected parse error in %s: %s", tc.name, sexp)
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(sexp, w) {
+					t.Errorf("expected %q in SExpr: %s", w, sexp)
+				}
+			}
+		})
 	}
 }

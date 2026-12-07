@@ -159,41 +159,16 @@ func Lint(source []byte) ([]LintDiagnostic, error) {
 func buildLintScope(root *gotreesitter.Node, lang *gotreesitter.Language, src []byte) *Scope {
 	scope := newScope(nil)
 
-	text := func(n *gotreesitter.Node) string {
-		return string(src[n.StartByte():n.EndByte()])
-	}
-
 	var walk func(n *gotreesitter.Node)
 	walk = func(n *gotreesitter.Node) {
 		if n == nil {
 			return
 		}
-		nodeType := n.Type(lang)
-		switch nodeType {
-		case "let_declaration":
-			nameNode := n.ChildByFieldName("name", lang)
-			mutNode := n.ChildByFieldName("mutable", lang)
-			if nameNode != nil {
-				name := text(nameNode)
-				isMut := mutNode != nil
+		forEachLetDeclBinding(n, lang, src, func(_ *gotreesitter.Node, name string, isMut bool) {
+			if name != "_" {
 				scope.setWithMut(name, nil, isMut)
 			}
-		case "let_multi_declaration":
-			mutNode := n.ChildByFieldName("mutable", lang)
-			isMut := mutNode != nil
-			for i := 0; i < int(n.NamedChildCount()); i++ {
-				child := n.NamedChild(i)
-				switch child.Type(lang) {
-				case "identifier":
-					scope.setWithMut(text(child), nil, isMut)
-				case "let_typed_binding":
-					nameNode := child.ChildByFieldName("name", lang)
-					if nameNode != nil {
-						scope.setWithMut(text(nameNode), nil, isMut)
-					}
-				}
-			}
-		}
+		})
 		for i := 0; i < int(n.NamedChildCount()); i++ {
 			walk(n.NamedChild(i))
 		}
@@ -307,52 +282,85 @@ type letBinding struct {
 	col  int
 }
 
+// forEachLetDeclBinding visits each bound identifier in let / let-multi / let-struct / let-slice declarations.
+func forEachLetDeclBinding(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte, visit func(nameNode *gotreesitter.Node, name string, isMut bool)) {
+	if n == nil || lang == nil {
+		return
+	}
+	text := func(nd *gotreesitter.Node) string {
+		return string(src[nd.StartByte():nd.EndByte()])
+	}
+	isMut := n.ChildByFieldName("mutable", lang) != nil
+	switch n.Type(lang) {
+	case "let_declaration":
+		if nameNode := n.ChildByFieldName("name", lang); nameNode != nil {
+			visit(nameNode, text(nameNode), isMut)
+		}
+	case "let_multi_declaration":
+		for i := 0; i < int(n.NamedChildCount()); i++ {
+			child := n.NamedChild(i)
+			if child == nil {
+				continue
+			}
+			switch child.Type(lang) {
+			case "identifier":
+				visit(child, text(child), isMut)
+			case "let_typed_binding":
+				if nameNode := child.ChildByFieldName("name", lang); nameNode != nil {
+					visit(nameNode, text(nameNode), isMut)
+				}
+			}
+		}
+	case "let_struct_declaration":
+		for i := 0; i < int(n.NamedChildCount()); i++ {
+			child := n.NamedChild(i)
+			if child != nil && child.Type(lang) == "let_struct_field" {
+				target := child.ChildByFieldName("alias", lang)
+				if target == nil {
+					target = child.ChildByFieldName("field", lang)
+				}
+				if target != nil {
+					visit(target, text(target), isMut)
+				}
+			}
+		}
+	case "let_slice_declaration":
+		valNode := n.ChildByFieldName("value", lang)
+		for i := 0; i < int(n.NamedChildCount()); i++ {
+			child := n.NamedChild(i)
+			if child == nil || child == valNode {
+				continue
+			}
+			switch child.Type(lang) {
+			case "identifier":
+				visit(child, text(child), isMut)
+			case "let_slice_rest":
+				if nameNode := child.ChildByFieldName("name", lang); nameNode != nil {
+					visit(nameNode, text(nameNode), isMut)
+				}
+			}
+		}
+	}
+}
+
 // collectLetBindings finds all let/let mut binding names and positions.
 func collectLetBindings(root *gotreesitter.Node, lang *gotreesitter.Language, src []byte, out *[]letBinding) {
-	text := func(n *gotreesitter.Node) string {
-		return string(src[n.StartByte():n.EndByte()])
-	}
 	var walk func(n *gotreesitter.Node)
 	walk = func(n *gotreesitter.Node) {
 		if n == nil {
 			return
 		}
-		nodeType := n.Type(lang)
-		switch nodeType {
-		case "let_declaration":
-			nameNode := n.ChildByFieldName("name", lang)
-			if nameNode != nil {
-				pt := nameNode.StartPoint()
-				*out = append(*out, letBinding{
-					name: text(nameNode),
-					line: int(pt.Row) + 1,
-					col:  int(pt.Column) + 1,
-				})
+		forEachLetDeclBinding(n, lang, src, func(nameNode *gotreesitter.Node, name string, _ bool) {
+			if name == "_" {
+				return
 			}
-		case "let_multi_declaration":
-			for i := 0; i < int(n.NamedChildCount()); i++ {
-				child := n.NamedChild(i)
-				switch child.Type(lang) {
-				case "identifier":
-					pt := child.StartPoint()
-					*out = append(*out, letBinding{
-						name: text(child),
-						line: int(pt.Row) + 1,
-						col:  int(pt.Column) + 1,
-					})
-				case "let_typed_binding":
-					nameNode := child.ChildByFieldName("name", lang)
-					if nameNode != nil {
-						pt := nameNode.StartPoint()
-						*out = append(*out, letBinding{
-							name: text(nameNode),
-							line: int(pt.Row) + 1,
-							col:  int(pt.Column) + 1,
-						})
-					}
-				}
-			}
-		}
+			pt := nameNode.StartPoint()
+			*out = append(*out, letBinding{
+				name: name,
+				line: int(pt.Row) + 1,
+				col:  int(pt.Column) + 1,
+			})
+		})
 		for i := 0; i < int(n.NamedChildCount()); i++ {
 			walk(n.NamedChild(i))
 		}
@@ -362,58 +370,22 @@ func collectLetBindings(root *gotreesitter.Node, lang *gotreesitter.Language, sr
 
 // collectMutBindings finds only let mut binding names and positions.
 func collectMutBindings(root *gotreesitter.Node, lang *gotreesitter.Language, src []byte, out *[]letBinding) {
-	text := func(n *gotreesitter.Node) string {
-		return string(src[n.StartByte():n.EndByte()])
-	}
 	var walk func(n *gotreesitter.Node)
 	walk = func(n *gotreesitter.Node) {
 		if n == nil {
 			return
 		}
-		nodeType := n.Type(lang)
-		switch nodeType {
-		case "let_declaration":
-			mutNode := n.ChildByFieldName("mutable", lang)
-			if mutNode == nil {
-				break
+		forEachLetDeclBinding(n, lang, src, func(nameNode *gotreesitter.Node, name string, isMut bool) {
+			if !isMut || name == "_" {
+				return
 			}
-			nameNode := n.ChildByFieldName("name", lang)
-			if nameNode != nil {
-				pt := nameNode.StartPoint()
-				*out = append(*out, letBinding{
-					name: text(nameNode),
-					line: int(pt.Row) + 1,
-					col:  int(pt.Column) + 1,
-				})
-			}
-		case "let_multi_declaration":
-			mutNode := n.ChildByFieldName("mutable", lang)
-			if mutNode == nil {
-				break
-			}
-			for i := 0; i < int(n.NamedChildCount()); i++ {
-				child := n.NamedChild(i)
-				switch child.Type(lang) {
-				case "identifier":
-					pt := child.StartPoint()
-					*out = append(*out, letBinding{
-						name: text(child),
-						line: int(pt.Row) + 1,
-						col:  int(pt.Column) + 1,
-					})
-				case "let_typed_binding":
-					nameNode := child.ChildByFieldName("name", lang)
-					if nameNode != nil {
-						pt := nameNode.StartPoint()
-						*out = append(*out, letBinding{
-							name: text(nameNode),
-							line: int(pt.Row) + 1,
-							col:  int(pt.Column) + 1,
-						})
-					}
-				}
-			}
-		}
+			pt := nameNode.StartPoint()
+			*out = append(*out, letBinding{
+				name: name,
+				line: int(pt.Row) + 1,
+				col:  int(pt.Column) + 1,
+			})
+		})
 		for i := 0; i < int(n.NamedChildCount()); i++ {
 			walk(n.NamedChild(i))
 		}
@@ -439,22 +411,17 @@ func countIdentifierReads(root *gotreesitter.Node, lang *gotreesitter.Language, 
 			return
 		}
 		nodeType := n.Type(lang)
+		forEachLetDeclBinding(n, lang, src, func(nameNode *gotreesitter.Node, _ string, _ bool) {
+			writeLHS[nameNode] = true
+		})
 		switch nodeType {
-		case "let_declaration":
-			nameNode := n.ChildByFieldName("name", lang)
-			if nameNode != nil {
-				writeLHS[nameNode] = true
-			}
-		case "let_multi_declaration":
+		case "let_struct_declaration":
+			// `let { fieldName: alias } = s`: `fieldName` is a struct field selector, not a variable read.
 			for i := 0; i < int(n.NamedChildCount()); i++ {
-				child := n.NamedChild(i)
-				switch child.Type(lang) {
-				case "identifier":
-					writeLHS[child] = true
-				case "let_typed_binding":
-					nameNode := child.ChildByFieldName("name", lang)
-					if nameNode != nil {
-						writeLHS[nameNode] = true
+				c := n.NamedChild(i)
+				if c != nil && c.Type(lang) == "let_struct_field" {
+					if fn := c.ChildByFieldName("field", lang); fn != nil {
+						writeLHS[fn] = true
 					}
 				}
 			}
@@ -499,33 +466,34 @@ func countIdentifierReads(root *gotreesitter.Node, lang *gotreesitter.Language, 
 }
 
 // countFStringReads extracts identifiers from f-string interpolation expressions
-// and counts them as reads. The raw token looks like: f"text {expr} more {expr2}"
+// and counts them as reads. Supports both f"..." and f`...`, {{ / }} escapes,
+// and format specifiers like {x:.2f}.
 func countFStringReads(raw string, reads map[string]int) {
-	// Strip f" prefix and trailing "
-	if len(raw) < 3 || raw[0] != 'f' || raw[1] != '"' {
+	if len(raw) < 3 || raw[0] != 'f' || (raw[1] != '"' && raw[1] != '`') {
 		return
 	}
+	rawMode := raw[1] == '`'
 	inner := raw[2 : len(raw)-1]
-	depth := 0
-	start := -1
-	for i := 0; i < len(inner); i++ {
-		switch inner[i] {
-		case '{':
-			if depth == 0 {
-				start = i + 1
-			}
-			depth++
-		case '}':
-			depth--
-			if depth == 0 && start >= 0 {
-				expr := inner[start:i]
-				// Extract identifiers from the expression.
-				// Simple approach: split on non-identifier chars and count each token
-				// that looks like a Go identifier.
-				extractIdentReads(expr, reads)
-				start = -1
-			}
+	for i := 0; i < len(inner); {
+		if !rawMode && inner[i] == '\\' && i+1 < len(inner) {
+			i += 2
+			continue
 		}
+		if inner[i] == '{' {
+			if i+1 < len(inner) && inner[i+1] == '{' {
+				i += 2
+				continue
+			}
+			end := scanInterpolationEnd(inner, i+1)
+			if end < 0 {
+				break
+			}
+			exprPart, _ := splitFStringFormatSpec(inner[i+1 : end])
+			extractIdentReads(exprPart, reads)
+			i = end + 1
+			continue
+		}
+		i++
 	}
 }
 
@@ -661,7 +629,8 @@ func (r *unreachableMatchArmRule) Check(n *gotreesitter.Node, ctx *LintContext) 
 			continue
 		}
 		pattern := child.ChildByFieldName("pattern", ctx.Lang)
-		if pattern != nil {
+		guard := child.ChildByFieldName("guard", ctx.Lang)
+		if pattern != nil && guard == nil {
 			ptext := text(pattern)
 			if ptext == "_" {
 				wildcardSeen = true
@@ -721,14 +690,16 @@ func lintIsExpressionPosition(n *gotreesitter.Node, lang *gotreesitter.Language)
 	}
 	parentType := parent.Type(lang)
 	switch parentType {
-	case "let_declaration", "let_multi_declaration":
+	case "let_declaration", "let_multi_declaration", "let_struct_declaration", "let_slice_declaration":
 		return parent.ChildByFieldName("value", lang) == n
-	case "short_var_declaration":
+	case "short_var_declaration", "return_statement", "call_expression",
+		"argument_list", "named_argument", "list_literal", "map_literal_entry",
+		"match_arm", "ternary_expression", "null_coalesce":
 		return true
-	case "return_statement":
-		return true
-	case "call_expression":
-		return true
+	case "error_or_expression":
+		return parent.ChildByFieldName("fallback", lang) == n
+	case "error_or_handler", "lambda_expression", "fn_declaration":
+		return parent.ChildByFieldName("body", lang) == n
 	case "expression_list":
 		gp := parent.Parent()
 		if gp != nil {
@@ -774,6 +745,9 @@ func (r *redundantTryRule) Check(n *gotreesitter.Node, ctx *LintContext) []LintD
 	}
 	// Resolve(call_expression) returns its result type, not its function
 	// signature. The try lowering requires a value and a trailing error.
+	if isErrorType(typ) {
+		return nil
+	}
 	if tuple, ok := typ.(*TupleType); ok && len(tuple.Elems) >= 2 {
 		if tuple.Elems[len(tuple.Elems)-1].String() == "error" {
 			return nil
@@ -806,10 +780,6 @@ func (r *shadowedLetRule) CheckScope(_ *Scope, root *gotreesitter.Node, ctx *Lin
 	}
 	stack := []scopeFrame{{names: make(map[string]bool)}}
 
-	text := func(nd *gotreesitter.Node) string {
-		return string(ctx.Src[nd.StartByte():nd.EndByte()])
-	}
-
 	var walk func(n *gotreesitter.Node)
 	walk = func(n *gotreesitter.Node) {
 		if n == nil {
@@ -817,36 +787,34 @@ func (r *shadowedLetRule) CheckScope(_ *Scope, root *gotreesitter.Node, ctx *Lin
 		}
 		nodeType := n.Type(ctx.Lang)
 
-		// Push scope on block entry
-		isBlock := nodeType == "block" || nodeType == "function_declaration" || nodeType == "func_literal"
+		// Push scope on block or function entry
+		isBlock := nodeType == "block" || nodeType == "function_declaration" || nodeType == "fn_declaration" || nodeType == "method_declaration" || nodeType == "func_literal" || nodeType == "lambda_expression"
 		if isBlock {
 			stack = append(stack, scopeFrame{names: make(map[string]bool)})
 		}
 
-		// Check let declarations
-		if nodeType == "let_declaration" {
-			nameNode := n.ChildByFieldName("name", ctx.Lang)
-			if nameNode != nil {
-				name := text(nameNode)
-				// Check if name exists in any parent scope (not the current one)
-				if len(stack) >= 2 {
-					for i := len(stack) - 2; i >= 0; i-- {
-						if stack[i].names[name] {
-							pt := nameNode.StartPoint()
-							diags = append(diags, LintDiagnostic{
-								Rule:     r.Name(),
-								Line:     int(pt.Row) + 1,
-								Col:      int(pt.Column) + 1,
-								Message:  "let binding '" + name + "' shadows binding in outer scope",
-								Severity: r.Severity(),
-							})
-							break
-						}
+		// Check let declarations (including destructuring forms)
+		forEachLetDeclBinding(n, ctx.Lang, ctx.Src, func(nameNode *gotreesitter.Node, name string, _ bool) {
+			if name == "_" {
+				return
+			}
+			if len(stack) >= 2 {
+				for i := len(stack) - 2; i >= 0; i-- {
+					if stack[i].names[name] {
+						pt := nameNode.StartPoint()
+						diags = append(diags, LintDiagnostic{
+							Rule:     r.Name(),
+							Line:     int(pt.Row) + 1,
+							Col:      int(pt.Column) + 1,
+							Message:  "let binding '" + name + "' shadows binding in outer scope",
+							Severity: r.Severity(),
+						})
+						break
 					}
 				}
-				stack[len(stack)-1].names[name] = true
 			}
-		}
+			stack[len(stack)-1].names[name] = true
+		})
 
 		for i := 0; i < int(n.NamedChildCount()); i++ {
 			walk(n.NamedChild(i))
@@ -1343,7 +1311,8 @@ func (r *letSwallowRule) Severity() LintSeverity { return LintError }
 
 func (r *letSwallowRule) Check(n *gotreesitter.Node, ctx *LintContext) []LintDiagnostic {
 	nodeType := n.Type(ctx.Lang)
-	if nodeType != "let_declaration" && nodeType != "let_multi_declaration" {
+	if nodeType != "let_declaration" && nodeType != "let_multi_declaration" &&
+		nodeType != "let_struct_declaration" && nodeType != "let_slice_declaration" {
 		return nil
 	}
 	value := n.ChildByFieldName("value", ctx.Lang)

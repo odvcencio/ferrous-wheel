@@ -245,8 +245,9 @@ func (t *fwTranspiler) emitVectorize(n *gotreesitter.Node) string {
 		start := t.childByField(rangeNode, "start")
 		end := t.childByField(rangeNode, "end")
 		if start != nil && end != nil {
-			return fmt.Sprintf("// vectorize: compiler hint\nfor %s := %s; %s < %s; %s++ %s",
-				varName, t.emit(start), varName, t.emit(end), varName, block)
+			op := rangeUpperOp(rangeNode, t.lang, t.src)
+			return fmt.Sprintf("// vectorize: compiler hint\nfor %s := %s; %s %s %s; %s++ %s",
+				varName, t.emit(start), varName, op, t.emit(end), varName, block)
 		}
 	}
 

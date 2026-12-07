@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -17,9 +18,14 @@ func main() {
 	check := flag.Bool("check", false, "fail if the tracked grammar artifact is stale")
 	flag.Parse()
 
-	blob, err := grammargen.Generate(ferrouswheel.Grammar())
+	gram := ferrouswheel.Grammar()
+	blob, err := grammargen.Generate(gram)
 	if err != nil {
 		fatal("generate grammar: %v", err)
+	}
+	grammarJSON, err := exportGrammarJSONWithExtensions(gram)
+	if err != nil {
+		fatal("export grammar.json: %v", err)
 	}
 	sum := fmt.Sprintf("%x", sha256.Sum256(blob))
 	manifest := []byte(fmt.Sprintf(`package ferrouswheel
@@ -31,11 +37,32 @@ const fwGrammarBlobSHA256 = %q
 	if *check {
 		checkCurrent("grammar.bin", blob)
 		checkCurrent("grammar_artifact_manifest.go", manifest)
+		checkCurrent("grammar.json", grammarJSON)
 		return
 	}
 	if err := writeArtifactPair("grammar.bin", blob, "grammar_artifact_manifest.go", manifest); err != nil {
 		fatal("update grammar artifacts: %v", err)
 	}
+	if err := writeAtomic("grammar.json", grammarJSON); err != nil {
+		fatal("write grammar.json: %v", err)
+	}
+}
+
+func exportGrammarJSONWithExtensions(gram *grammargen.Grammar) ([]byte, error) {
+	raw, err := grammargen.ExportGrammarJSON(gram)
+	if err != nil {
+		return nil, err
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return nil, err
+	}
+	doc["file_extensions"] = []string{".fw"}
+	out, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(out, '\n'), nil
 }
 
 // writeArtifactPair restores the old blob if the manifest replacement fails.

@@ -40,9 +40,12 @@ func resolveAtNode(env *TypeEnv, node, target *gotreesitter.Node, lang *gotreesi
 		env.PushScope()
 		defer env.PopScope()
 		return resolveSequence(env, node, target, lang, src)
-	case "function_declaration", "method_declaration", "func_literal", "lambda_expression":
+	case "function_declaration", "method_declaration", "fn_declaration", "func_literal", "lambda_expression":
 		env.PushScope()
 		defer env.PopScope()
+		if node.Type(lang) == "fn_declaration" {
+			registerImplSelfIfPresent(env, node, lang, src)
+		}
 		registerParameterList(env, node.ChildByFieldName("receiver", lang), lang, src)
 		registerParameterList(env, node.ChildByFieldName("parameters", lang), lang, src)
 		registerParameterList(env, namedResultList(node.ChildByFieldName("result", lang), lang), lang, src)
@@ -158,6 +161,7 @@ func resolveForInIndexAt(env *TypeEnv, node, target *gotreesitter.Node, lang *go
 
 func resolveListComprehensionAt(env *TypeEnv, node, target *gotreesitter.Node, lang *gotreesitter.Language, src []byte) (bool, Type, error) {
 	iterable := node.ChildByFieldName("iterable", lang)
+	indexNode := node.ChildByFieldName("index", lang)
 	varNode := node.ChildByFieldName("var", lang)
 	expr := node.ChildByFieldName("expr", lang)
 	if expr == nil {
@@ -169,9 +173,9 @@ func resolveListComprehensionAt(env *TypeEnv, node, target *gotreesitter.Node, l
 	}
 	env.PushScope()
 	defer env.PopScope()
-	registerRangeBindings(env, "", varNode, iterable, lang, src)
-	if varNode == resolveTargetNode(target, lang) {
-		typ, err := env.Resolve(varNode, lang, src)
+	registerRangeBindings(env, nodeText(src, indexNode), varNode, iterable, lang, src)
+	if (indexNode != nil && indexNode == resolveTargetNode(target, lang)) || varNode == resolveTargetNode(target, lang) {
+		typ, err := env.Resolve(resolveTargetNode(target, lang), lang, src)
 		return true, typ, err
 	}
 	if containsNode(expr, target) {
@@ -207,6 +211,72 @@ func registerSequentialBindings(env *TypeEnv, node *gotreesitter.Node, lang *got
 		for _, spec := range specs {
 			if spec.Name != "" {
 				env.scope.mutable[spec.Name] = isMut
+			}
+		}
+	case "let_struct_declaration":
+		isMut := node.ChildByFieldName("mutable", lang) != nil
+		valNode := node.ChildByFieldName("value", lang)
+		valType := resolveValueType(env, valNode, lang, src)
+		for i := 0; i < int(node.NamedChildCount()); i++ {
+			f := node.NamedChild(i)
+			if f == nil || f.Type(lang) != "let_struct_field" {
+				continue
+			}
+			fieldNode := f.ChildByFieldName("field", lang)
+			aliasNode := f.ChildByFieldName("alias", lang)
+			if fieldNode == nil {
+				continue
+			}
+			fieldName := nodeText(src, fieldNode)
+			bindName := fieldName
+			if aliasNode != nil {
+				bindName = nodeText(src, aliasNode)
+			}
+			var ftype Type
+			if valType != nil {
+				if ft, err := env.ResolveFieldAccess(valType, fieldName); err == nil {
+					ftype = ft
+				} else if ft, err := env.ResolveFieldAccess(valType, exportFieldName(fieldName)); err == nil {
+					ftype = ft
+				}
+			}
+			registerBinding(env, bindName, ftype)
+			if bindName != "" {
+				env.scope.mutable[bindName] = isMut
+			}
+		}
+	case "let_slice_declaration":
+		isMut := node.ChildByFieldName("mutable", lang) != nil
+		valNode := node.ChildByFieldName("value", lang)
+		valType := resolveValueType(env, valNode, lang, src)
+		var elemType Type
+		var sliceType Type
+		switch vt := valType.(type) {
+		case *SliceType:
+			elemType = vt.Elem
+			sliceType = vt
+		}
+		for i := 0; i < int(node.NamedChildCount()); i++ {
+			c := node.NamedChild(i)
+			if c == nil {
+				continue
+			}
+			switch c.Type(lang) {
+			case "identifier":
+				name := nodeText(src, c)
+				registerBinding(env, name, elemType)
+				if name != "" {
+					env.scope.mutable[name] = isMut
+				}
+			case "let_slice_rest":
+				nameNode := c.ChildByFieldName("name", lang)
+				if nameNode != nil {
+					name := nodeText(src, nameNode)
+					registerBinding(env, name, sliceType)
+					if name != "" {
+						env.scope.mutable[name] = isMut
+					}
+				}
 			}
 		}
 	case "short_var_declaration":
@@ -310,7 +380,13 @@ func registerIfLetBinding(env *TypeEnv, pattern, value *gotreesitter.Node, lang 
 
 func registerRangeBindings(env *TypeEnv, indexName string, varNode, iterable *gotreesitter.Node, lang *gotreesitter.Language, src []byte) {
 	if indexName != "" {
-		registerBinding(env, indexName, Primitive("int"))
+		indexType := Type(Primitive("int"))
+		if iterable != nil && iterable.Type(lang) != "range_expression" {
+			if mt, ok := resolveValueType(env, iterable, lang, src).(*MapType); ok && mt.Key != nil {
+				indexType = mt.Key
+			}
+		}
+		registerBinding(env, indexName, indexType)
 	}
 	if varNode == nil {
 		return
@@ -318,27 +394,121 @@ func registerRangeBindings(env *TypeEnv, indexName string, varNode, iterable *go
 	registerBinding(env, nodeText(src, varNode), rangeValueType(env, iterable, lang, src))
 }
 
+func registerImplSelfIfPresent(env *TypeEnv, fnNode *gotreesitter.Node, lang *gotreesitter.Language, src []byte) {
+	if env == nil || fnNode == nil {
+		return
+	}
+	var implNode *gotreesitter.Node
+	for p := fnNode.Parent(); p != nil; p = p.Parent() {
+		if p.Type(lang) == "impl_block" {
+			implNode = p
+			break
+		}
+	}
+	if implNode == nil {
+		return
+	}
+	typeNode := implNode.ChildByFieldName("type", lang)
+	if typeNode == nil {
+		return
+	}
+	recvType := resolveTypeExprNormalized(typeNode, env, lang, src)
+	if recvType == nil {
+		return
+	}
+	isPtr := false
+	params := fnNode.ChildByFieldName("parameters", lang)
+	if params != nil && params.NamedChildCount() > 0 {
+		first := params.NamedChild(0)
+		if first != nil && first.Type(lang) == "fn_parameter" && first.NamedChildCount() > 0 {
+			inner := first.NamedChild(0)
+			if inner.Type(lang) == "fn_mut_self_param" {
+				isPtr = true
+			} else if inner.Type(lang) == "parameter_declaration" && nodeText(src, inner) == "*self" {
+				isPtr = true
+			}
+		}
+	}
+	if isPtr {
+		recvType = &PointerType{Elem: recvType}
+	}
+	registerBinding(env, "self", recvType)
+}
+
+func exportFieldName(name string) string {
+	if name == "" {
+		return ""
+	}
+	if name[0] >= 'a' && name[0] <= 'z' {
+		return string(name[0]-('a'-'A')) + name[1:]
+	}
+	return name
+}
+
 func registerParameterList(env *TypeEnv, paramList *gotreesitter.Node, lang *gotreesitter.Language, src []byte) {
-	if env == nil || paramList == nil || paramList.Type(lang) != "parameter_list" {
+	if env == nil || paramList == nil {
+		return
+	}
+	pt := paramList.Type(lang)
+	if pt != "parameter_list" && pt != "fn_parameter_list" {
 		return
 	}
 	for i := 0; i < int(paramList.NamedChildCount()); i++ {
 		child := paramList.NamedChild(i)
-		if child == nil || child.Type(lang) != "parameter_declaration" {
+		if child == nil {
 			continue
 		}
-		typeNode := child.ChildByFieldName("type", lang)
-		typ := resolveTypeExprNormalized(typeNode, env, lang, src)
-		for j := 0; j < int(child.ChildCount()); j++ {
-			if child.FieldNameForChild(j, lang) != "name" {
+		if child.Type(lang) == "fn_parameter" && child.NamedChildCount() > 0 {
+			child = child.NamedChild(0)
+		}
+		switch child.Type(lang) {
+		case "fn_typed_param":
+			nameNode := child.ChildByFieldName("name", lang)
+			typeNode := child.ChildByFieldName("type", lang)
+			if nameNode == nil || typeNode == nil {
 				continue
 			}
-			nameNode := child.Child(j)
-			if nameNode == nil {
-				continue
+			typ := resolveTypeExprNormalized(typeNode, env, lang, src)
+			if child.ChildByFieldName("variadic", lang) != nil && typ != nil {
+				typ = &SliceType{Elem: typ}
 			}
 			registerBinding(env, nodeText(src, nameNode), typ)
+		case "fn_go_param":
+			for j := 0; j < int(child.NamedChildCount()); j++ {
+				gc := child.NamedChild(j)
+				if gc != nil && gc.Type(lang) == "parameter_declaration" {
+					registerParameterDeclBinding(env, gc, lang, src)
+					break
+				}
+			}
+		case "parameter_declaration":
+			registerParameterDeclBinding(env, child, lang, src)
+		case "variadic_parameter_declaration":
+			nameNode := child.ChildByFieldName("name", lang)
+			elemType := resolveTypeExprNormalized(child.ChildByFieldName("type", lang), env, lang, src)
+			if nameNode == nil || elemType == nil {
+				continue
+			}
+			registerBinding(env, nodeText(src, nameNode), &SliceType{Elem: elemType})
 		}
+	}
+}
+
+func registerParameterDeclBinding(env *TypeEnv, child *gotreesitter.Node, lang *gotreesitter.Language, src []byte) {
+	typeNode := child.ChildByFieldName("type", lang)
+	typ := resolveTypeExprNormalized(typeNode, env, lang, src)
+	if typ == nil {
+		return
+	}
+	for j := 0; j < int(child.ChildCount()); j++ {
+		if child.FieldNameForChild(j, lang) != "name" {
+			continue
+		}
+		nameNode := child.Child(j)
+		if nameNode == nil {
+			continue
+		}
+		registerBinding(env, nodeText(src, nameNode), typ)
 	}
 }
 

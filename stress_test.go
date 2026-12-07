@@ -2519,3 +2519,239 @@ func main() {
 		t.Errorf("impl+pipeline+for_in failed, got:\n%s", got)
 	}
 }
+
+func TestStressScriptingModeEndToEnd(t *testing.T) {
+	tmp := t.TempDir()
+	inPath := filepath.Join(tmp, "input.txt")
+	if err := os.WriteFile(inPath, []byte("10\n25\n5\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got := runCheck(t, `#!/usr/bin/env ferrous-wheel
+// Top-level script without explicit package or func main
+let raw = string(os.ReadFile(`+"`"+inPath+"`"+`)?)
+let mut total = 0
+for idx, line in strings.Split(strings.TrimSpace(raw), "\n") {
+	let n = strconv.Atoi(line)?
+	total += n + idx
+}
+fmt.Println(f"sum={total}")
+`)
+	if got != "sum=43" {
+		t.Fatalf("script mode output = %q, want %q", got, "sum=43")
+	}
+}
+
+func TestStressFnDeclDefaultsNamedAndImpl(t *testing.T) {
+	got := runCheck(t, `#!/usr/bin/env ferrous-wheel
+type Counter struct {
+	Value int
+}
+
+impl Counter {
+	fn Add(mut self, delta: int = 1) -> Self {
+		self.Value += delta
+		return *self
+	}
+
+	fn Read(self) -> int => self.Value
+}
+
+fn connect(host: string = "localhost", port: int = 8080, tls: bool = false) -> string =>
+	f"{host}:{port}:{tls}"
+
+fn square(x: int) => x * x
+
+fn main {
+	let mut c = Counter{Value: 10}
+	c.Add()
+	let snap = c.Add(delta: 5)
+	fmt.Println(c.Read(), snap.Value)
+	fmt.Println(connect())
+	fmt.Println(connect(tls: true, host: "example.com"))
+	fmt.Println(square(7))
+}
+`)
+	lines := strings.Split(got, "\n")
+	want := []string{
+		"16 16",
+		"localhost:8080:false",
+		"example.com:8080:true",
+		"49",
+	}
+	if len(lines) != len(want) {
+		t.Fatalf("lines = %v, want %v", lines, want)
+	}
+	for i := range want {
+		if lines[i] != want[i] {
+			t.Errorf("line %d = %q, want %q", i, lines[i], want[i])
+		}
+	}
+}
+
+func TestStressLambdasAndPipelineErgonomics(t *testing.T) {
+	got := runCheck(t, `
+fn apply(x: int, f: func(int) int) -> int => f(x)
+fn formatTag(val: string, prefix: string = "tag", upper: bool = true) -> string {
+	let text = upper ? strings.ToUpper(val) : val
+	return f"{prefix}:{text}"
+}
+
+let zero = fn() 42
+let doubled = apply(9, fn(x) => x * 2)
+let tagged = "alpha" |> formatTag(prefix: "item")
+let chained = "beta" |> fn(s) => s + "!" |> strings.ToUpper
+fmt.Println(zero(), doubled, tagged, chained)
+`)
+	if got != "42 18 item:ALPHA BETA!" {
+		t.Fatalf("lambdas/pipeline output = %q", got)
+	}
+}
+
+func TestStressLiteralsDestructuringAndIn(t *testing.T) {
+	got := runCheck(t, `
+type ServerCfg struct {
+	Host string
+	Port int
+}
+
+fn emptySliceAndLocal() -> []int {
+	let labels = ["a", "b"]
+	_ = labels
+	return []
+}
+
+let cfg = ServerCfg{Host: "127.0.0.1", Port: 9000}
+let { Host: h, Port } = cfg
+let nums = [10, 20, 30, 40]
+let [first, second, ...rest] = nums
+let emptyInts: []int = []
+let emptyMap: map[string]int = map{}
+let scores = map{"alice": 100, "bob": 85}
+
+fmt.Println(h, Port, first, second, len(rest), len(emptyInts), len(emptyMap), len(emptySliceAndLocal()))
+fmt.Println(20 in nums, 99 in nums, "alice" in scores, "carol" in scores)
+fmt.Println("fer" in "ferrous", 'r' in "ferrous")
+fmt.Println(5 in 1..5, 5 in 1..=5)
+`)
+	lines := strings.Split(got, "\n")
+	want := []string{
+		"127.0.0.1 9000 10 20 2 0 0 0",
+		"true false true false",
+		"true true",
+		"false true",
+	}
+	if len(lines) != len(want) {
+		t.Fatalf("lines = %v, want %v", lines, want)
+	}
+	for i := range want {
+		if lines[i] != want[i] {
+			t.Errorf("line %d = %q, want %q", i, lines[i], want[i])
+		}
+	}
+}
+
+func TestStressErrorOrAndPostfixTryHoisting(t *testing.T) {
+	got := runCheck(t, `
+fn parsePositive(s: string) -> (int, error) {
+	let n = strconv.Atoi(s)?
+	if n <= 0 {
+		return 0, fmt.Errorf("non-positive: %d", n)
+	}
+	return n, nil
+}
+
+fn touchTemp(dir: string) -> error {
+	return os.WriteFile(filepath.Join(dir, "ok.txt"), []byte("hi"), 0o600)
+}
+
+fn main() -> error {
+	let tmp = os.MkdirTemp("", "fw-err-*")?
+	defer os.RemoveAll(tmp)
+	touchTemp(tmp)?
+
+	let doubled = parsePositive("21")? * 2
+	let fallback = strconv.Atoi("bad") or 99
+	let fromErr = strconv.Atoi("nope") or e => len(e.Error()) > 0 ? -1 : 0
+	let table = map{"port": "8080"}
+	let port = table["port"] or "80"
+	let host = table["host"] or "localhost"
+	let panicky = strconv.Atoi("7") or err => panic(err)
+	fmt.Println(doubled, fallback, fromErr, port, host, panicky)
+}
+`)
+	if got != "42 99 -1 8080 localhost 7" {
+		t.Fatalf("error/or output = %q", got)
+	}
+}
+
+func TestStressRichFStringsMatchAndComprehensions(t *testing.T) {
+	got := runCheck(t, `
+enum Color {
+	Red,
+	Green,
+	Blue(int),
+}
+
+type Box struct {
+	Label string
+}
+
+fn describeColor(c: Color) -> string => match c {
+	Red => "red"
+	Green => "green"
+	Blue(n) if n > 100 => f"bright-blue:{n}"
+	Blue(n) => f"blue:{n}"
+}
+
+fn classifyNum(x: int) -> string => match x {
+	n if n > 0 => "pos"
+	n if n < 0 => "neg"
+	_ => "zero"
+}
+
+fn getBox() -> *Box {
+	return &Box{Label: "widget"}
+}
+
+let pct = 98.5
+let ratio = 1.23456
+let literal = f"100% {{safe}} {getBox()?.Label ?? "none"} {ratio:.2f} {pct:v}"
+let rawDoc = f`+"`"+`line1 "quoted" -> {describeColor(Blue(255))}
+line2 -> {classifyNum(-3)}`+"`"+`
+
+let mut color = "crimson"
+let styled = color.green(color)
+_ = styled
+
+let squares = [f"{i}:{x * x}" for i, x in 1..=3]
+let evens = [x for x in 0..=6 if x % 2 == 0]
+
+match "ok" {
+	"ok" => fmt.Println("matched-void")
+	_ => fmt.Println("other")
+}
+
+fmt.Println(literal)
+fmt.Println(rawDoc)
+fmt.Println(strings.Join(squares, ","))
+fmt.Println(evens)
+`)
+	lines := strings.Split(got, "\n")
+	want := []string{
+		"matched-void",
+		"100% {safe} widget 1.23 98.5",
+		`line1 "quoted" -> bright-blue:255`,
+		"line2 -> neg",
+		"0:1,1:4,2:9",
+		"[0 2 4 6]",
+	}
+	if len(lines) != len(want) {
+		t.Fatalf("lines = %v, want %v", lines, want)
+	}
+	for i := range want {
+		if lines[i] != want[i] {
+			t.Errorf("line %d = %q, want %q", i, lines[i], want[i])
+		}
+	}
+}

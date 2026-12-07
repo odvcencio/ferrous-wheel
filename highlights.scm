@@ -1,5 +1,24 @@
 ;; Extension: ferrous_wheel (extends go)
-;; Ferrous Wheel highlight queries — all parent-scoped for reliability.
+;; Ferrous Wheel highlight queries — parent-scoped and strictly validated.
+
+;; ─── Script header ───────────────────────────────────────────────────────────
+(shebang) @comment
+
+;; ─── Builtin self ────────────────────────────────────────────────────────────
+((identifier) @variable.builtin
+  (#eq? @variable.builtin "self"))
+
+;; ─── Functions & calls ───────────────────────────────────────────────────────
+(fn_declaration "fn" @keyword)
+(fn_declaration name: (identifier) @function)
+(fn_declaration "->" @operator)
+(fn_declaration "=>" @operator)
+(fn_typed_param name: (identifier) @variable.parameter)
+(fn_typed_param "..." @operator)
+(fn_mut_self_param "mut" @keyword)
+(fn_mut_self_param name: (identifier) @variable.builtin)
+
+(named_argument name: (identifier) @variable.parameter)
 
 ;; ─── Type system ─────────────────────────────────────────────────────────────
 (enum_declaration "enum" @keyword)
@@ -14,15 +33,36 @@
 (impl_block "impl" @keyword)
 (impl_block type: (identifier) @type)
 
-;; ─── Bindings ────────────────────────────────────────────────────────────────
+;; ─── Bindings & lambdas ──────────────────────────────────────────────────────
 (let_declaration "let" @keyword)
+(let_declaration "mut" @keyword)
 (let_declaration name: (identifier) @variable.definition)
 
 (let_multi_declaration "let" @keyword)
+(let_multi_declaration "mut" @keyword)
 (let_multi_declaration (identifier) @variable.definition)
+(let_typed_binding name: (identifier) @variable.definition)
+
+(let_struct_declaration "let" @keyword)
+(let_struct_declaration "mut" @keyword)
+(let_struct_field field: (identifier) @property)
+(let_struct_field alias: (identifier) @variable.definition)
+
+(let_slice_declaration "let" @keyword)
+(let_slice_declaration "mut" @keyword)
+(let_slice_declaration (identifier) @variable.definition)
+(let_slice_rest "..." @operator)
+(let_slice_rest name: (identifier) @variable.definition)
 
 (lambda_expression "fn" @keyword)
+(lambda_expression "->" @operator)
+(lambda_expression "=>" @operator)
 (lambda_expression (lambda_params (identifier) @variable.parameter))
+(lambda_typed_param name: (identifier) @variable.parameter)
+
+;; ─── Literals ────────────────────────────────────────────────────────────────
+(map_literal "map" @keyword)
+(map_literal_entry key: (identifier) @property)
 
 ;; ─── Pattern matching ────────────────────────────────────────────────────────
 (match_expression "match" @keyword)
@@ -35,8 +75,12 @@
 (if_let_statement "let" @keyword)
 (if_let_statement pattern: (identifier) @variable.definition)
 
-;; ─── Expressions ─────────────────────────────────────────────────────────────
+;; ─── Expressions & error handling ────────────────────────────────────────────
 (error_propagation "try" @keyword)
+(postfix_try "?" @operator)
+(error_or_expression "or" @keyword)
+(error_or_handler err: (identifier) @variable.definition)
+(error_or_handler "=>" @operator)
 
 (safe_navigation "?." @operator)
 (safe_navigation field: (identifier) @property)
@@ -46,14 +90,20 @@
 (ternary_expression "?" @operator)
 (ternary_expression ":" @operator)
 
-(fstring "f" @string.special)
+(fstring) @string.special
+
+(range_expression [".." "..="] @operator)
+
+(in_expression "in" @keyword)
 
 (list_comprehension "for" @keyword)
 (list_comprehension "in" @keyword)
 (list_comprehension "if" @keyword)
+(list_comprehension index: (identifier) @variable.definition)
 (list_comprehension var: (identifier) @variable.definition)
 
-(pipeline_expression (identifier) @function)
+(pipeline_expression "|>" @operator)
+(pipeline_expression right: (identifier) @function)
 
 ;; ─── Control flow ────────────────────────────────────────────────────────────
 (for_in_statement "for" @keyword)
@@ -65,8 +115,6 @@
 (for_in_index_statement index: (identifier) @variable.definition)
 (for_in_index_statement var: (identifier) @variable.definition)
 
-(range_expression ".." @operator)
-
 (guard_statement "guard" @keyword)
 (guard_statement "else" @keyword)
 
@@ -74,10 +122,21 @@
 (until_statement "until" @keyword)
 
 (repeat_statement "repeat" @keyword)
-(repeat_statement count: (_) @number)
 
 (swap_statement "swap" @keyword)
-(defer_error "defer!" @keyword)
+(defer_bang) @keyword
+
+;; ─── Logging ─────────────────────────────────────────────────────────────────
+(log_statement level: (identifier) @function.builtin)
+(log_attr key: (identifier) @property)
+(log_with_block . (identifier) @keyword)
+(log_time_block . (identifier) @keyword)
+(log_config "log" @variable.builtin)
+(log_config "config" @function.builtin)
+(log_config "!" @operator)
+(log_config_option key: (identifier) @property)
+(log_config_enum_value name: (identifier) @constant)
+(color_call (color_callee) @function.builtin)
 
 ;; ─── Low-level memory ────────────────────────────────────────────────────────
 (arena_block "arena" @keyword)
@@ -96,10 +155,12 @@
 (mmap_block "file" @keyword)
 (mmap_block "as" @keyword)
 (mmap_block name: (identifier) @variable.definition)
-(mmap_block path: (_) @variable)
 
 (packed_annotation "packed" @attribute)
 (vectorize_statement "vectorize" @attribute)
+(vectorize_statement "for" @keyword)
+(vectorize_statement "in" @keyword)
+(vectorize_statement var: (identifier) @variable.definition)
 
 ;; ─── Concurrency ─────────────────────────────────────────────────────────────
 (select_block "select!" @keyword)
@@ -113,7 +174,6 @@
 (fan_out_block "fan" @keyword)
 (fan_out_block "out" @keyword)
 (fan_out_block name: (identifier) @variable.definition)
-(fan_out_block count: (_) @number)
 
 (fan_in_expression "fan" @keyword)
 (fan_in_expression "in" @keyword)
@@ -121,10 +181,13 @@
 (concurrent_block "concurrent" @keyword)
 
 (throttle_block "throttle" @keyword)
-(throttle_block rate: (_) @number)
+(throttle_block "burst" @keyword)
 
 (retry_block "retry" @keyword)
-(retry_block count: (_) @number)
+(retry_block "delay" @keyword)
+(retry_block "backoff" @keyword)
+(retry_block "context" @keyword)
 
 (breaker_block "breaker" @keyword)
-(breaker_block name: (_) @string)
+(breaker_block "threshold" @keyword)
+(breaker_block "cooldown" @keyword)

@@ -72,6 +72,33 @@ func (f *formatter) formatNode(n *gotreesitter.Node, depth int) {
 	case "let_multi_declaration":
 		f.formatLetMultiDecl(n, depth)
 		return
+	case "let_struct_declaration":
+		f.formatLetStructDecl(n, depth)
+		return
+	case "let_slice_declaration":
+		f.formatLetSliceDecl(n, depth)
+		return
+	case "fn_declaration":
+		f.formatFnDecl(n, depth)
+		return
+	case "named_argument":
+		f.formatNamedArg(n, depth)
+		return
+	case "argument_list":
+		if f.isSingleLine(n) {
+			f.formatArgList(n, depth)
+			return
+		}
+	case "list_literal":
+		if f.isSingleLine(n) {
+			f.formatListLiteral(n, depth)
+			return
+		}
+	case "map_literal":
+		if f.isSingleLine(n) {
+			f.formatMapLiteral(n, depth)
+			return
+		}
 	case "match_expression":
 		f.formatMatchExpr(n, depth)
 		return
@@ -374,4 +401,369 @@ func spaces(n int) string {
 		b[i] = ' '
 	}
 	return string(b)
+}
+
+func (f *formatter) isSingleLine(n *gotreesitter.Node) bool {
+	if n == nil {
+		return true
+	}
+	return !bytes.ContainsRune(f.src[n.StartByte():n.EndByte()], '\n')
+}
+
+func (f *formatter) formatLetStructDecl(n *gotreesitter.Node, depth int) {
+	f.emitGap(n.StartByte())
+	childCount := n.ChildCount()
+	for i := 0; i < childCount; i++ {
+		child := n.Child(i)
+		if child == nil {
+			continue
+		}
+		ctype := f.nodeType(child)
+		if i == 0 {
+			f.pos = child.StartByte()
+			f.emitToken(child)
+			continue
+		}
+		f.pos = child.StartByte()
+		switch ctype {
+		case "{":
+			f.out.WriteString(" { ")
+			f.pos = child.EndByte()
+		case "}":
+			f.out.WriteString(" }")
+			f.pos = child.EndByte()
+		case ",":
+			f.out.WriteByte(',')
+			f.pos = child.EndByte()
+		case "=":
+			f.out.WriteString(" = ")
+			f.pos = child.EndByte()
+		case "let_struct_field":
+			if i > 0 {
+				prevType := f.nodeType(n.Child(i - 1))
+				if prevType == "," {
+					f.out.WriteByte(' ')
+				}
+			}
+			f.formatLetStructField(child)
+		default:
+			if ctype == "mut" {
+				f.out.WriteByte(' ')
+				f.emitToken(child)
+			} else {
+				f.emitChild(child, depth)
+			}
+		}
+	}
+}
+
+func (f *formatter) formatLetStructField(n *gotreesitter.Node) {
+	for i := 0; i < n.ChildCount(); i++ {
+		child := n.Child(i)
+		if child == nil {
+			continue
+		}
+		ctype := f.nodeType(child)
+		f.pos = child.StartByte()
+		switch ctype {
+		case ":":
+			f.out.WriteString(": ")
+			f.pos = child.EndByte()
+		default:
+			f.emitToken(child)
+		}
+	}
+}
+
+func (f *formatter) formatLetSliceDecl(n *gotreesitter.Node, depth int) {
+	f.emitGap(n.StartByte())
+	childCount := n.ChildCount()
+	for i := 0; i < childCount; i++ {
+		child := n.Child(i)
+		if child == nil {
+			continue
+		}
+		ctype := f.nodeType(child)
+		if i == 0 {
+			f.pos = child.StartByte()
+			f.emitToken(child)
+			continue
+		}
+		f.pos = child.StartByte()
+		switch ctype {
+		case "[":
+			f.out.WriteString(" [")
+			f.pos = child.EndByte()
+		case "]":
+			f.out.WriteByte(']')
+			f.pos = child.EndByte()
+		case ",":
+			f.out.WriteByte(',')
+			f.pos = child.EndByte()
+		case "=":
+			f.out.WriteString(" = ")
+			f.pos = child.EndByte()
+		case "let_slice_rest":
+			if i > 0 && f.nodeType(n.Child(i-1)) == "," {
+				f.out.WriteByte(' ')
+			}
+			for j := 0; j < child.ChildCount(); j++ {
+				gc := child.Child(j)
+				if gc != nil {
+					f.pos = gc.StartByte()
+					f.emitToken(gc)
+				}
+			}
+		default:
+			if ctype == "mut" {
+				f.out.WriteByte(' ')
+				f.emitToken(child)
+			} else {
+				if i > 0 && f.nodeType(n.Child(i-1)) == "," {
+					f.out.WriteByte(' ')
+				}
+				f.emitChild(child, depth)
+			}
+		}
+	}
+}
+
+func (f *formatter) formatNamedArg(n *gotreesitter.Node, depth int) {
+	f.emitGap(n.StartByte())
+	for i := 0; i < n.ChildCount(); i++ {
+		child := n.Child(i)
+		if child == nil {
+			continue
+		}
+		f.pos = child.StartByte()
+		if f.nodeType(child) == ":" {
+			f.out.WriteString(": ")
+			f.pos = child.EndByte()
+			continue
+		}
+		f.emitChild(child, depth)
+	}
+}
+
+func (f *formatter) formatArgList(n *gotreesitter.Node, depth int) {
+	f.emitGap(n.StartByte())
+	for i := 0; i < n.ChildCount(); i++ {
+		child := n.Child(i)
+		if child == nil {
+			continue
+		}
+		ctype := f.nodeType(child)
+		f.pos = child.StartByte()
+		switch ctype {
+		case "(", ")", ",":
+			f.emitToken(child)
+		default:
+			if i > 0 && f.nodeType(n.Child(i-1)) == "," {
+				f.out.WriteByte(' ')
+			}
+			f.emitChild(child, depth)
+		}
+	}
+}
+
+func (f *formatter) formatListLiteral(n *gotreesitter.Node, depth int) {
+	f.emitGap(n.StartByte())
+	for i := 0; i < n.ChildCount(); i++ {
+		child := n.Child(i)
+		if child == nil {
+			continue
+		}
+		ctype := f.nodeType(child)
+		f.pos = child.StartByte()
+		switch ctype {
+		case "[", "]", ",":
+			f.emitToken(child)
+		default:
+			if i > 0 && f.nodeType(n.Child(i-1)) == "," {
+				f.out.WriteByte(' ')
+			}
+			f.emitChild(child, depth)
+		}
+	}
+}
+
+func (f *formatter) formatMapLiteral(n *gotreesitter.Node, depth int) {
+	f.emitGap(n.StartByte())
+	for i := 0; i < n.ChildCount(); i++ {
+		child := n.Child(i)
+		if child == nil {
+			continue
+		}
+		ctype := f.nodeType(child)
+		f.pos = child.StartByte()
+		switch ctype {
+		case "map", "{", "}", ",":
+			f.emitToken(child)
+		case "map_literal_entry":
+			if i > 0 && f.nodeType(n.Child(i-1)) == "," {
+				f.out.WriteByte(' ')
+			}
+			for j := 0; j < child.ChildCount(); j++ {
+				ec := child.Child(j)
+				if ec == nil {
+					continue
+				}
+				f.pos = ec.StartByte()
+				if f.nodeType(ec) == ":" {
+					f.out.WriteString(": ")
+					f.pos = ec.EndByte()
+					continue
+				}
+				f.emitChild(ec, depth)
+			}
+		default:
+			f.emitChild(child, depth)
+		}
+	}
+}
+
+func (f *formatter) formatFnDecl(n *gotreesitter.Node, depth int) {
+	f.emitGap(n.StartByte())
+	for i := 0; i < n.ChildCount(); i++ {
+		child := n.Child(i)
+		if child == nil {
+			continue
+		}
+		ctype := f.nodeType(child)
+		switch ctype {
+		case "fn":
+			f.pos = child.StartByte()
+			f.emitToken(child)
+		case "identifier":
+			f.pos = child.StartByte()
+			if i > 0 && f.nodeType(n.Child(i-1)) == "fn" {
+				f.out.WriteByte(' ')
+			}
+			f.emitToken(child)
+		case "type_parameter_list":
+			f.pos = child.StartByte()
+			f.emitChild(child, depth)
+		case "fn_parameter_list":
+			f.pos = child.StartByte()
+			if f.isSingleLine(child) {
+				f.formatFnParamList(child, depth)
+			} else {
+				f.emitChild(child, depth)
+			}
+		case "=>":
+			f.pos = child.StartByte()
+			f.out.WriteString(" => ")
+			f.pos = child.EndByte()
+		case "block":
+			gap := f.src[f.pos:child.StartByte()]
+			if bytes.Contains(gap, []byte("//")) || bytes.Contains(gap, []byte("/*")) {
+				f.emitGap(child.StartByte())
+			} else {
+				f.pos = child.StartByte()
+				prev := ""
+				if i > 0 {
+					prev = f.nodeType(n.Child(i - 1))
+				}
+				if prev != "=>" {
+					f.out.WriteByte(' ')
+				}
+			}
+			f.formatNode(child, depth)
+		default:
+			gap := f.src[f.pos:child.StartByte()]
+			if bytes.Contains(gap, []byte("//")) || bytes.Contains(gap, []byte("/*")) {
+				f.emitGap(child.StartByte())
+			} else if bytes.Contains(gap, []byte("->")) {
+				f.out.WriteString(" -> ")
+				f.pos = child.StartByte()
+			} else {
+				f.pos = child.StartByte()
+				prev := ""
+				if i > 0 {
+					prev = f.nodeType(n.Child(i - 1))
+				}
+				if prev != "=>" {
+					f.out.WriteByte(' ')
+				}
+			}
+			f.emitChild(child, depth)
+		}
+	}
+}
+
+func (f *formatter) formatFnParamList(n *gotreesitter.Node, depth int) {
+	for i := 0; i < n.ChildCount(); i++ {
+		child := n.Child(i)
+		if child == nil {
+			continue
+		}
+		ctype := f.nodeType(child)
+		f.pos = child.StartByte()
+		switch ctype {
+		case "(", ")", ",":
+			f.emitToken(child)
+		case "fn_parameter":
+			if i > 0 && f.nodeType(n.Child(i-1)) == "," {
+				f.out.WriteByte(' ')
+			}
+			f.formatFnParam(child, depth)
+		default:
+			f.emitChild(child, depth)
+		}
+	}
+}
+
+func (f *formatter) formatFnParam(n *gotreesitter.Node, depth int) {
+	if n.NamedChildCount() == 1 {
+		inner := n.NamedChild(0)
+		switch f.nodeType(inner) {
+		case "fn_typed_param":
+			for j := 0; j < inner.ChildCount(); j++ {
+				gc := inner.Child(j)
+				if gc == nil {
+					continue
+				}
+				f.pos = gc.StartByte()
+				switch f.nodeType(gc) {
+				case ":":
+					f.out.WriteString(": ")
+					f.pos = gc.EndByte()
+				case "=":
+					f.out.WriteString(" = ")
+					f.pos = gc.EndByte()
+				default:
+					f.emitChild(gc, depth)
+				}
+			}
+			return
+		case "fn_mut_self_param":
+			for j := 0; j < inner.ChildCount(); j++ {
+				gc := inner.Child(j)
+				if gc != nil {
+					f.pos = gc.StartByte()
+					if j > 0 {
+						f.out.WriteByte(' ')
+					}
+					f.emitToken(gc)
+				}
+			}
+			return
+		case "fn_go_param":
+			for j := 0; j < inner.ChildCount(); j++ {
+				gc := inner.Child(j)
+				if gc == nil {
+					continue
+				}
+				f.pos = gc.StartByte()
+				if f.nodeType(gc) == "=" {
+					f.out.WriteString(" = ")
+					f.pos = gc.EndByte()
+					continue
+				}
+				f.emitChild(gc, depth)
+			}
+			return
+		}
+	}
+	f.emitChild(n, depth)
 }

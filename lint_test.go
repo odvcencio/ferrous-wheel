@@ -592,3 +592,16 @@ func f() {
 		}
 	}
 }
+
+func TestLintDestructuringAndFStringAndGuardedWildcard(t *testing.T) {
+	source := []byte("package main\n\nimport \"os\"\n\ntype Cfg struct { Host string; Port int }\n\nfn check(v int, score float64, cfg Cfg, xs []int) -> error {\n\tlet { Host: h, Port } = cfg\n\tlet [head, ...rest] = xs\n\tlet _ = Port\n\tlet summary = f`host={h} score={score:.2f} head={head} rest={len(rest)} {{escaped}}`\n\t_ = summary\n\tlet lbl = match v {\n\t\t_ if v > 0 => \"pos\"\n\t\t0 => \"zero\"\n\t\t_ => \"neg\"\n\t}\n\t_ = lbl\n\tos.WriteFile(\"x\", []byte(\"y\"), 0o600)?\n\treturn nil\n}\n")
+	diags, err := Lint(source)
+	if err != nil {
+		t.Fatalf("lint: %v", err)
+	}
+	for _, d := range diags {
+		if d.Rule == "unused-let" || d.Rule == "redundant-try" || d.Rule == "unreachable-match-arm" {
+			t.Errorf("unexpected lint diagnostic %+v", d)
+		}
+	}
+}
