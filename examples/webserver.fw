@@ -33,14 +33,14 @@ locked impl TaskStore {
         for t in self.tasks {
             if t.ID == id { return Some(t) }
         }
-        return None[Task]()
+        None()
     }
 
     fn add(mut self, title: string) -> Task {
         self.next += 1
         let t = Task{ID: self.next, Title: title, Done: false}
         self.tasks = append(self.tasks, t)
-        return t
+        t
     }
 
     fn complete(mut self, id: int) -> Option[Task] {
@@ -50,7 +50,7 @@ locked impl TaskStore {
                 return Some(self.tasks[i])
             }
         }
-        return None[Task]()
+        None()
     }
 }
 
@@ -58,7 +58,7 @@ let store = &TaskStore{}
 store.add("ship ferrous-wheel")
 store.add("benchmark hot-cached scripts")
 
-let app = web.New()
+let app = web.New(web.WithCORS())
 
 app.Get("/health", fn(c) => c.JSON(map{"ok": true, "service": "ferrous-tasks", "count": len(store.list(""))}))
 
@@ -66,10 +66,8 @@ app.Get("/tasks", fn(c) => c.JSON(map{"tasks": store.list(c.Query("status"))}))
 
 app.Get("/tasks/{id}", fn(c) {
     let id = c.ParamInt("id")?
-    match store.get(id) {
-        Some(t) => c.JSON(t)
-        None    => c.NotFound(f"task {id} not found")
-    }
+    guard let Some(t) = store.get(id) else return c.NotFound(f"task {id} not found")
+    c.JSON(t)
 })
 
 app.Post("/tasks", fn(c) {
@@ -83,13 +81,9 @@ app.Post("/tasks", fn(c) {
 
 app.Post("/tasks/{id}/done", fn(c) {
     let id = c.ParamInt("id")?
-    match store.complete(id) {
-        Some(t) => {
-            info "task completed", id: t.ID
-            c.JSON(t)
-        }
-        None => c.NotFound(f"task {id} not found")
-    }
+    guard let Some(t) = store.complete(id) else return c.NotFound(f"task {id} not found")
+    info "task completed", id: t.ID
+    c.JSON(t)
 })
 
 app.Listen(addr)?

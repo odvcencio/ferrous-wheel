@@ -34,12 +34,14 @@ func fallbackGenericSupportUsage(code string) genericSupportUsage {
 			strings.Contains(code, "Ok[") ||
 			strings.Contains(code, "Err[") ||
 			strings.Contains(code, "Ok(") ||
-			strings.Contains(code, "Err("),
+			strings.Contains(code, "Err(") ||
+			strings.Contains(code, ".OkOr("),
 		usesOption: strings.Contains(code, "Option[") ||
 			strings.Contains(code, "Some[") ||
 			strings.Contains(code, "None[") ||
 			strings.Contains(code, "Some(") ||
-			strings.Contains(code, "None("),
+			strings.Contains(code, "None(") ||
+			strings.Contains(code, ".OkOr("),
 		declared: make(map[string]struct{}),
 	}
 }
@@ -108,6 +110,10 @@ func analyzeGenericSupportUsage(code string) genericSupportUsage {
 		switch node := n.(type) {
 		case *ast.CallExpr:
 			markGenericSupportUsage(node.Fun, &usage)
+			if sel, ok := node.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "OkOr" {
+				usage.usesResult = true
+				usage.usesOption = true
+			}
 		case *ast.IndexExpr:
 			markGenericSupportUsage(node, &usage)
 		case *ast.IndexListExpr:
@@ -147,6 +153,12 @@ func (r Result[T]) UnwrapOr(def T) T {
 		return def
 	}
 	return r.val
+}
+func (r Result[T]) UnwrapOrElse(f func(error) T) T {
+	if r.ok {
+		return r.val
+	}
+	return f(r.err)
 }
 func (r Result[T]) IsOk() bool  { return r.ok }
 func (r Result[T]) IsErr() bool { return !r.ok }
@@ -193,6 +205,21 @@ func (o Option[T]) Filter(f func(T) bool) Option[T] {
 		return o
 	}
 	return None[T]()
+}
+func (o Option[T]) UnwrapOrElse(f func() T) T {
+	if o.some {
+		return o.val
+	}
+	return f()
+}
+`
+
+const optionResultBridgeDef = `
+func (o Option[T]) OkOr(err error) Result[T] {
+	if o.some {
+		return Ok[T](o.val)
+	}
+	return Err[T](err)
 }
 `
 
@@ -812,6 +839,9 @@ func (t *fwTranspiler) injectGenericTypes(code string, opts TranspileOptions) st
 	}
 	if t.needsOptionType && !opts.OmitOptionType {
 		b.WriteString(optionTypeDef)
+	}
+	if t.needsOptionType && t.needsResultType && !opts.OmitOptionType && !opts.OmitResultType {
+		b.WriteString(optionResultBridgeDef)
 	}
 	return b.String()
 }

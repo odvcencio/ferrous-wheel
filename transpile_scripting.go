@@ -1131,8 +1131,28 @@ func (t *fwTranspiler) emitFnDecl(n *gotreesitter.Node) string {
 
 		emitFnBody := func() string {
 			if t.nodeType(bodyNode) == "block" {
+				if resultText != "" && resultNode != nil && t.nodeType(resultNode) != "parameter_list" && !blockEndsWithReturn(bodyNode, t.lang) {
+					var expectedRet Type
+					if t.typeEnv != nil {
+						rtText := strings.TrimSpace(resultText)
+						if t.implReceiver != "" {
+							rtText = substituteSelfType(rtText, t.implReceiver)
+						}
+						if parsed := parseTypeString(rtText); parsed != nil {
+							expectedRet = t.typeEnv.bindType(parsed)
+						} else {
+							expectedRet = t.resolvedTypeExpr(resultNode)
+						}
+					}
+					prevExp := t.expectedType
+					if out, ok := t.emitBlockWithTailReturn(bodyNode, expectedRet); ok {
+						t.expectedType = prevExp
+						return out
+					}
+					t.expectedType = prevExp
+				}
 				blockOut := t.emitBlock(bodyNode)
-				if isMainErrWrapper && !blockEndsWithReturn(bodyNode, t.lang) {
+				if (isMainErrWrapper || strings.TrimSpace(resultText) == "error") && !blockEndsWithReturn(bodyNode, t.lang) {
 					if idx := strings.LastIndexByte(blockOut, '}'); idx >= 0 {
 						blockOut = blockOut[:idx] + "\treturn nil\n" + blockOut[idx:]
 					}
@@ -1695,8 +1715,66 @@ func (t *fwTranspiler) emitCall(n *gotreesitter.Node) string {
 	fnText := t.emit(fnNode)
 	if typeArgsNode != nil {
 		fnText += t.text(typeArgsNode)
+	} else if t.nodeType(fnNode) == "identifier" && prevExpected != nil {
+		switch t.text(fnNode) {
+		case "None":
+			if inner, ok := isOptionType(prevExpected); ok && inner != nil {
+				fnText = fmt.Sprintf("None[%s]", inner.String())
+			}
+		case "Err":
+			if inner, ok := isResultType(prevExpected); ok && inner != nil {
+				fnText = fmt.Sprintf("Err[%s]", inner.String())
+			}
+		}
 	}
 	return fnText + argListText
+}
+
+// emitBlockWithTailReturn emits a block as `{ stmts...; return lastExpr }` when its
+// last non-comment element is a returnable value expression.
+func (t *fwTranspiler) emitBlockWithTailReturn(body *gotreesitter.Node, expectedRet Type) (string, bool) {
+	lastExpr := t.blockLastExpr(body)
+	if lastExpr == nil || t.isVoidCallExpr(lastExpr) || t.isMultiReturnStmtCall(lastExpr) || t.isDivergingCall(lastExpr) {
+		return "", false
+	}
+	switch t.nodeType(lastExpr) {
+	case "postfix_try", "error_propagation", "error_or_expression":
+		return "", false
+	case "if_statement":
+		if t.childByField(lastExpr, "alternative") == nil {
+			return "", false
+		}
+	}
+	var prefixBuf strings.Builder
+	var stmtList *gotreesitter.Node
+	for i := 0; i < int(body.NamedChildCount()); i++ {
+		if c := body.NamedChild(i); c != nil && t.nodeType(c) == "statement_list" {
+			stmtList = c
+			break
+		}
+	}
+	prevExpected := t.expectedType
+	defer func() { t.expectedType = prevExpected }()
+
+	t.expectedType = nil
+	if stmtList != nil {
+		lastIdx := int(stmtList.NamedChildCount()) - 1
+		for lastIdx >= 0 && t.nodeType(stmtList.NamedChild(lastIdx)) == "comment" {
+			lastIdx--
+		}
+		for i := 0; i < lastIdx; i++ {
+			c := stmtList.NamedChild(i)
+			stmtOut := t.withStatementHoist(func() string {
+				return t.emit(c)
+			})
+			if strings.TrimSpace(stmtOut) != "" {
+				prefixBuf.WriteString(indentLines(stmtOut, "\t") + "\n")
+			}
+		}
+	}
+	t.expectedType = expectedRet
+	tailVal := t.emitExprValue(lastExpr)
+	return "{\n" + prefixBuf.String() + fmt.Sprintf("\treturn %s\n}", tailVal), true
 }
 
 func collectArgNodes(argsNode *gotreesitter.Node) []*gotreesitter.Node {
@@ -3101,12 +3179,19 @@ func (t *fwTranspiler) emitMatch(n *gotreesitter.Node) string {
 				return inner + "\nreturn"
 			}
 			if blockEndsWithReturn(body, t.lang) {
-				return strings.TrimSpace(stripOuterBraces(t.emitBlock(body)))
+				prevExp := t.expectedType
+				t.expectedType = matchExpected
+				out := strings.TrimSpace(stripOuterBraces(t.emitBlock(body)))
+				t.expectedType = prevExp
+				return out
 			}
 			lastExpr := t.blockLastExpr(body)
 			prefix := t.emitBlockWithoutLast(body)
 			if lastExpr != nil {
+				prevExp := t.expectedType
+				t.expectedType = matchExpected
 				val := t.emitExprValue(lastExpr)
+				t.expectedType = prevExp
 				if prefix != "" {
 					return strings.TrimSpace(prefix) + "\nreturn " + val
 				}
@@ -3114,7 +3199,12 @@ func (t *fwTranspiler) emitMatch(n *gotreesitter.Node) string {
 			}
 			return strings.TrimSpace(stripOuterBraces(t.emitBlock(body)))
 		}
+		prevExp := t.expectedType
+		if !isVoidMatch {
+			t.expectedType = matchExpected
+		}
 		exprOut := t.emitExprValue(body)
+		t.expectedType = prevExp
 		if isVoidMatch {
 			if exprOut == "" {
 				return "return"
@@ -3348,7 +3438,15 @@ func (t *fwTranspiler) emitReturn(n *gotreesitter.Node) string {
 		}
 		if resNode != nil && t.nodeType(resNode) != "parameter_list" {
 			prevExpected := t.expectedType
-			t.expectedType = t.resolvedTypeExpr(resNode)
+			if t.implReceiver != "" && strings.Contains(t.text(resNode), "Self") {
+				if parsed := parseTypeString(substituteSelfType(t.text(resNode), t.implReceiver)); parsed != nil {
+					t.expectedType = t.typeEnv.bindType(parsed)
+				} else {
+					t.expectedType = t.resolvedTypeExpr(resNode)
+				}
+			} else {
+				t.expectedType = t.resolvedTypeExpr(resNode)
+			}
 			out := t.emitDefault(n)
 			t.expectedType = prevExpected
 			return out

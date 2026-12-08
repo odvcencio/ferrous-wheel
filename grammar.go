@@ -591,6 +591,21 @@ func Grammar() *GrammarType {
 			Field("body", Choice(Sym("block"), Sym("_statement"))),
 		))
 
+		// --- guard let statement ---
+		// guard let x = expr else return err
+		// guard let Some(v) = opt else return c.NotFound(...)
+		// guard let mut Ok(v) = res else { ... }
+		g.Define("guard_let_statement", Seq(
+			Str("guard"),
+			Str("let"),
+			Optional(Field("mutable", Alias(Str("mut"), `"mut"`, true))),
+			Field("pattern", Choice(Sym("if_let_variant"), Sym("identifier"))),
+			Str("="),
+			Field("value", Sym("_expression")),
+			Str("else"),
+			Field("body", Choice(Sym("block"), Sym("_statement"))),
+		))
+
 		// --- defer! error-capturing defer ---
 		// defer! f.Close()
 		g.Define("defer_bang", Token(Seq(Str("defer"), Str("!"))))
@@ -1060,6 +1075,7 @@ func Grammar() *GrammarType {
 			Sym("for_in_statement"),
 			Sym("for_in_index_statement"),
 			Sym("guard_statement"),
+			Sym("guard_let_statement"),
 			Sym("defer_error"),
 			Sym("unless_statement"),
 			Sym("until_statement"),
@@ -1145,6 +1161,8 @@ func Grammar() *GrammarType {
 		AddConflict(g, "_statement", "for_in_statement")
 		AddConflict(g, "_statement", "for_in_index_statement")
 		AddConflict(g, "_statement", "guard_statement")
+		AddConflict(g, "_statement", "guard_let_statement")
+		AddConflict(g, "guard_statement", "guard_let_statement")
 		AddConflict(g, "_statement", "defer_error")
 		AddConflict(g, "_statement", "unless_statement")
 		AddConflict(g, "_statement", "until_statement")

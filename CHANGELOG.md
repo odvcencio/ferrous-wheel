@@ -4,10 +4,12 @@
 
 ### Webserver & concurrency ergonomics
 
+- **`guard let` early-exit unwrapping**: Bind `Some(v)`, `Ok(v)`, `Err(e)`, enum variants, map comma-ok lookups (`m[k]`), `Option[T]` identifiers, and nilable pointers with `guard let [mut] ... else ...`, integrated with `TypeEnv` scoping and immutability/shadowing lints.
+- **Implicit `fn` tail returns & contextual `None()`/`Err(e)`**: `fn` blocks ending in a value expression return it automatically, bare `None()` / `Err(e)` infer type parameters from enclosing `fn`/`match`/`return` expectations, and `Option[T]`/`Result[T]` gain `.UnwrapOrElse(...)` and `.OkOr(err)` with full method type resolution.
 - **First-class `struct` declarations**: `struct Name[T] { Field: Type \`tag\` }` lowers to standard Go structs cleanly at package or local scope.
 - **`locked fn` and `locked impl`**: Automatic lock/unlock guards with `self` -> `RLock`/`defer RUnlock`, `mut self` -> `Lock`/`defer Unlock`, auto-synthesized `sync.RWMutex` when no explicit mutex field exists, package-level `sync.Mutex` for standalone `locked fn`, pointer-receiver enforcement, and compile-time self-deadlock rejection.
 - **Imported method typing & contextual lambdas**: `TypeEnv` now indexes exported methods on Go named and interface types (`NamedType.Methods` / `InterfaceType.Methods`), enabling chained imported single-`error` `or` handling, typed `fn(w, r)` / `fn(c)` lambdas in Go `http` and `web` APIs, `?` inside `error`/`Result`-returning lambdas, and implicit tail-expression returns.
-- **Zero-dependency `web` micro-package**: Auto-imported `m31labs.dev/ferrous-wheel/web` with `App`/`Group` routing, `Context` helpers, `web.Bind[T]`, structured JSON `HTTPError` responses, panic recovery, `log/slog` request logging, `SIGINT`/`SIGTERM` graceful shutdown, offline standalone script embedding, `--policy` `denyNetwork` coverage, and [examples/webserver.fw](examples/webserver.fw).
+- **Zero-dependency `web` micro-package**: Auto-imported `m31labs.dev/ferrous-wheel/web` with `App`/`Group` routing, `Context` helpers, `web.Bind[T]`, `WithCORS`/`CORS`, `BearerAuth`, `Timeout`, `Static`/`StaticFS`, `SSE`, `Redirect`, structured JSON `HTTPError` responses, panic recovery, `log/slog` request logging, `SIGINT`/`SIGTERM` graceful shutdown, offline standalone script embedding, `--policy` `denyNetwork` coverage, and [examples/webserver.fw](examples/webserver.fw).
 - **Compiler fixes**: Fixed void statement-position `match` arm fall-through (`emitMatch`), `let _ = expr` emitting `_ = expr`, and Go `append`/`make`/`new` builtin type resolution.
 
 ## v0.9.0 — 2026-12-07

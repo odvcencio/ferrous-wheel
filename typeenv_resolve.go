@@ -943,6 +943,74 @@ func (e *TypeEnv) ResolveFieldAccess(objType Type, fieldName string) (Type, erro
 			return fn, nil
 		}
 		return nil, fmt.Errorf("enum %s has no method %s", t.Name, fieldName)
+	case *GenericType:
+		var inner Type
+		if len(t.TypeParams) > 0 {
+			inner = t.TypeParams[0]
+		}
+		if t.Name == "Option" {
+			switch fieldName {
+			case "Unwrap":
+				if inner != nil {
+					return &FuncType{Results: []Type{inner}}, nil
+				}
+			case "UnwrapOr":
+				if inner != nil {
+					return &FuncType{Params: []Type{inner}, Results: []Type{inner}}, nil
+				}
+			case "UnwrapOrElse":
+				if inner != nil {
+					return &FuncType{Params: []Type{&FuncType{Results: []Type{inner}}}, Results: []Type{inner}}, nil
+				}
+			case "IsSome", "IsNone":
+				return &FuncType{Results: []Type{Primitive("bool")}}, nil
+			case "Map":
+				if inner != nil {
+					return &FuncType{Params: []Type{&FuncType{Params: []Type{inner}, Results: []Type{inner}}}, Results: []Type{t}}, nil
+				}
+			case "Filter":
+				if inner != nil {
+					return &FuncType{Params: []Type{&FuncType{Params: []Type{inner}, Results: []Type{Primitive("bool")}}}, Results: []Type{t}}, nil
+				}
+			case "OkOr":
+				res := &GenericType{Name: "Result"}
+				if inner != nil {
+					res.TypeParams = []Type{inner}
+				}
+				return &FuncType{Params: []Type{Primitive("error")}, Results: []Type{res}}, nil
+			}
+		} else if t.Name == "Result" {
+			switch fieldName {
+			case "Unwrap":
+				if inner != nil {
+					return &FuncType{Results: []Type{inner}}, nil
+				}
+			case "UnwrapErr":
+				return &FuncType{Results: []Type{Primitive("error")}}, nil
+			case "UnwrapOr":
+				if inner != nil {
+					return &FuncType{Params: []Type{inner}, Results: []Type{inner}}, nil
+				}
+			case "UnwrapOrElse":
+				if inner != nil {
+					return &FuncType{Params: []Type{&FuncType{Params: []Type{Primitive("error")}, Results: []Type{inner}}}, Results: []Type{inner}}, nil
+				}
+			case "IsOk", "IsErr":
+				return &FuncType{Results: []Type{Primitive("bool")}}, nil
+			case "Map":
+				if inner != nil {
+					return &FuncType{Params: []Type{&FuncType{Params: []Type{inner}, Results: []Type{inner}}}, Results: []Type{t}}, nil
+				}
+			case "AndThen":
+				if inner != nil {
+					return &FuncType{Params: []Type{&FuncType{Params: []Type{inner}, Results: []Type{t}}}, Results: []Type{t}}, nil
+				}
+			}
+		}
+		if fn, err := e.LookupFunc(t.Name + "." + fieldName); err == nil {
+			return fn, nil
+		}
+		return nil, fmt.Errorf("type %s has no method %s", t.String(), fieldName)
 	default:
 		if origNamed != nil {
 			if fn, err := e.LookupFunc(origNamed.Name + "." + fieldName); err == nil {

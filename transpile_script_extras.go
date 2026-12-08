@@ -900,12 +900,18 @@ func inExprIsNegated(n *gotreesitter.Node, lang *gotreesitter.Language, src []by
 	return strings.Contains(between, "!in")
 }
 
-// emitIfLetVariant lowers `if let Variant(a, b) = expr { ... } else { ... }`:
-// supports Option's Some(v), Result's Ok(v)/Err(e), and user-defined enum variants.
-func (t *fwTranspiler) emitIfLetVariant(n, pattern, value *gotreesitter.Node) string {
+type resolvedVariantPattern struct {
+	cond      string
+	negCond   string
+	preBind   []string
+	bindTypes []Type
+	bindings  []string
+}
+
+func (t *fwTranspiler) resolveVariantPattern(n, pattern *gotreesitter.Node, tmpVar string, valType Type, errCtx string) (resolvedVariantPattern, bool) {
 	variantNode := t.childByField(pattern, "variant")
 	if variantNode == nil {
-		return t.text(n)
+		return resolvedVariantPattern{}, false
 	}
 	variantName := t.text(variantNode)
 	var bindings []string
@@ -917,17 +923,14 @@ func (t *fwTranspiler) emitIfLetVariant(n, pattern, value *gotreesitter.Node) st
 		}
 	}
 
-	valExpr := t.emit(value)
-	valType := t.resolvedType(value)
-	tmpVar := t.nextTempName("IfLet")
-
-	var cond string
+	var cond, negCond string
 	var preBind []string
 	var bindTypes []Type
 
 	switch variantName {
 	case "Some":
 		cond = fmt.Sprintf("%s.IsSome()", tmpVar)
+		negCond = "!" + cond
 		if len(bindings) > 0 && bindings[0] != "_" {
 			preBind = append(preBind, fmt.Sprintf("%s := %s.Unwrap()", bindings[0], tmpVar))
 			if inner, ok := isOptionType(valType); ok && inner != nil {
@@ -936,6 +939,7 @@ func (t *fwTranspiler) emitIfLetVariant(n, pattern, value *gotreesitter.Node) st
 		}
 	case "Ok":
 		cond = fmt.Sprintf("%s.IsOk()", tmpVar)
+		negCond = "!" + cond
 		if len(bindings) > 0 && bindings[0] != "_" {
 			preBind = append(preBind, fmt.Sprintf("%s := %s.Unwrap()", bindings[0], tmpVar))
 			if inner, ok := isResultType(valType); ok && inner != nil {
@@ -944,6 +948,7 @@ func (t *fwTranspiler) emitIfLetVariant(n, pattern, value *gotreesitter.Node) st
 		}
 	case "Err":
 		cond = fmt.Sprintf("%s.IsErr()", tmpVar)
+		negCond = "!" + cond
 		if len(bindings) > 0 && bindings[0] != "_" {
 			preBind = append(preBind, fmt.Sprintf("%s := %s.UnwrapErr()", bindings[0], tmpVar))
 			bindTypes = []Type{Primitive("error")}
@@ -962,10 +967,11 @@ func (t *fwTranspiler) emitIfLetVariant(n, pattern, value *gotreesitter.Node) st
 			}
 		}
 		if enumType == nil {
-			t.transpileErrors = append(t.transpileErrors, fmt.Errorf("unknown variant %q in if let", variantName))
-			return t.text(n)
+			t.transpileErrors = append(t.transpileErrors, fmt.Errorf("unknown variant %q in %s", variantName, errCtx))
+			return resolvedVariantPattern{}, false
 		}
 		cond = fmt.Sprintf("%s.tag == %s%s", tmpVar, enumType.Name, variantName)
+		negCond = fmt.Sprintf("%s.tag != %s%s", tmpVar, enumType.Name, variantName)
 		fieldPfx := strings.ToLower(variantName)
 		payloadTypes := enumType.Variants[variantName]
 		for idx, bn := range bindings {
@@ -976,8 +982,29 @@ func (t *fwTranspiler) emitIfLetVariant(n, pattern, value *gotreesitter.Node) st
 		bindTypes = payloadTypes
 	}
 
+	return resolvedVariantPattern{
+		cond:      cond,
+		negCond:   negCond,
+		preBind:   preBind,
+		bindTypes: bindTypes,
+		bindings:  bindings,
+	}, true
+}
+
+// emitIfLetVariant lowers `if let Variant(a, b) = expr { ... } else { ... }`:
+// supports Option's Some(v), Result's Ok(v)/Err(e), and user-defined enum variants.
+func (t *fwTranspiler) emitIfLetVariant(n, pattern, value *gotreesitter.Node) string {
+	valExpr := t.emit(value)
+	valType := t.resolvedType(value)
+	tmpVar := t.nextTempName("IfLet")
+
+	resolved, ok := t.resolveVariantPattern(n, pattern, tmpVar, valType, "if let")
+	if !ok {
+		return t.text(n)
+	}
+
 	var b strings.Builder
-	fmt.Fprintf(&b, "if %s := %s; %s", tmpVar, valExpr, cond)
+	fmt.Fprintf(&b, "if %s := %s; %s", tmpVar, valExpr, resolved.cond)
 
 	blockFound := false
 	for i := 0; i < int(n.NamedChildCount()); i++ {
@@ -987,20 +1014,20 @@ func (t *fwTranspiler) emitIfLetVariant(n, pattern, value *gotreesitter.Node) st
 		}
 		if !blockFound {
 			bodyOut := t.emitScopedNode(c, func() {
-				for idx, bn := range bindings {
+				for idx, bn := range resolved.bindings {
 					if bn == "_" {
 						continue
 					}
 					var bt Type
-					if idx < len(bindTypes) {
-						bt = bindTypes[idx]
+					if idx < len(resolved.bindTypes) {
+						bt = resolved.bindTypes[idx]
 					}
 					t.registerLetBinding(bn, bt, false)
 				}
 			})
 			inner := strings.TrimSpace(stripOuterBraces(bodyOut))
 			b.WriteString(" {\n")
-			for _, pb := range preBind {
+			for _, pb := range resolved.preBind {
 				b.WriteString("\t" + pb + "\n")
 			}
 			if inner != "" {
@@ -1014,4 +1041,88 @@ func (t *fwTranspiler) emitIfLetVariant(n, pattern, value *gotreesitter.Node) st
 		}
 	}
 	return b.String()
+}
+
+// emitGuardLet lowers:
+//   - guard let Some(v) = opt else ... / Ok(v) / Err(e) / EnumVariant(a, b)
+//   - guard let x = m[k] else ...      (map comma-ok or 2-tuple (T, bool))
+//   - guard let x = opt else ...       (Option[T] unwrap)
+//   - guard let x = ptr else ...       (pointer / nilable nil-check)
+func (t *fwTranspiler) emitGuardLet(n *gotreesitter.Node) string {
+	pattern := t.childByField(n, "pattern")
+	value := t.childByField(n, "value")
+	body := t.childByField(n, "body")
+	if pattern == nil || value == nil || body == nil {
+		return t.text(n)
+	}
+	isMut := t.childByField(n, "mutable") != nil
+
+	elseBody := t.emit(body)
+	if t.nodeType(body) != "block" {
+		elseBody = "{\n\t" + elseBody + "\n}"
+	}
+
+	valExpr := t.emit(value)
+	valType := t.resolvedType(value)
+
+	if t.nodeType(pattern) == "if_let_variant" {
+		tmpVar := t.nextTempName("GuardLet")
+		resolved, ok := t.resolveVariantPattern(n, pattern, tmpVar, valType, "guard let")
+		if !ok {
+			return t.text(n)
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "%s := %s\nif %s %s", tmpVar, valExpr, resolved.negCond, elseBody)
+		for _, pb := range resolved.preBind {
+			b.WriteByte('\n')
+			b.WriteString(pb)
+		}
+		for idx, bn := range resolved.bindings {
+			if bn == "_" {
+				continue
+			}
+			var bt Type
+			if idx < len(resolved.bindTypes) {
+				bt = resolved.bindTypes[idx]
+			}
+			t.registerLetBinding(bn, bt, isMut)
+		}
+		return b.String()
+	}
+
+	varName := t.text(pattern)
+
+	// Map index or (T, bool) comma-ok form
+	var okElemType Type
+	isCommaBool := false
+	if t.nodeType(value) == "index_expression" && t.typeEnv != nil {
+		if obj := t.childByField(value, "operand"); obj != nil {
+			if mt, ok := t.resolvedType(obj).(*MapType); ok {
+				isCommaBool = true
+				okElemType = mt.Value
+			}
+		}
+	}
+	if tup, ok := valType.(*TupleType); ok && len(tup.Elems) == 2 && isBoolType(tup.Elems[1]) {
+		isCommaBool = true
+		okElemType = tup.Elems[0]
+	}
+
+	if isCommaBool {
+		okVar := t.nextTempName("GuardOk")
+		t.registerLetBinding(varName, okElemType, isMut)
+		return fmt.Sprintf("%s, %s := %s\nif !%s %s", varName, okVar, valExpr, okVar, elseBody)
+	}
+
+	// Identifier unwrap of Option[T]
+	if inner, isOpt := isOptionType(valType); isOpt {
+		tmpVar := t.nextTempName("GuardLet")
+		t.registerLetBinding(varName, inner, isMut)
+		return fmt.Sprintf("%s := %s\nif !%s.IsSome() %s\n%s := %s.Unwrap()",
+			tmpVar, valExpr, tmpVar, elseBody, varName, tmpVar)
+	}
+
+	// Nilable pointer / slice / map / interface
+	t.registerLetBinding(varName, valType, isMut)
+	return fmt.Sprintf("%s := %s\nif %s == nil %s", varName, valExpr, varName, elseBody)
 }

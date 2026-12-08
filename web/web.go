@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
@@ -77,6 +78,60 @@ func WithoutRecovery() Option {
 	}
 }
 
+// WithCORS enables app-wide CORS headers and handles OPTIONS preflight requests.
+// Defaults to "*" when no origins are supplied.
+func WithCORS(origins ...string) Option {
+	return func(a *App) {
+		a.corsEnabled = true
+		a.corsOrigins = append([]string(nil), origins...)
+	}
+}
+
+// CORS returns middleware adding CORS headers and answering OPTIONS preflight requests.
+func CORS(origins ...string) Middleware {
+	allowed := append([]string(nil), origins...)
+	return func(next Handler) Handler {
+		return func(c *Context) error {
+			applyCORSHeaders(c.Writer, c.Request, allowed)
+			if c.Request.Method == http.MethodOptions {
+				return c.NoContent()
+			}
+			return next(c)
+		}
+	}
+}
+
+// Timeout wraps each request's context with context.WithTimeout(ctx, d).
+func Timeout(d time.Duration) Middleware {
+	return func(next Handler) Handler {
+		return func(c *Context) error {
+			ctx, cancel := context.WithTimeout(c.Context(), d)
+			defer cancel()
+			c.Request = c.Request.WithContext(ctx)
+			return next(c)
+		}
+	}
+}
+
+// BearerAuth validates Authorization: Bearer <token> using validate, returning 401 on failure.
+func BearerAuth(validate func(token string) bool) Middleware {
+	return func(next Handler) Handler {
+		return func(c *Context) error {
+			auth := c.Header("Authorization")
+			if len(auth) < 7 || !strings.EqualFold(auth[:7], "Bearer ") {
+				c.SetHeader("WWW-Authenticate", "Bearer")
+				return Err(http.StatusUnauthorized, "unauthorized")
+			}
+			token := strings.TrimSpace(auth[7:])
+			if token == "" || validate == nil || !validate(token) {
+				c.SetHeader("WWW-Authenticate", "Bearer")
+				return Err(http.StatusUnauthorized, "unauthorized")
+			}
+			return next(c)
+		}
+	}
+}
+
 // App is a lightweight stdlib-backed HTTP router implementing http.Handler.
 type App struct {
 	mux             *http.ServeMux
@@ -84,6 +139,8 @@ type App struct {
 	logger          *slog.Logger
 	disableLog      bool
 	disableRecovery bool
+	corsEnabled     bool
+	corsOrigins     []string
 }
 
 // New creates a configured *App.
@@ -139,6 +196,26 @@ func (a *App) Delete(pattern string, h Handler, mw ...Middleware) {
 	a.register("DELETE", pattern, h, mw)
 }
 
+// Options registers an OPTIONS route.
+func (a *App) Options(pattern string, h Handler, mw ...Middleware) {
+	a.register("OPTIONS", pattern, h, mw)
+}
+
+// Static serves files from dir under URL prefix.
+func (a *App) Static(prefix, dir string) {
+	a.StaticFS(prefix, os.DirFS(dir))
+}
+
+// StaticFS serves files from fsys under URL prefix.
+func (a *App) StaticFS(prefix string, fsys fs.FS) {
+	cleanPrefix := normalizePrefix(prefix)
+	if cleanPrefix == "" {
+		a.mux.Handle("GET /", http.FileServerFS(fsys))
+		return
+	}
+	a.mux.Handle("GET "+cleanPrefix+"/", http.StripPrefix(cleanPrefix, http.FileServerFS(fsys)))
+}
+
 // Handle registers a route pattern (e.g. "GET /health" or "/health").
 func (a *App) Handle(pattern string, h Handler, mw ...Middleware) {
 	a.register("", pattern, h, mw)
@@ -146,6 +223,13 @@ func (a *App) Handle(pattern string, h Handler, mw ...Middleware) {
 
 // ServeHTTP dispatches the request through registered routes.
 func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if a.corsEnabled {
+		applyCORSHeaders(w, r, a.corsOrigins)
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+	}
 	a.mux.ServeHTTP(w, r)
 }
 
@@ -300,6 +384,10 @@ func (g *Group) Patch(pattern string, h Handler, mw ...Middleware) {
 
 func (g *Group) Delete(pattern string, h Handler, mw ...Middleware) {
 	g.app.register("DELETE", joinPrefix(g.prefix, pattern), h, g.combinedMW(mw))
+}
+
+func (g *Group) Options(pattern string, h Handler, mw ...Middleware) {
+	g.app.register("OPTIONS", joinPrefix(g.prefix, pattern), h, g.combinedMW(mw))
 }
 
 func (g *Group) Handle(pattern string, h Handler, mw ...Middleware) {
@@ -460,6 +548,93 @@ func (c *Context) NotFound(msg string) error {
 // Error returns an *HTTPError with the given HTTP status code and message.
 func (c *Context) Error(status int, msg string) error {
 	return Err(status, msg)
+}
+
+// Redirect writes an HTTP redirect response (defaulting to 302 Found).
+func (c *Context) Redirect(targetURL string, status ...int) error {
+	code := http.StatusFound
+	if len(status) > 0 && status[0] > 0 {
+		code = status[0]
+	}
+	http.Redirect(c.Writer, c.Request, targetURL, code)
+	return nil
+}
+
+// FormValue returns the named URL query or form parameter value.
+func (c *Context) FormValue(name string) string {
+	return c.Request.FormValue(name)
+}
+
+// SSE streams Server-Sent Events to the client until stream returns.
+func (c *Context) SSE(stream func(send func(event string, data any) error) error) error {
+	c.Writer.Header().Set("Content-Type", "text/event-stream")
+	c.Writer.Header().Set("Cache-Control", "no-cache")
+	c.Writer.Header().Set("Connection", "keep-alive")
+	c.Writer.WriteHeader(http.StatusOK)
+
+	rc := http.NewResponseController(c.Writer)
+	_ = rc.Flush()
+
+	send := func(event string, data any) error {
+		if err := c.Request.Context().Err(); err != nil {
+			return err
+		}
+		var b strings.Builder
+		if event != "" {
+			clean := strings.ReplaceAll(strings.ReplaceAll(event, "\r", ""), "\n", " ")
+			b.WriteString("event: ")
+			b.WriteString(clean)
+			b.WriteByte('\n')
+		}
+		switch v := data.(type) {
+		case string:
+			for _, line := range strings.Split(v, "\n") {
+				b.WriteString("data: ")
+				b.WriteString(line)
+				b.WriteByte('\n')
+			}
+		default:
+			raw, err := json.Marshal(v)
+			if err != nil {
+				return err
+			}
+			b.WriteString("data: ")
+			b.Write(raw)
+			b.WriteByte('\n')
+		}
+		b.WriteByte('\n')
+		if _, err := io.WriteString(c.Writer, b.String()); err != nil {
+			return err
+		}
+		if err := rc.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			return err
+		}
+		return nil
+	}
+	return stream(send)
+}
+
+func applyCORSHeaders(w http.ResponseWriter, r *http.Request, origins []string) {
+	allowOrigin := "*"
+	if len(origins) > 0 {
+		reqOrigin := r.Header.Get("Origin")
+		allowOrigin = ""
+		for _, o := range origins {
+			if o == "*" || (reqOrigin != "" && o == reqOrigin) {
+				allowOrigin = o
+				break
+			}
+		}
+		if allowOrigin != "" && allowOrigin != "*" {
+			w.Header().Add("Vary", "Origin")
+		}
+	}
+	if allowOrigin == "" {
+		return
+	}
+	w.Header().Set("Access-Control-Allow-Origin", allowOrigin)
+	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
 }
 
 type statusWriter struct {

@@ -324,6 +324,23 @@ func forEachLetDeclBinding(n *gotreesitter.Node, lang *gotreesitter.Language, sr
 				}
 			}
 		}
+	case "guard_let_statement":
+		pattern := n.ChildByFieldName("pattern", lang)
+		if pattern == nil {
+			return
+		}
+		switch pattern.Type(lang) {
+		case "identifier":
+			visit(pattern, text(pattern), isMut)
+		case "if_let_variant":
+			for i := 0; i < int(pattern.ChildCount()); i++ {
+				if pattern.FieldNameForChild(i, lang) == "binding" {
+					if c := pattern.Child(i); c != nil {
+						visit(c, text(c), isMut)
+					}
+				}
+			}
+		}
 	case "let_slice_declaration":
 		valNode := n.ChildByFieldName("value", lang)
 		for i := 0; i < int(n.NamedChildCount()); i++ {

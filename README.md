@@ -246,17 +246,22 @@ fn main {
 }
 ```
 
-Single-expression `=>` bodies infer their return type automatically. Inside `impl` blocks, methods support `self`, `mut self` (pointer receiver), and `Self` as the receiver type alias. Calling lambdas with inferred contextual signatures (such as `http.HandlerFunc(fn(w, r) { ... })` or `app.Get("/health", fn(c) => ...)`) infer parameter and return types automatically, and lambdas returning `error` or `Result[T]` support `?`.
+Single-expression `=>` bodies infer their return type automatically, and typed `fn` blocks ending in a value expression return it implicitly (with `None()` and `Err(e)` inferring their enclosing `Option[T]`/`Result[T]` type argument). Inside `impl` blocks, methods support `self`, `mut self` (pointer receiver), and `Self` as the receiver type alias. Calling lambdas with inferred contextual signatures (such as `http.HandlerFunc(fn(w, r) { ... })` or `app.Get("/health", fn(c) => ...)`) infer parameter and return types automatically, and lambdas returning `error` or `Result[T]` support `?`.
 
 ### Single-file HTTP servers (`web`)
 
-The zero-dependency auto-imported `web` micro-package (`m31labs.dev/ferrous-wheel/web`) wraps Go's `net/http` `ServeMux` with typed context helpers, route groups/middleware, JSON binding, automatic `HTTPError` JSON responses, panic recovery, `log/slog` request logging, and graceful `SIGINT`/`SIGTERM` shutdown. Standalone `.fw` scripts work completely offline outside any Go module (see [examples/webserver.fw](examples/webserver.fw)):
+The zero-dependency auto-imported `web` micro-package (`m31labs.dev/ferrous-wheel/web`) wraps Go's `net/http` `ServeMux` with typed context helpers, route groups, built-in middleware (`WithCORS`/`CORS`, `BearerAuth`, `Timeout`, `Static`/`StaticFS`), SSE streaming (`c.SSE`), redirects (`c.Redirect`), JSON binding (`web.Bind[T]`), automatic `HTTPError` JSON responses, panic recovery, `log/slog` request logging, and graceful `SIGINT`/`SIGTERM` shutdown. Standalone `.fw` scripts work completely offline outside any Go module (see [examples/webserver.fw](examples/webserver.fw)):
 
 ```fw
 struct CreateTask { Title: string `json:"title"` }
 
-let app = web.New()
+let app = web.New(web.WithCORS())
 app.Get("/health", fn(c) => c.JSON(map{"ok": true}))
+app.Get("/tasks/{id}", fn(c) {
+    let id = c.ParamInt("id")?
+    guard let Some(t) = store.get(id) else return c.NotFound(f"task {id} not found")
+    c.JSON(t)
+})
 app.Post("/tasks", fn(c) {
     let req = web.Bind[CreateTask](c)?
     c.Created(store.add(req.Title))
@@ -375,7 +380,7 @@ func findUser(id int) Result[User] {
 
 func findNickname(id int) Option[string] {
     if id <= 0 {
-        return None[string]()
+        return None()                       // T inferred from Option[string] return type
     }
     return Some("alice")                     // T inferred from the value
 }
@@ -383,11 +388,14 @@ func findNickname(id int) Option[string] {
 func main() {
     let result = findUser(1)
     let user = result.UnwrapOr(User{Name: "default"})
+    let nick = findNickname(1).OkOr(errors.New("no nick"))
+    let lazy = nick.UnwrapOrElse(func(err error) string { return err.Error() })
     let mapped = result.Map(func(u User) User { u.Name = strings.ToUpper(u.Name); return u })
+    _, _, _, _ = user, nick, lazy, mapped
 }
 ```
 
-Built-in `Result` and `Option` helpers are injected only when that helper family is actually used. Ferrous Wheel also avoids colliding with user-defined `Result`, `Option`, `Ok`, `Err`, `Some`, or `None` declarations.
+Built-in `Result` (`Ok`, `Err`, `UnwrapOr`, `UnwrapOrElse`, `Map`, `AndThen`) and `Option` (`Some`, `None`, `UnwrapOr`, `UnwrapOrElse`, `Map`, `Filter`, `OkOr`) helpers are injected only when referenced. Ferrous Wheel also avoids colliding with user-defined `Result`, `Option`, `Ok`, `Err`, `Some`, or `None` declarations.
 
 ---
 
@@ -430,6 +438,14 @@ if let Ok(cfg) = loadConfig(path) {
 if let Blue(n) = color {
     fmt.Println(n)
 }
+```
+
+`guard let` extends `guard ... else ...` to unwrap `Option[T]`, `Result[T]`, enum variants, map comma-ok lookups (`m[k]`), or nilable pointers directly into the enclosing scope:
+
+```fw
+guard let Some(task) = store.get(id) else return c.NotFound("missing")
+guard let val = scores["alpha"] else return c.BadRequest("missing score")
+guard let mut cfg = loadConfig() else return errors.New("no config")
 ```
 
 ---

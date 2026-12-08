@@ -438,7 +438,11 @@ func builtinWebImportScope() ImportScope {
 	errType := Primitive("error")
 	strType := Primitive("string")
 	intType := Primitive("int")
+	boolType := Primitive("bool")
 	anyType := Primitive("any")
+
+	sseSendType := &FuncType{Params: []Type{strType, anyType}, Results: []Type{errType}}
+	sseStreamType := &FuncType{Params: []Type{sseSendType}, Results: []Type{errType}}
 
 	ctxType := &NamedType{Pkg: "web", Name: "Context"}
 	ctxPtr := &PointerType{Elem: ctxType}
@@ -457,12 +461,15 @@ func builtinWebImportScope() ImportScope {
 		"QueryInt":   {Params: []Type{strType, intType}, Results: []Type{intType, errType}},
 		"Header":     {Params: []Type{strType}, Results: []Type{strType}},
 		"SetHeader":  {Params: []Type{strType, strType}},
+		"FormValue":  {Params: []Type{strType}, Results: []Type{strType}},
 		"Bind":       {Params: []Type{anyType}, Results: []Type{errType}},
 		"JSON":       {Params: []Type{anyType, &SliceType{Elem: intType}}, Results: []Type{errType}},
 		"Created":    {Params: []Type{anyType}, Results: []Type{errType}},
 		"NoContent":  {Results: []Type{errType}},
 		"Text":       {Params: []Type{strType, &SliceType{Elem: intType}}, Results: []Type{errType}},
 		"HTML":       {Params: []Type{strType, &SliceType{Elem: intType}}, Results: []Type{errType}},
+		"Redirect":   {Params: []Type{strType, &SliceType{Elem: intType}}, Results: []Type{errType}},
+		"SSE":        {Params: []Type{sseStreamType}, Results: []Type{errType}},
 		"BadRequest": {Params: []Type{strType}, Results: []Type{errType}},
 		"NotFound":   {Params: []Type{strType}, Results: []Type{errType}},
 		"Error":      {Params: []Type{intType, strType}, Results: []Type{errType}},
@@ -500,27 +507,31 @@ func builtinWebImportScope() ImportScope {
 	routeMethod := &FuncType{Params: []Type{strType, handlerType, &SliceType{Elem: mwType}}}
 	useMethod := &FuncType{Params: []Type{&SliceType{Elem: mwType}}}
 	groupType.Methods = map[string]*FuncType{
-		"Use":    useMethod,
-		"Group":  {Params: []Type{strType, &SliceType{Elem: mwType}}, Results: []Type{groupPtr}},
-		"Get":    routeMethod,
-		"Post":   routeMethod,
-		"Put":    routeMethod,
-		"Patch":  routeMethod,
-		"Delete": routeMethod,
-		"Handle": routeMethod,
+		"Use":     useMethod,
+		"Group":   {Params: []Type{strType, &SliceType{Elem: mwType}}, Results: []Type{groupPtr}},
+		"Get":     routeMethod,
+		"Post":    routeMethod,
+		"Put":     routeMethod,
+		"Patch":   routeMethod,
+		"Delete":  routeMethod,
+		"Options": routeMethod,
+		"Handle":  routeMethod,
 	}
 
 	appType := &NamedType{Pkg: "web", Name: "App"}
 	appPtr := &PointerType{Elem: appType}
 	appType.Methods = map[string]*FuncType{
-		"Use":    useMethod,
-		"Group":  {Params: []Type{strType, &SliceType{Elem: mwType}}, Results: []Type{groupPtr}},
-		"Get":    routeMethod,
-		"Post":   routeMethod,
-		"Put":    routeMethod,
-		"Patch":  routeMethod,
-		"Delete": routeMethod,
-		"Handle": routeMethod,
+		"Use":      useMethod,
+		"Group":    {Params: []Type{strType, &SliceType{Elem: mwType}}, Results: []Type{groupPtr}},
+		"Get":      routeMethod,
+		"Post":     routeMethod,
+		"Put":      routeMethod,
+		"Patch":    routeMethod,
+		"Delete":   routeMethod,
+		"Options":  routeMethod,
+		"Static":   {Params: []Type{strType, strType}},
+		"StaticFS": {Params: []Type{strType, &NamedType{Pkg: "fs", Name: "FS"}}},
+		"Handle":   routeMethod,
 		"ServeHTTP": {Params: []Type{
 			&NamedType{Pkg: "http", Name: "ResponseWriter"},
 			&PointerType{Elem: &NamedType{Pkg: "http", Name: "Request"}},
@@ -535,6 +546,10 @@ func builtinWebImportScope() ImportScope {
 			"Err":             {Params: []Type{intType, strType}, Results: []Type{&PointerType{Elem: httpErrType}}},
 			"WithoutLogging":  {Results: []Type{optType}},
 			"WithoutRecovery": {Results: []Type{optType}},
+			"WithCORS":        {Params: []Type{&SliceType{Elem: strType}}, Results: []Type{optType}},
+			"CORS":            {Params: []Type{&SliceType{Elem: strType}}, Results: []Type{mwType}},
+			"Timeout":         {Params: []Type{&NamedType{Pkg: "time", Name: "Duration"}}, Results: []Type{mwType}},
+			"BearerAuth":      {Params: []Type{&FuncType{Params: []Type{strType}, Results: []Type{boolType}}}, Results: []Type{mwType}},
 		},
 		Types: map[string]Type{
 			"App":        appType,

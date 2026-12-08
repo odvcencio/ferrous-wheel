@@ -1430,6 +1430,8 @@ func (t *fwTranspiler) emit(n *gotreesitter.Node) string {
 		return t.emitFString(n)
 	case "guard_statement":
 		return t.emitGuard(n)
+	case "guard_let_statement":
+		return t.emitGuardLet(n)
 	case "defer_error":
 		return t.emitDeferError(n)
 	case "impl_block":
@@ -1853,6 +1855,17 @@ func (t *fwTranspiler) emitIfExpression(n *gotreesitter.Node) string {
 				}
 				returnType = unified.String()
 			}
+		}
+	}
+	if returnType == "interface{}" && t.expectedType != nil {
+		exp := t.expectedType
+		if u, ok := exp.(*UntypedConstType); ok {
+			exp = u.Default()
+		}
+		if nt := t.normalizeBindingType(exp); nt != nil {
+			returnType = nt.String()
+		} else {
+			returnType = exp.String()
 		}
 	}
 
@@ -2459,37 +2472,8 @@ func (t *fwTranspiler) emitLambda(n *gotreesitter.Node) string {
 			}
 
 			if len(retTypes) == 1 && !blockEndsWithReturn(body, t.lang) {
-				lastExpr := t.blockLastExpr(body)
-				canReturnTail := lastExpr != nil && !t.isVoidCallExpr(lastExpr) &&
-					(t.nodeType(lastExpr) != "if_statement" || t.childByField(lastExpr, "alternative") != nil)
-				if canReturnTail {
-					var prefixBuf strings.Builder
-					var stmtList *gotreesitter.Node
-					for i := 0; i < int(body.NamedChildCount()); i++ {
-						if c := body.NamedChild(i); c != nil && t.nodeType(c) == "statement_list" {
-							stmtList = c
-							break
-						}
-					}
-					t.expectedType = nil
-					if stmtList != nil {
-						lastIdx := int(stmtList.NamedChildCount()) - 1
-						for lastIdx >= 0 && t.nodeType(stmtList.NamedChild(lastIdx)) == "comment" {
-							lastIdx--
-						}
-						for i := 0; i < lastIdx; i++ {
-							c := stmtList.NamedChild(i)
-							stmtOut := t.withStatementHoist(func() string {
-								return t.emit(c)
-							})
-							if strings.TrimSpace(stmtOut) != "" {
-								prefixBuf.WriteString(indentLines(stmtOut, "\t") + "\n")
-							}
-						}
-					}
-					t.expectedType = expectedRet0
-					tailVal := t.emitExprValue(lastExpr)
-					return "{\n" + prefixBuf.String() + fmt.Sprintf("\treturn %s\n}", tailVal)
+				if out, ok := t.emitBlockWithTailReturn(body, expectedRet0); ok {
+					return out
 				}
 				t.expectedType = nil
 				blockOut := t.emitBlock(body)

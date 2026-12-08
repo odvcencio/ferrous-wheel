@@ -258,3 +258,173 @@ fmt.Println(f"{w1.Code}|{strings.TrimSpace(w1.Body.String())}|{w2.Code}|{strings
 		t.Fatalf("got %q, want %q", strings.TrimSpace(string(out)), want)
 	}
 }
+
+func TestGuardLetErgonomics(t *testing.T) {
+	fw := `enum Color { Red, Blue(int) }
+
+struct Boxed { val: int }
+
+fn findOpt(ok: bool) -> Option[string] {
+	if ok { return Some("hit") }
+	None()
+}
+
+fn checkRes(n: int) -> Result[int] {
+	if n > 0 { return Ok(n * 3) }
+	Err(errors.New("neg"))
+}
+
+fn findPtr(ok: bool) -> *Boxed {
+	if ok { return &Boxed{val: 10} }
+	nil
+}
+
+fn useOpt(ok: bool) -> string {
+	guard let Some(v) = findOpt(ok) else return "opt-miss"
+	f"opt:{v}"
+}
+
+fn useRes(n: int) -> string {
+	guard let Ok(v) = checkRes(n) else {
+		return "res-err"
+	}
+	f"res:{v}"
+}
+
+fn useErr(n: int) -> string {
+	guard let Err(e) = checkRes(n) else return "not-err"
+	f"err:{e.Error()}"
+}
+
+fn useEnum(c: Color) -> string {
+	guard let Blue(n) = c else return "not-blue"
+	f"blue:{n}"
+}
+
+fn usePtr(ok: bool) -> int {
+	guard let mut p = findPtr(ok) else return -1
+	p.val += 5
+	p.val
+}
+
+fn useMap(m: map[string]int, k: string) -> int {
+	guard let v = m[k] else return -9
+	v * 2
+}
+
+let scores = map{"alpha": 7}
+fmt.Println(f"{useOpt(true)}|{useOpt(false)}|{useRes(4)}|{useRes(-1)}|{useErr(-1)}|{useEnum(Blue(9))}|{useEnum(Red())}|{usePtr(true)}|{usePtr(false)}|{useMap(scores, "alpha")}|{useMap(scores, "beta")}")
+`
+	stdout, _ := compileAndRunFW(t, fw)
+	want := "opt:hit|opt-miss|res:12|res-err|err:neg|blue:9|not-blue|15|-1|14|-9"
+	if strings.TrimSpace(stdout) != want {
+		t.Fatalf("got %q, want %q", strings.TrimSpace(stdout), want)
+	}
+
+	_, err := Transpile([]byte(`package main
+fn bad() {
+	guard let Some(v) = Some(1) else return
+	v = 2
+	_ = v
+}
+`))
+	if err == nil || !strings.Contains(err.Error(), "immutable") {
+		t.Fatalf("expected immutability error on non-mut guard let binding, got: %v", err)
+	}
+}
+
+func TestFnImplicitReturnAndContextualNoneErrAndWebBatteries(t *testing.T) {
+	fw := `fn getTask(id: int) -> Option[string] {
+	if id == 1 { return Some("task-1") }
+	None()
+}
+
+fn divide(a: int, b: int) -> Result[int] {
+	if b == 0 {
+		Err(errors.New("zero"))
+	} else {
+		Ok(a / b)
+	}
+}
+
+let app = web.New(web.WithoutLogging(), web.WithCORS())
+
+let api = app.Group("/api", web.BearerAuth(fn(tok) => tok == "secret"))
+api.Get("/tasks/{id}", fn(c) {
+	let id = c.ParamInt("id")?
+	let name = getTask(id).OkOr(web.Err(http.StatusNotFound, "missing"))?
+	c.JSON(map{"id": id, "name": name})
+})
+
+app.Get("/events", fn(c) {
+	c.SSE(fn(send) {
+		send("ping", "ok")?
+		send("done", map{"n": 1})
+	})
+})
+
+let r1 = httptest.NewRequest(http.MethodGet, "/api/tasks/1", nil)
+r1.Header.Set("Authorization", "Bearer secret")
+let w1 = httptest.NewRecorder()
+app.ServeHTTP(w1, r1)
+
+let r2 = httptest.NewRequest(http.MethodGet, "/api/tasks/9", nil)
+r2.Header.Set("Authorization", "Bearer secret")
+let w2 = httptest.NewRecorder()
+app.ServeHTTP(w2, r2)
+
+let r3 = httptest.NewRequest(http.MethodGet, "/api/tasks/1", nil)
+let w3 = httptest.NewRecorder()
+app.ServeHTTP(w3, r3)
+
+let r4 = httptest.NewRequest(http.MethodGet, "/events", nil)
+let w4 = httptest.NewRecorder()
+app.ServeHTTP(w4, r4)
+
+let fallbackVal = getTask(99).UnwrapOrElse(fn() => "lazy-default")
+let errFallback = divide(10, 0).UnwrapOrElse(fn(e) => -len(e.Error()))
+let divOk = divide(12, 3).UnwrapOr(0)
+
+fmt.Println(f"{w1.Code}:{strings.TrimSpace(w1.Body.String())}|{w2.Code}|{w3.Code}|{w4.Code}:{strings.TrimSpace(w4.Body.String())}|{fallbackVal}|{errFallback}|{divOk}")
+`
+	src := `import (
+	"net/http"
+	"net/http/httptest"
+)
+
+` + fw
+	goCode, err := Transpile([]byte(src))
+	if err != nil {
+		t.Fatalf("Transpile failed: %v", err)
+	}
+	if !strings.Contains(goCode, "None[string]()") || !strings.Contains(goCode, "Err[int](") {
+		t.Fatalf("expected inferred None[string]() and Err[int](...):\n%s", goCode)
+	}
+	repoDir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	goMod := "module fwtest\n\ngo 1.25.0\n\nrequire m31labs.dev/ferrous-wheel v0.0.0\nreplace m31labs.dev/ferrous-wheel => " + repoDir + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(goMod), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(goCode), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(dir, "prog")
+	buildCmd := exec.Command("go", "build", "-buildvcs=false", "-o", bin, ".")
+	buildCmd.Dir = dir
+	buildCmd.Env = append(os.Environ(), "GOWORK=off")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("go build failed: %v\n%s\nGenerated Go:\n%s", err, out, goCode)
+	}
+	out, err := exec.Command(bin).CombinedOutput()
+	if err != nil {
+		t.Fatalf("run failed: %v\n%s", err, out)
+	}
+	want := `200:{"id":1,"name":"task-1"}|404|401|200:event: ping` + "\n" + `data: ok` + "\n\n" + `event: done` + "\n" + `data: {"n":1}|lazy-default|-4|4`
+	if strings.TrimSpace(string(out)) != want {
+		t.Fatalf("got %q, want %q", strings.TrimSpace(string(out)), want)
+	}
+}

@@ -182,6 +182,14 @@
     ],
     [
       "_statement",
+      "guard_let_statement"
+    ],
+    [
+      "guard_statement",
+      "guard_let_statement"
+    ],
+    [
+      "_statement",
       "defer_error"
     ],
     [
@@ -1054,6 +1062,10 @@
         },
         {
           "name": "guard_statement",
+          "type": "SYMBOL"
+        },
+        {
+          "name": "guard_let_statement",
           "type": "SYMBOL"
         },
         {
@@ -5550,6 +5562,90 @@
           "named": true,
           "type": "ALIAS",
           "value": "label_name"
+        }
+      ],
+      "type": "SEQ"
+    },
+    "guard_let_statement": {
+      "members": [
+        {
+          "type": "STRING",
+          "value": "guard"
+        },
+        {
+          "type": "STRING",
+          "value": "let"
+        },
+        {
+          "members": [
+            {
+              "content": {
+                "content": {
+                  "type": "STRING",
+                  "value": "mut"
+                },
+                "named": true,
+                "type": "ALIAS",
+                "value": "\"mut\""
+              },
+              "name": "mutable",
+              "type": "FIELD"
+            },
+            {
+              "type": "BLANK"
+            }
+          ],
+          "type": "CHOICE"
+        },
+        {
+          "content": {
+            "members": [
+              {
+                "name": "if_let_variant",
+                "type": "SYMBOL"
+              },
+              {
+                "name": "identifier",
+                "type": "SYMBOL"
+              }
+            ],
+            "type": "CHOICE"
+          },
+          "name": "pattern",
+          "type": "FIELD"
+        },
+        {
+          "type": "STRING",
+          "value": "="
+        },
+        {
+          "content": {
+            "name": "_expression",
+            "type": "SYMBOL"
+          },
+          "name": "value",
+          "type": "FIELD"
+        },
+        {
+          "type": "STRING",
+          "value": "else"
+        },
+        {
+          "content": {
+            "members": [
+              {
+                "name": "block",
+                "type": "SYMBOL"
+              },
+              {
+                "name": "_statement",
+                "type": "SYMBOL"
+              }
+            ],
+            "type": "CHOICE"
+          },
+          "name": "body",
+          "type": "FIELD"
         }
       ],
       "type": "SEQ"

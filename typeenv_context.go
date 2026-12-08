@@ -49,6 +49,9 @@ func resolveAtNode(env *TypeEnv, node, target *gotreesitter.Node, lang *gotreesi
 		registerParameterList(env, node.ChildByFieldName("receiver", lang), lang, src)
 		registerParameterList(env, node.ChildByFieldName("parameters", lang), lang, src)
 		registerParameterList(env, namedResultList(node.ChildByFieldName("result", lang), lang), lang, src)
+		if node.Type(lang) == "lambda_expression" {
+			registerLambdaParams(env, node, lang, src)
+		}
 		for i := 0; i < int(node.NamedChildCount()); i++ {
 			found, typ, err := resolveAtNode(env, node.NamedChild(i), target, lang, src)
 			if found || err != nil {
@@ -292,6 +295,79 @@ func registerSequentialBindings(env *TypeEnv, node *gotreesitter.Node, lang *got
 			}
 		}
 		registerExpressionBindings(env, names, right, lang, src)
+	case "guard_let_statement":
+		isMut := node.ChildByFieldName("mutable", lang) != nil
+		pattern := node.ChildByFieldName("pattern", lang)
+		value := node.ChildByFieldName("value", lang)
+		if pattern == nil || value == nil {
+			return
+		}
+		valType := resolveValueType(env, value, lang, src)
+		if pattern.Type(lang) == "if_let_variant" {
+			variantNode := pattern.ChildByFieldName("variant", lang)
+			if variantNode == nil {
+				return
+			}
+			variantName := nodeText(src, variantNode)
+			var bindings []string
+			for i := 0; i < int(pattern.ChildCount()); i++ {
+				if pattern.FieldNameForChild(i, lang) == "binding" {
+					if c := pattern.Child(i); c != nil {
+						bindings = append(bindings, nodeText(src, c))
+					}
+				}
+			}
+			var bindTypes []Type
+			switch variantName {
+			case "Some":
+				if inner, ok := isOptionType(valType); ok && inner != nil {
+					bindTypes = []Type{inner}
+				}
+			case "Ok":
+				if inner, ok := isResultType(valType); ok && inner != nil {
+					bindTypes = []Type{inner}
+				}
+			case "Err":
+				bindTypes = []Type{Primitive("error")}
+			default:
+				enumType := env.resolveEnumForType(valType)
+				if enumType == nil {
+					for _, e := range env.Enums() {
+						if _, ok := e.Variants[variantName]; ok {
+							enumType = e
+							break
+						}
+					}
+				}
+				if enumType != nil {
+					bindTypes = enumType.Variants[variantName]
+				}
+			}
+			for idx, bn := range bindings {
+				if bn == "" || bn == "_" {
+					continue
+				}
+				var bt Type
+				if idx < len(bindTypes) {
+					bt = bindTypes[idx]
+				}
+				registerBinding(env, bn, bt)
+				env.scope.mutable[bn] = isMut
+			}
+			return
+		}
+		name := nodeText(src, pattern)
+		if name == "" || name == "_" {
+			return
+		}
+		bindType := valType
+		if tup, ok := valType.(*TupleType); ok && len(tup.Elems) == 2 && isBoolType(tup.Elems[1]) {
+			bindType = tup.Elems[0]
+		} else if inner, ok := isOptionType(valType); ok && inner != nil {
+			bindType = inner
+		}
+		registerBinding(env, name, bindType)
+		env.scope.mutable[name] = isMut
 	case "var_declaration":
 		registerVarDeclBindings(env, node, SymVar, lang, src)
 	case "const_declaration":
@@ -517,6 +593,43 @@ func namedResultList(result *gotreesitter.Node, lang *gotreesitter.Language) *go
 		return nil
 	}
 	return result
+}
+
+func registerLambdaParams(env *TypeEnv, lambdaNode *gotreesitter.Node, lang *gotreesitter.Language, src []byte) {
+	if env == nil || lambdaNode == nil {
+		return
+	}
+	params := lambdaNode.ChildByFieldName("params", lang)
+	if params == nil {
+		return
+	}
+	var ctxFT *FuncType
+	ctxResolved := false
+	argIdx := 0
+	for i := 0; i < int(params.NamedChildCount()); i++ {
+		c := params.NamedChild(i)
+		if c == nil {
+			continue
+		}
+		switch c.Type(lang) {
+		case "lambda_typed_param":
+			nameNode := c.ChildByFieldName("name", lang)
+			typeNode := c.ChildByFieldName("type", lang)
+			if nameNode != nil && typeNode != nil {
+				registerBinding(env, nodeText(src, nameNode), resolveTypeExprNormalized(typeNode, env, lang, src))
+			}
+			argIdx++
+		case "identifier":
+			if !ctxResolved {
+				ctxFT = resolveContextualLambdaFuncType(env, nil, lambdaNode, lang, src)
+				ctxResolved = true
+			}
+			if ctxFT != nil && argIdx < len(ctxFT.Params) && ctxFT.Params[argIdx] != nil {
+				registerBinding(env, nodeText(src, c), ctxFT.Params[argIdx])
+			}
+			argIdx++
+		}
+	}
 }
 
 func registerBinding(env *TypeEnv, name string, typ Type) {

@@ -133,6 +133,12 @@
 (guard_statement "guard" @keyword)
 (guard_statement "else" @keyword)
 
+(guard_let_statement "guard" @keyword)
+(guard_let_statement "let" @keyword)
+(guard_let_statement "mut" @keyword)
+(guard_let_statement pattern: (identifier) @variable.definition)
+(guard_let_statement "else" @keyword)
+
 (unless_statement "unless" @keyword)
 (until_statement "until" @keyword)
 

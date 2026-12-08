@@ -8,6 +8,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/fstest"
+	"time"
 )
 
 func TestAppRoutingAndResponses(t *testing.T) {
@@ -132,5 +134,95 @@ func TestAppRoutingAndResponses(t *testing.T) {
 		if !strings.Contains(rec.Body.String(), "internal server error") {
 			t.Fatalf("GET %s body = %q", path, rec.Body.String())
 		}
+	}
+}
+
+func TestAppCORSAuthTimeoutStaticRedirectSSE(t *testing.T) {
+	app := New(WithoutLogging(), WithCORS())
+
+	app.Use(Timeout(2 * time.Second))
+
+	app.Post("/items", func(c *Context) error {
+		return c.Created(map[string]bool{"created": true})
+	})
+
+	protected := app.Group("/admin", BearerAuth(func(tok string) bool {
+		return tok == "secret-token"
+	}))
+	protected.Get("/status", func(c *Context) error {
+		_, hasDeadline := c.Context().Deadline()
+		return c.JSON(map[string]bool{"ok": true, "deadline": hasDeadline})
+	})
+
+	app.Get("/old", func(c *Context) error {
+		return c.Redirect("/new")
+	})
+
+	app.Get("/events", func(c *Context) error {
+		return c.SSE(func(send func(event string, data any) error) error {
+			if err := send("ping", "hello"); err != nil {
+				return err
+			}
+			return send("update", map[string]int{"count": 3})
+		})
+	})
+
+	app.StaticFS("/assets", fstest.MapFS{
+		"app.txt": &fstest.MapFile{Data: []byte("asset-ok")},
+	})
+
+	// 1. CORS preflight on POST-only route
+	req := httptest.NewRequest(http.MethodOptions, "/items", nil)
+	rec := httptest.NewRecorder()
+	app.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("OPTIONS /items status = %d, want 204", rec.Code)
+	}
+	if rec.Header().Get("Access-Control-Allow-Origin") != "*" {
+		t.Fatalf("missing CORS allow-origin header: %v", rec.Header())
+	}
+
+	// 2. BearerAuth 401 & 200 (with Timeout deadline)
+	req = httptest.NewRequest(http.MethodGet, "/admin/status", nil)
+	rec = httptest.NewRecorder()
+	app.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated status = %d, want 401", rec.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/admin/status", nil)
+	req.Header.Set("Authorization", "Bearer secret-token")
+	rec = httptest.NewRecorder()
+	app.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"deadline":true`) {
+		t.Fatalf("authenticated status = %d, body = %q", rec.Code, rec.Body.String())
+	}
+
+	// 3. Redirect
+	req = httptest.NewRequest(http.MethodGet, "/old", nil)
+	rec = httptest.NewRecorder()
+	app.ServeHTTP(rec, req)
+	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/new" {
+		t.Fatalf("redirect status = %d location = %q", rec.Code, rec.Header().Get("Location"))
+	}
+
+	// 4. StaticFS
+	req = httptest.NewRequest(http.MethodGet, "/assets/app.txt", nil)
+	rec = httptest.NewRecorder()
+	app.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Body.String() != "asset-ok" {
+		t.Fatalf("static status = %d body = %q", rec.Code, rec.Body.String())
+	}
+
+	// 5. SSE
+	req = httptest.NewRequest(http.MethodGet, "/events", nil)
+	rec = httptest.NewRecorder()
+	app.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.HasPrefix(rec.Header().Get("Content-Type"), "text/event-stream") {
+		t.Fatalf("sse status = %d ct = %q", rec.Code, rec.Header().Get("Content-Type"))
+	}
+	wantSSE := "event: ping\ndata: hello\n\nevent: update\ndata: {\"count\":3}\n\n"
+	if rec.Body.String() != wantSSE {
+		t.Fatalf("sse body = %q, want %q", rec.Body.String(), wantSSE)
 	}
 }
