@@ -773,17 +773,41 @@ func fwCmdPointerType() Type {
 	return &PointerType{Elem: &NamedType{Name: "_fwCmd"}}
 }
 
-func resolveFWCmdMethod(objType Type, methodName string) (Type, bool) {
-	ptr, ok := objType.(*PointerType)
+func isFWCmdType(typ Type) bool {
+	ptr, ok := typ.(*PointerType)
 	if !ok {
-		return nil, false
+		return false
 	}
 	named, ok := ptr.Elem.(*NamedType)
-	if !ok || named.Pkg != "" || named.Name != "_fwCmd" {
+	return ok && named.Pkg == "" && named.Name == "_fwCmd"
+}
+
+func isNilableType(typ Type) bool {
+	if typ == nil {
+		return false
+	}
+	switch t := typ.(type) {
+	case *PointerType, *SliceType, *MapType, *ChanType, *FuncType, *InterfaceType:
+		return true
+	case *NamedType:
+		return isNilableType(t.Underlying)
+	case Primitive:
+		switch string(t) {
+		case "any", "interface{}", "error":
+			return true
+		}
+	}
+	return false
+}
+
+func resolveFWCmdMethod(objType Type, methodName string) (Type, bool) {
+	if !isFWCmdType(objType) {
 		return nil, false
 	}
 	cmdPtr := fwCmdPointerType()
 	switch methodName {
+	case "Pipe":
+		return &FuncType{Params: []Type{cmdPtr}, Results: []Type{cmdPtr}}, true
 	case "Cwd", "Dir":
 		return &FuncType{Params: []Type{Primitive("string")}, Results: []Type{cmdPtr}}, true
 	case "Env":
@@ -1044,13 +1068,15 @@ func (t *fwTranspiler) emitIfLetVariant(n, pattern, value *gotreesitter.Node) st
 }
 
 // emitGuardLet lowers:
-//   - guard let Some(v) = opt else ... / Ok(v) / Err(e) / EnumVariant(a, b)
-//   - guard let x = m[k] else ...      (map comma-ok or 2-tuple (T, bool))
-//   - guard let x = opt else ...       (Option[T] unwrap)
-//   - guard let x = ptr else ...       (pointer / nilable nil-check)
+//   - guard let Some(v) = opt [where cond] else ... / Ok(v) / Err(e) / EnumVariant(a, b)
+//   - guard let x = m[k] [where cond] else ...      (map comma-ok or 2-tuple (T, bool))
+//   - guard let x = opt [where cond] else ...       (Option[T] unwrap)
+//   - guard let x = ptr [where cond] else ...       (pointer / nilable nil-check)
+//   - guard let x = expr where cond else ...        (bind + predicate guard)
 func (t *fwTranspiler) emitGuardLet(n *gotreesitter.Node) string {
 	pattern := t.childByField(n, "pattern")
 	value := t.childByField(n, "value")
+	whereNode := t.childByField(n, "where")
 	body := t.childByField(n, "body")
 	if pattern == nil || value == nil || body == nil {
 		return t.text(n)
@@ -1064,6 +1090,13 @@ func (t *fwTranspiler) emitGuardLet(n *gotreesitter.Node) string {
 
 	valExpr := t.emit(value)
 	valType := t.resolvedType(value)
+
+	appendWhereCheck := func(b *strings.Builder) {
+		if whereNode == nil {
+			return
+		}
+		fmt.Fprintf(b, "\nif !(%s) %s", t.emit(whereNode), elseBody)
+	}
 
 	if t.nodeType(pattern) == "if_let_variant" {
 		tmpVar := t.nextTempName("GuardLet")
@@ -1087,6 +1120,7 @@ func (t *fwTranspiler) emitGuardLet(n *gotreesitter.Node) string {
 			}
 			t.registerLetBinding(bn, bt, isMut)
 		}
+		appendWhereCheck(&b)
 		return b.String()
 	}
 
@@ -1111,18 +1145,29 @@ func (t *fwTranspiler) emitGuardLet(n *gotreesitter.Node) string {
 	if isCommaBool {
 		okVar := t.nextTempName("GuardOk")
 		t.registerLetBinding(varName, okElemType, isMut)
-		return fmt.Sprintf("%s, %s := %s\nif !%s %s", varName, okVar, valExpr, okVar, elseBody)
+		var b strings.Builder
+		fmt.Fprintf(&b, "%s, %s := %s\nif !%s %s", varName, okVar, valExpr, okVar, elseBody)
+		appendWhereCheck(&b)
+		return b.String()
 	}
 
 	// Identifier unwrap of Option[T]
 	if inner, isOpt := isOptionType(valType); isOpt {
 		tmpVar := t.nextTempName("GuardLet")
 		t.registerLetBinding(varName, inner, isMut)
-		return fmt.Sprintf("%s := %s\nif !%s.IsSome() %s\n%s := %s.Unwrap()",
+		var b strings.Builder
+		fmt.Fprintf(&b, "%s := %s\nif !%s.IsSome() %s\n%s := %s.Unwrap()",
 			tmpVar, valExpr, tmpVar, elseBody, varName, tmpVar)
+		appendWhereCheck(&b)
+		return b.String()
 	}
 
-	// Nilable pointer / slice / map / interface
 	t.registerLetBinding(varName, valType, isMut)
-	return fmt.Sprintf("%s := %s\nif %s == nil %s", varName, valExpr, varName, elseBody)
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s := %s", varName, valExpr)
+	if whereNode == nil || isNilableType(valType) {
+		fmt.Fprintf(&b, "\nif %s == nil %s", varName, elseBody)
+	}
+	appendWhereCheck(&b)
+	return b.String()
 }

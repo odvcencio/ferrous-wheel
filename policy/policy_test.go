@@ -281,6 +281,17 @@ func TestCheckScriptingConstructsAndAutoImports(t *testing.T) {
 			t.Fatalf("expected network denial on line 1, got %+v", diags)
 		}
 	})
+
+	t.Run("shell command pipeline denied by DenyProcess", func(t *testing.T) {
+		src := []byte("let out = ($`echo a` | $`cat`)?\n_ = out\n")
+		diags, err := Check(src, "pipe.fw", Config{DenyProcess: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(diags) != 2 || diags[0].Kind != "process" || diags[1].Kind != "process" {
+			t.Fatalf("expected 2 process denials on command pipeline stages, got %+v", diags)
+		}
+	})
 }
 
 func ExampleCheck() {

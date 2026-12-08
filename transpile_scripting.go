@@ -989,6 +989,21 @@ func (t *fwTranspiler) emitFnDecl(n *gotreesitter.Node) string {
 	name := t.text(nameNode)
 	typeParamsDecl, _ := t.typeParameterDeclAndArgs(t.childByField(n, "type_parameters"))
 	_, receiverMode := t.extractFnParams(n)
+	cacheNode := t.childByField(n, "cache")
+	cacheInherited := false
+	if cacheNode == nil && t.implReceiver != "" && t.implCacheNode != nil {
+		cacheNode = t.implCacheNode
+		cacheInherited = true
+	}
+	cacheCfg, cacheValid := t.parseFnCacheConfigNode(cacheNode)
+	isCached := cacheCfg.enabled
+	if cacheInherited && isCached {
+		// Void methods in a `cached impl` block cannot meaningfully cache results.
+		if t.childByField(n, "result") == nil {
+			isCached = false
+			cacheCfg = fnCacheConfig{}
+		}
+	}
 	isLocked := t.childByField(n, "locked") != nil || (t.implLocked && t.implReceiver != "")
 
 	var recvPrefix string
@@ -1008,8 +1023,8 @@ func (t *fwTranspiler) emitFnDecl(n *gotreesitter.Node) string {
 				selfType = &NamedType{Name: t.implReceiver}
 			}
 		}
-		// Locked methods always use pointer receivers so the mutex is never copied by value.
-		if receiverMode == "mut" || isLocked {
+		// Locked or cached methods always use pointer receivers so mutexes aren't copied and *self is comparable.
+		if receiverMode == "mut" || isLocked || isCached {
 			recvPrefix = "(self *" + t.implReceiver + ") "
 			if selfType != nil {
 				selfType = &PointerType{Elem: selfType}
@@ -1131,25 +1146,43 @@ func (t *fwTranspiler) emitFnDecl(n *gotreesitter.Node) string {
 
 		emitFnBody := func() string {
 			if t.nodeType(bodyNode) == "block" {
-				if resultText != "" && resultNode != nil && t.nodeType(resultNode) != "parameter_list" && !blockEndsWithReturn(bodyNode, t.lang) {
-					var expectedRet Type
-					if t.typeEnv != nil {
-						rtText := strings.TrimSpace(resultText)
-						if t.implReceiver != "" {
-							rtText = substituteSelfType(rtText, t.implReceiver)
+				if resultText != "" && resultNode != nil && !blockEndsWithReturn(bodyNode, t.lang) {
+					if t.nodeType(resultNode) != "parameter_list" {
+						var expectedRet Type
+						if t.typeEnv != nil {
+							rtText := strings.TrimSpace(resultText)
+							if t.implReceiver != "" {
+								rtText = substituteSelfType(rtText, t.implReceiver)
+							}
+							if parsed := parseTypeString(rtText); parsed != nil {
+								expectedRet = t.typeEnv.bindType(parsed)
+							} else {
+								expectedRet = t.resolvedTypeExpr(resultNode)
+							}
 						}
-						if parsed := parseTypeString(rtText); parsed != nil {
-							expectedRet = t.typeEnv.bindType(parsed)
-						} else {
-							expectedRet = t.resolvedTypeExpr(resultNode)
+						prevExp := t.expectedType
+						if out, ok := t.emitBlockWithTailReturn(bodyNode, expectedRet); ok {
+							t.expectedType = prevExp
+							return out
 						}
-					}
-					prevExp := t.expectedType
-					if out, ok := t.emitBlockWithTailReturn(bodyNode, expectedRet); ok {
 						t.expectedType = prevExp
-						return out
+					} else {
+						retTypes := t.extractFnReturnTypeTexts(resultNode, resultText, t.implReceiver)
+						if len(retTypes) == 2 && retTypes[1] == "error" {
+							var expectedRet0 Type
+							if t.typeEnv != nil {
+								if parsed := parseTypeString(retTypes[0]); parsed != nil {
+									expectedRet0 = t.typeEnv.bindType(parsed)
+								}
+							}
+							prevExp := t.expectedType
+							if out, ok := t.emitBlockWithTailReturnSuffix(bodyNode, expectedRet0, ", nil"); ok {
+								t.expectedType = prevExp
+								return out
+							}
+							t.expectedType = prevExp
+						}
 					}
-					t.expectedType = prevExp
 				}
 				blockOut := t.emitBlock(bodyNode)
 				if (isMainErrWrapper || strings.TrimSpace(resultText) == "error") && !blockEndsWithReturn(bodyNode, t.lang) {
@@ -1216,6 +1249,17 @@ func (t *fwTranspiler) emitFnDecl(n *gotreesitter.Node) string {
 		if idx := strings.IndexByte(bodyCode, '{'); idx >= 0 {
 			rest := strings.TrimPrefix(bodyCode[idx+1:], "\n")
 			bodyCode = bodyCode[:idx+1] + "\n" + lockPrefix + rest
+		}
+	}
+
+	if isCached && cacheValid {
+		if isMainErrWrapper {
+			pos := n.StartPoint()
+			t.transpileErrors = append(t.transpileErrors, fmt.Errorf("line %d:%d: cached/memo cannot be used on main()", pos.Row+1, pos.Column+1))
+		} else {
+			cacheDecls, wrappedBody := t.wrapFnWithCache(n, cacheCfg, baseName, t.implReceiver, name, resultNode, resultText, bodyCode)
+			muDeclPrefix += cacheDecls
+			bodyCode = wrappedBody
 		}
 	}
 
@@ -1733,6 +1777,10 @@ func (t *fwTranspiler) emitCall(n *gotreesitter.Node) string {
 // emitBlockWithTailReturn emits a block as `{ stmts...; return lastExpr }` when its
 // last non-comment element is a returnable value expression.
 func (t *fwTranspiler) emitBlockWithTailReturn(body *gotreesitter.Node, expectedRet Type) (string, bool) {
+	return t.emitBlockWithTailReturnSuffix(body, expectedRet, "")
+}
+
+func (t *fwTranspiler) emitBlockWithTailReturnSuffix(body *gotreesitter.Node, expectedRet Type, suffix string) (string, bool) {
 	lastExpr := t.blockLastExpr(body)
 	if lastExpr == nil || t.isVoidCallExpr(lastExpr) || t.isMultiReturnStmtCall(lastExpr) || t.isDivergingCall(lastExpr) {
 		return "", false
@@ -1774,7 +1822,7 @@ func (t *fwTranspiler) emitBlockWithTailReturn(body *gotreesitter.Node, expected
 	}
 	t.expectedType = expectedRet
 	tailVal := t.emitExprValue(lastExpr)
-	return "{\n" + prefixBuf.String() + fmt.Sprintf("\treturn %s\n}", tailVal), true
+	return "{\n" + prefixBuf.String() + fmt.Sprintf("\treturn %s%s\n}", tailVal, suffix), true
 }
 
 func collectArgNodes(argsNode *gotreesitter.Node) []*gotreesitter.Node {
@@ -2322,7 +2370,7 @@ func (t *fwTranspiler) tryHoistPostfix(n *gotreesitter.Node) string {
 		}
 		return callText
 	}
-	if t.nodeType(expr) == "shell_command" {
+	if t.isFWCmdExpr(expr) {
 		callText += ".Text()"
 	}
 	errName := t.nextTryErrName()
@@ -2393,7 +2441,7 @@ func (t *fwTranspiler) emitErrorOr(n *gotreesitter.Node) string {
 	}
 
 	valExpr := t.emit(expr)
-	if t.nodeType(expr) == "shell_command" {
+	if t.isFWCmdExpr(expr) {
 		if isStmtPos {
 			valExpr += ".Run()"
 			isSingleError = true
@@ -2832,23 +2880,30 @@ func (t *fwTranspiler) emitMatch(n *gotreesitter.Node) string {
 		return t.text(n)
 	}
 
+	type regexCapture struct {
+		name string
+		idx  int
+	}
 	type parsedArm struct {
-		node         *gotreesitter.Node
-		pattern      *gotreesitter.Node
-		orPatterns   []*gotreesitter.Node
-		guard        *gotreesitter.Node
-		body         *gotreesitter.Node
-		isWildcard   bool
-		isBinder     bool
-		binderName   string
-		isEnum       bool
-		enumTag      string
-		enumFieldPfx string
-		enumBindings []string
-		enumTypes    []Type
-		resOptKind   string // "Ok", "Err", "Some", "None"
-		resOptBind   string
-		resOptType   Type
+		node          *gotreesitter.Node
+		pattern       *gotreesitter.Node
+		orPatterns    []*gotreesitter.Node
+		guard         *gotreesitter.Node
+		body          *gotreesitter.Node
+		isWildcard    bool
+		isBinder      bool
+		binderName    string
+		isEnum        bool
+		enumTag       string
+		enumFieldPfx  string
+		enumBindings  []string
+		enumTypes     []Type
+		resOptKind    string // "Ok", "Err", "Some", "None"
+		resOptBind    string
+		resOptType    Type
+		isRegex       bool
+		regexVar      string
+		regexCaptures []regexCapture
 	}
 
 	var subjectType Type
@@ -2928,6 +2983,33 @@ func (t *fwTranspiler) emitMatch(n *gotreesitter.Node) string {
 			if guard != nil {
 				needsIfChain = true
 			}
+		} else if pt == "regex_literal" {
+			pat, ok := extractRegexLiteralPattern(pText)
+			if ok {
+				re, rerr := regexp.Compile(pat)
+				if rerr != nil {
+					pos := pattern.StartPoint()
+					t.transpileErrors = append(t.transpileErrors, fmt.Errorf("line %d:%d: invalid regex pattern in match: %v", pos.Row+1, pos.Column+1, rerr))
+				} else {
+					reVar := t.hoistRegex(pattern, pat)
+					arm.isRegex = true
+					arm.regexVar = reVar
+					needsIfChain = true
+					seenCap := make(map[string]bool)
+					for idx, capName := range re.SubexpNames() {
+						if idx == 0 || capName == "" {
+							continue
+						}
+						if seenCap[capName] {
+							pos := pattern.StartPoint()
+							t.transpileErrors = append(t.transpileErrors, fmt.Errorf("line %d:%d: duplicate regex capture group %q in match arm", pos.Row+1, pos.Column+1, capName))
+							break
+						}
+						seenCap[capName] = true
+						arm.regexCaptures = append(arm.regexCaptures, regexCapture{name: capName, idx: idx})
+					}
+				}
+			}
 		} else if enumType != nil && pt == "call_expression" {
 			fn := t.childByField(pattern, "function")
 			args := t.childByField(pattern, "arguments")
@@ -3004,17 +3086,22 @@ func (t *fwTranspiler) emitMatch(n *gotreesitter.Node) string {
 			}
 		}
 
-		// Multi-pattern OR arms: `"a" | "b" => ...`, `1 | 2 | 3 => ...`, `Red | Green => ...`
-		if !arm.isWildcard && !arm.isEnum && arm.resOptKind == "" {
+		// Multi-pattern OR arms: `"a" | "b" => ...`, `1 | 2 | 3 => ...`, `Red | Green => ...`, `r`^a` | r`^b` => ...`
+		if !arm.isWildcard && !arm.isEnum && arm.resOptKind == "" && !arm.isRegex {
 			if parts := flattenOrPatterns(pattern, t.lang, t.src); len(parts) > 1 {
 				arm.orPatterns = parts
+				for _, op := range parts {
+					if t.nodeType(op) == "regex_literal" {
+						needsIfChain = true
+					}
+				}
 				if enumType != nil {
 					needsIfChain = true
 				}
 			}
 		}
 
-		if !arm.isWildcard && !arm.isEnum && arm.resOptKind == "" && len(arm.orPatterns) == 0 && pt == "identifier" {
+		if !arm.isWildcard && !arm.isEnum && arm.resOptKind == "" && !arm.isRegex && len(arm.orPatterns) == 0 && pt == "identifier" {
 			knownSymbol := false
 			if t.typeEnv != nil {
 				if _, err := t.typeEnv.LookupVar(pText); err == nil {
@@ -3028,7 +3115,7 @@ func (t *fwTranspiler) emitMatch(n *gotreesitter.Node) string {
 			}
 		}
 
-		if !arm.isWildcard && !arm.isEnum && arm.resOptKind == "" && !arm.isBinder {
+		if !arm.isWildcard && !arm.isEnum && arm.resOptKind == "" && !arm.isRegex && !arm.isBinder {
 			if len(arm.orPatterns) > 0 {
 				for _, op := range arm.orPatterns {
 					key := t.text(op)
@@ -3120,6 +3207,10 @@ func (t *fwTranspiler) emitMatch(n *gotreesitter.Node) string {
 				t.typeEnv.RegisterVar(arm.binderName, subjectType)
 			} else if arm.resOptKind != "" && arm.resOptBind != "" && arm.resOptBind != "_" && arm.resOptType != nil {
 				t.typeEnv.RegisterVar(arm.resOptBind, arm.resOptType)
+			} else if arm.isRegex {
+				for _, rc := range arm.regexCaptures {
+					t.typeEnv.RegisterVar(rc.name, Primitive("string"))
+				}
 			} else if arm.isEnum {
 				for idx, bn := range arm.enumBindings {
 					if bn != "_" && idx < len(arm.enumTypes) {
@@ -3308,6 +3399,22 @@ func (t *fwTranspiler) emitMatch(n *gotreesitter.Node) string {
 					t.registerBinding(arm.resOptBind, arm.resOptType)
 				}
 			}
+		case arm.isRegex:
+			if len(arm.regexCaptures) == 0 {
+				cond = fmt.Sprintf("%s.MatchString(%s)", arm.regexVar, subjVar)
+			} else {
+				subVar := t.nextTempName("Sub")
+				cond = fmt.Sprintf("%s := %s.FindStringSubmatch(%s); %s != nil", subVar, arm.regexVar, subjVar, subVar)
+				for _, rc := range arm.regexCaptures {
+					preBind = append(preBind, fmt.Sprintf("%s := %s[%d]", rc.name, subVar, rc.idx))
+					preBind = append(preBind, fmt.Sprintf("_ = %s", rc.name))
+				}
+				scopeRegister = func() {
+					for _, rc := range arm.regexCaptures {
+						t.registerBinding(rc.name, Primitive("string"))
+					}
+				}
+			}
 		case arm.isEnum:
 			cond = fmt.Sprintf("%s.tag == %s", subjVar, arm.enumTag)
 			for idx, bn := range arm.enumBindings {
@@ -3338,6 +3445,10 @@ func (t *fwTranspiler) emitMatch(n *gotreesitter.Node) string {
 			if len(arm.orPatterns) > 0 {
 				checks := make([]string, 0, len(arm.orPatterns))
 				for _, op := range arm.orPatterns {
+					if t.nodeType(op) == "regex_literal" {
+						checks = append(checks, fmt.Sprintf("%s.MatchString(%s)", t.emitRegexLiteral(op), subjVar))
+						continue
+					}
 					if enumType != nil && t.nodeType(op) == "identifier" {
 						if _, ok := enumType.Variants[t.text(op)]; ok {
 							checks = append(checks, fmt.Sprintf("%s.tag == %s%s", subjVar, enumType.Name, t.text(op)))
@@ -3358,7 +3469,7 @@ func (t *fwTranspiler) emitMatch(n *gotreesitter.Node) string {
 		var armBody string
 		var guardExpr string
 		t.withTypeScope(scopeRegister, func() string {
-			if (arm.isBinder || arm.isEnum || arm.resOptKind != "") && arm.guard != nil {
+			if (arm.isBinder || arm.isEnum || arm.resOptKind != "" || arm.isRegex) && arm.guard != nil {
 				guardExpr = t.emit(arm.guard)
 			}
 			armBody = emitArmBody(arm.body)

@@ -764,7 +764,7 @@ func (r *redundantTryRule) Check(n *gotreesitter.Node, ctx *LintContext) []LintD
 	}
 	// Resolve(call_expression) returns its result type, not its function
 	// signature. The try lowering requires a value and a trailing error.
-	if isErrorType(typ) {
+	if isErrorType(typ) || isFWCmdType(typ) {
 		return nil
 	}
 	if _, isRes := isResultType(typ); isRes {

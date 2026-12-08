@@ -72,8 +72,7 @@ app.Get("/tasks/{id}", fn(c) {
 
 app.Post("/tasks", fn(c) {
     let req = web.Bind[CreateTask](c)?
-    let title = strings.TrimSpace(req.Title)
-    guard title != "" else return c.BadRequest("title is required")
+    guard let title = strings.TrimSpace(req.Title) where title != "" else return c.BadRequest("title is required")
     let task = store.add(title)
     info "task created", id: task.ID, title: task.Title
     c.Created(task)

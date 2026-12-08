@@ -1,0 +1,46 @@
+#!/usr/bin/env ferrous-wheel
+
+// Power-Tool Wave 1 showcase:
+//   - Duration (120ms, 5s) & Byte-size (64KB) literals
+//   - memo / cached(ttl:, max:, singleflight) + locked impl
+//   - Bounded parallel(4) [...] comprehensions & concurrent(...) with ?
+//   - Argv-safe native OS command pipelines ($`...` | $`...`)
+//   - Hoisted r`...` regex literals + match named capture groups + guard let ... where
+
+memo fn fib(n: int) -> int => n < 2 ? n : fib(n - 1) + fib(n - 2)
+
+struct Service {
+    calls: int
+}
+
+cached(ttl: 5s, max: 32, singleflight) locked impl Service {
+    fn fetch(mut self, key: string) -> (string, error) {
+        self.calls += 1
+        guard let trimmed = strings.TrimSpace(key) where trimmed != "" else return "", errors.New("empty key")
+        f"{trimmed}#{self.calls}"
+    }
+}
+
+fn transformItem(raw: string) -> Result[string] => match raw {
+    r`^(?P<level>INFO|WARN)\s+\[(?P<id>\d+)\]\s+(?P<msg>.+)$` if id != "0" => Ok(f"{level}:{id}:{msg}")
+    _ => Err(errors.New(f"bad line: {raw}"))
+}
+
+let svc = &Service{}
+let (f15, piped) = concurrent(
+    f"fib={fib(15)}",
+    ($`printf "zeta\nalpha\nmid\n"` | $`sort` | $`head -2`)?,
+)?
+
+let a = svc.fetch(" alpha ")?
+let b = svc.fetch(" alpha ")? // cached hit: still calls=1
+
+let lines = [
+    "INFO [10] boot",
+    "WARN [22] slow-io",
+]
+let parsed = parallel(2) [transformItem(line)? for line in lines]?
+let bufSize = 64KB
+let window = 150ms
+
+fmt.Println(f"{f15}|{piped}|{a}=={b}|calls={svc.calls}|{strings.Join(parsed, ",")}|buf={bufSize}|win={window}")

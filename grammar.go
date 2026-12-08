@@ -324,7 +324,26 @@ func Grammar() *GrammarType {
 			Str(")"),
 		))
 
+		g.Define("fn_cache_opt", Choice(
+			Seq(Field("key", Sym("identifier")), Str(":"), Field("value", Sym("_expression"))),
+			Field("flag", Sym("identifier")),
+		))
+
+		g.Define("fn_cache_modifier", Choice(
+			Field("memo", Str("memo")),
+			Seq(
+				Field("cached", Str("cached")),
+				Optional(Seq(
+					Str("("),
+					CommaSep1(Sym("fn_cache_opt")),
+					Optional(Str(",")),
+					Str(")"),
+				)),
+			),
+		))
+
 		g.Define("fn_declaration", PrecRight(1, Seq(
+			Optional(Field("cache", Sym("fn_cache_modifier"))),
 			Optional(Field("locked", Str("locked"))),
 			Str("fn"),
 			Field("name", Sym("identifier")),
@@ -582,6 +601,16 @@ func Grammar() *GrammarType {
 			Seq(Str("$`"), Repeat(fRawPart), Str("`")),
 		)))
 
+		// --- duration literal: 250ms, 5s, 1.5m, 2h, 7d ---
+		g.Define("duration_literal", Token(Prec(12, Pat(`[0-9][0-9_]*(\.[0-9][0-9_]*)?(ns|us|µs|ms|s|m|h|d)`))))
+
+		// --- byte-size literal: 64KB, 16MB, 2GB, 4MiB ---
+		// Require [1-9]... or fractional 0.x... for bare `B` so Go's binary literal `0B101` is never split into `0B` + `101`.
+		g.Define("size_literal", Token(Prec(12, Pat(`([1-9][0-9_]*(\.[0-9][0-9_]*)?|0\.[0-9][0-9_]*)(KiB|MiB|GiB|TiB|KB|MB|GB|TB|B)|0(KiB|MiB|GiB|TiB|KB|MB|GB|TB)`))))
+
+		// --- compiled regex literal: r`\d+` ---
+		g.Define("regex_literal", Token(Seq(Str("r`"), Pat("[^`]*"), Str("`"))))
+
 		// --- guard statement ---
 		// guard cond else return err
 		g.Define("guard_statement", Seq(
@@ -593,7 +622,7 @@ func Grammar() *GrammarType {
 
 		// --- guard let statement ---
 		// guard let x = expr else return err
-		// guard let Some(v) = opt else return c.NotFound(...)
+		// guard let Some(v) = opt where v > 0 else return c.NotFound(...)
 		// guard let mut Ok(v) = res else { ... }
 		g.Define("guard_let_statement", Seq(
 			Str("guard"),
@@ -602,6 +631,7 @@ func Grammar() *GrammarType {
 			Field("pattern", Choice(Sym("if_let_variant"), Sym("identifier"))),
 			Str("="),
 			Field("value", Sym("_expression")),
+			Optional(Seq(Str("where"), Field("where", Sym("_expression")))),
 			Str("else"),
 			Field("body", Choice(Sym("block"), Sym("_statement"))),
 		))
@@ -640,6 +670,7 @@ func Grammar() *GrammarType {
 			Str("}"),
 		))
 		g.Define("impl_block", Seq(
+			Optional(Field("cache", Sym("fn_cache_modifier"))),
 			Optional(Field("locked", Str("locked"))),
 			Str("impl"),
 			Field("type", Choice(Sym("generic_type"), Sym("identifier"))),
@@ -674,6 +705,25 @@ func Grammar() *GrammarType {
 		// [x * 2 for x in items if x > 0]
 		// [f"{i}:{v}" for i, v in items if i > 0]
 		g.Define("list_comprehension", Seq(
+			Str("["),
+			Field("expr", Sym("_expression")),
+			Str("for"),
+			Choice(
+				Seq(Field("index", Sym("identifier")), Str(","), Field("var", Sym("identifier"))),
+				Field("var", Sym("identifier")),
+			),
+			Str("in"),
+			Field("iterable", Sym("_expression")),
+			Optional(Seq(Str("if"), Field("filter", Sym("_expression")))),
+			Str("]"),
+		))
+
+		// --- parallel comprehension ---
+		// parallel(8) [fetch(u)? for u in urls if u != ""]
+		// parallel [work(i) for i in 0..10]
+		g.Define("parallel_comprehension", Seq(
+			Str("parallel"),
+			Optional(Seq(Str("("), Field("workers", Sym("_expression")), Str(")"))),
 			Str("["),
 			Field("expr", Sym("_expression")),
 			Str("for"),
@@ -896,6 +946,16 @@ func Grammar() *GrammarType {
 			Sym("block"),
 		))
 
+		// --- concurrent expression: parallel typed tuple fan-out ---
+		// let (a, b) = concurrent(fetchA()?, fetchB()?)?
+		g.Define("concurrent_expression", Seq(
+			Str("concurrent"),
+			Str("("),
+			CommaSep1(Sym("_expression")),
+			Optional(Str(",")),
+			Str(")"),
+		))
+
 		// --- throttle: rate limiter ---
 		// throttle 100 { body }
 		// throttle 100 { } — defaults: burst=1
@@ -1046,7 +1106,11 @@ func Grammar() *GrammarType {
 			Sym("in_expression"),
 			Sym("fstring"),
 			Sym("shell_command"),
+			Sym("duration_literal"),
+			Sym("size_literal"),
+			Sym("regex_literal"),
 			Sym("list_comprehension"),
+			Sym("parallel_comprehension"),
 			Sym("list_literal"),
 			Sym("map_literal"),
 			Sym("map_comprehension"),
@@ -1054,6 +1118,7 @@ func Grammar() *GrammarType {
 			Sym("unsafe_cast"),
 			// Concurrency
 			Sym("fan_in_expression"),
+			Sym("concurrent_expression"),
 			Sym("pipeline_expression"),
 			// if-as-expression: allows if_statement in expression position
 			Sym("if_statement"),
@@ -1171,6 +1236,10 @@ func Grammar() *GrammarType {
 		AddConflict(g, "_statement", "derive_declaration")
 		AddConflict(g, "_statement", "impl_block")
 		AddConflict(g, "_expression", "list_comprehension")
+		AddConflict(g, "_expression", "parallel_comprehension")
+		AddConflict(g, "parallel_comprehension", "_expression")
+		AddConflict(g, "parallel_comprehension", "for_in_statement")
+		AddConflict(g, "_expression", "concurrent_expression")
 
 		// for_in conflicts with for_in_index on "for" keyword
 		AddConflict(g, "for_in_statement", "for_in_index_statement")

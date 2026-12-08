@@ -154,6 +154,12 @@ func (e *TypeEnv) Resolve(n *gotreesitter.Node, lang *gotreesitter.Language, src
 		return &UntypedConstType{Kind: UntypedString}, nil
 	case "fstring":
 		return Primitive("string"), nil
+	case "duration_literal":
+		return &NamedType{Pkg: "time", Name: "Duration"}, nil
+	case "size_literal":
+		return &UntypedConstType{Kind: UntypedInt}, nil
+	case "regex_literal":
+		return &PointerType{Elem: &NamedType{Pkg: "regexp", Name: "Regexp"}}, nil
 	case "true", "false":
 		return &UntypedConstType{Kind: UntypedBool}, nil
 	case "in_expression":
@@ -519,6 +525,12 @@ func (e *TypeEnv) Resolve(n *gotreesitter.Node, lang *gotreesitter.Language, src
 			return nil, fmt.Errorf("binary expression incomplete")
 		}
 		switch text(operator) {
+		case "|":
+			lt, lerr := e.Resolve(left, lang, src)
+			rt, rerr := e.Resolve(right, lang, src)
+			if (lerr == nil && isFWCmdType(lt)) || (rerr == nil && isFWCmdType(rt)) {
+				return fwCmdPointerType(), nil
+			}
 		case "==", "!=", "<", "<=", ">", ">=", "&&", "||":
 			return Primitive("bool"), nil
 		case "<<", ">>":
@@ -589,6 +601,9 @@ func (e *TypeEnv) Resolve(n *gotreesitter.Node, lang *gotreesitter.Language, src
 		if err != nil {
 			return nil, err
 		}
+		if isFWCmdType(typ) {
+			return Primitive("string"), nil
+		}
 		if inner, isRes := isResultType(typ); isRes {
 			if inner != nil {
 				return inner, nil
@@ -619,7 +634,9 @@ func (e *TypeEnv) Resolve(n *gotreesitter.Node, lang *gotreesitter.Language, src
 		if expr.Type(lang) == "shell_command" {
 			lhsType = Primitive("string")
 		} else if typ, err := e.Resolve(expr, lang, src); err == nil {
-			if tup, ok := typ.(*TupleType); ok && len(tup.Elems) >= 2 && tup.Elems[len(tup.Elems)-1].String() == "error" {
+			if isFWCmdType(typ) {
+				lhsType = Primitive("string")
+			} else if tup, ok := typ.(*TupleType); ok && len(tup.Elems) >= 2 && tup.Elems[len(tup.Elems)-1].String() == "error" {
 				rem := tup.Elems[:len(tup.Elems)-1]
 				if len(rem) == 1 {
 					lhsType = rem[0]
@@ -776,8 +793,8 @@ func (e *TypeEnv) Resolve(n *gotreesitter.Node, lang *gotreesitter.Language, src
 		}
 		return &FuncType{Params: paramTypes}, nil
 
-	// --- List comprehension ---
-	case "list_comprehension":
+	// --- List comprehension & parallel comprehension ---
+	case "list_comprehension", "parallel_comprehension":
 		iterableNode := field("iterable")
 		indexNode := field("index")
 		varNode := field("var")
@@ -825,7 +842,45 @@ func (e *TypeEnv) Resolve(n *gotreesitter.Node, lang *gotreesitter.Language, src
 		if err != nil {
 			return nil, err
 		}
-		return &SliceType{Elem: exprType}, nil
+		if u, ok := exprType.(*UntypedConstType); ok {
+			exprType = u.Default()
+		}
+		sliceType := &SliceType{Elem: exprType}
+		if n.Type(lang) == "parallel_comprehension" && nodeContainsDirectTry(exprNode, lang) {
+			return &TupleType{Elems: []Type{sliceType, Primitive("error")}}, nil
+		}
+		return sliceType, nil
+
+	// --- Concurrent expression: concurrent(a, b, ...) ---
+	case "concurrent_expression":
+		var elems []Type
+		hasTry := false
+		for i := 0; i < int(n.NamedChildCount()); i++ {
+			child := n.NamedChild(i)
+			if child == nil || child.Type(lang) == "comment" {
+				continue
+			}
+			if nodeContainsDirectTry(child, lang) {
+				hasTry = true
+			}
+			bt, err := e.Resolve(child, lang, src)
+			if err != nil || bt == nil {
+				bt = Primitive("any")
+			} else if u, ok := bt.(*UntypedConstType); ok {
+				bt = u.Default()
+			}
+			elems = append(elems, bt)
+		}
+		if len(elems) == 0 {
+			return nil, fmt.Errorf("concurrent expression requires at least one branch")
+		}
+		if hasTry {
+			elems = append(elems, Primitive("error"))
+		}
+		if len(elems) == 1 {
+			return elems[0], nil
+		}
+		return &TupleType{Elems: elems}, nil
 
 	// --- Fan in ---
 	case "fan_in_expression":

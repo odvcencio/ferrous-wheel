@@ -278,9 +278,11 @@ func (t *fwTranspiler) emitRetry(n *gotreesitter.Node) string {
 	}
 
 	delay := "100"
+	delayIsDuration := false
 	backoff := "2"
 	if delayNode := t.childByField(n, "delay"); delayNode != nil {
 		delay = t.emit(delayNode)
+		delayIsDuration = t.isDurationExpr(delayNode)
 	}
 	if backoffNode := t.childByField(n, "backoff"); backoffNode != nil {
 		backoff = t.emit(backoffNode)
@@ -293,11 +295,15 @@ func (t *fwTranspiler) emitRetry(n *gotreesitter.Node) string {
 	contextNode := t.childByField(n, "context")
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "// retry %s times (delay: %sms, backoff: %sx)\n", count, delay, backoff)
+	fmt.Fprintf(&b, "// retry %s times (delay: %s, backoff: %sx)\n", count, delay, backoff)
 	b.WriteString("{\nvar _retryErr error\n_retryErr = func() error {\n")
 	fmt.Fprintf(&b, "_retryCount := %s\n", count)
 	b.WriteString("if _retryCount <= 0 { return fmt.Errorf(\"retry requires at least one attempt\") }\n")
-	fmt.Fprintf(&b, "_retryDelay := time.Duration(%s) * time.Millisecond\n", delay)
+	if delayIsDuration {
+		fmt.Fprintf(&b, "_retryDelay := %s\n", delay)
+	} else {
+		fmt.Fprintf(&b, "_retryDelay := time.Duration(%s) * time.Millisecond\n", delay)
+	}
 	fmt.Fprintf(&b, "_retryBackoff := %s\n", backoff)
 	if contextNode != nil {
 		fmt.Fprintf(&b, "_retryCtx := %s\n", t.emit(contextNode))
@@ -366,17 +372,21 @@ func (t *fwTranspiler) emitBreaker(n *gotreesitter.Node) string {
 	block := t.findBlock(n)
 
 	threshold := "5"
-	cooldown := "30"
+	cooldown := "30*time.Second"
 	if thresholdNode := t.childByField(n, "threshold"); thresholdNode != nil {
 		threshold = t.emit(thresholdNode)
 	}
 	if cooldownNode := t.childByField(n, "cooldown"); cooldownNode != nil {
-		cooldown = t.emit(cooldownNode)
+		if t.isDurationExpr(cooldownNode) {
+			cooldown = t.emit(cooldownNode)
+		} else {
+			cooldown = t.emit(cooldownNode) + "*time.Second"
+		}
 	}
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "// Circuit breaker %s (threshold: %s failures, cooldown: %ss)\n", nameStr, threshold, cooldown)
-	fmt.Fprintf(&b, "_fwBreakerDo(%q, %s, %s*time.Second, func() {\n", varName, threshold, cooldown)
+	fmt.Fprintf(&b, "// Circuit breaker %s (threshold: %s failures, cooldown: %s)\n", nameStr, threshold, cooldown)
+	fmt.Fprintf(&b, "_fwBreakerDo(%q, %s, %s, func() {\n", varName, threshold, cooldown)
 	fmt.Fprintf(&b, "\t%s\n", block)
 	fmt.Fprintf(&b, "})")
 	return b.String()

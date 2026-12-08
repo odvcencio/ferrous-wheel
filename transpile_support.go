@@ -628,10 +628,19 @@ type _fwCmd struct {
 	env     []string
 	stdin   io.Reader
 	timeout time.Duration
+	prev    *_fwCmd
 }
 
 func _fwNewCmd(argv ...string) *_fwCmd {
 	return &_fwCmd{argv: argv}
+}
+
+func (c *_fwCmd) Pipe(next *_fwCmd) *_fwCmd {
+	if next == nil {
+		return c
+	}
+	next.prev = c
+	return next
 }
 
 func (c *_fwCmd) Cwd(dir string) *_fwCmd {
@@ -697,7 +706,152 @@ func (c *_fwCmd) formatErr(err error, stderr string) error {
 	return fmt.Errorf("%s: %w", c.argv[0], err)
 }
 
+func (c *_fwCmd) stages() []*_fwCmd {
+	var rev []*_fwCmd
+	for cur := c; cur != nil; cur = cur.prev {
+		rev = append(rev, cur)
+	}
+	out := make([]*_fwCmd, len(rev))
+	for i := range rev {
+		out[i] = rev[len(rev)-1-i]
+	}
+	return out
+}
+
+func (c *_fwCmd) runPipeline(stdout io.Writer, stderrToOS bool) (string, int, error) {
+	stages := c.stages()
+	if len(stages) == 0 {
+		return "", -1, fmt.Errorf("empty command pipeline")
+	}
+	var timeout time.Duration
+	for _, s := range stages {
+		if len(s.argv) == 0 || s.argv[0] == "" {
+			return "", -1, fmt.Errorf("command has no executable")
+		}
+		if s.timeout > 0 {
+			timeout = s.timeout
+		}
+	}
+
+	ctx := context.Background()
+	cancel := func() {}
+	if timeout > 0 {
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+	}
+	defer cancel()
+
+	pipes := make([][2]*os.File, len(stages)-1)
+	closePipes := func() {
+		for i := range pipes {
+			if pipes[i][0] != nil {
+				_ = pipes[i][0].Close()
+				pipes[i][0] = nil
+			}
+			if pipes[i][1] != nil {
+				_ = pipes[i][1].Close()
+				pipes[i][1] = nil
+			}
+		}
+	}
+	for i := 0; i < len(stages)-1; i++ {
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			closePipes()
+			return "", -1, err
+		}
+		pipes[i] = [2]*os.File{pr, pw}
+	}
+
+	cmds := make([]*exec.Cmd, len(stages))
+	stderrBufs := make([]bytes.Buffer, len(stages))
+	last := len(stages) - 1
+	for i, s := range stages {
+		cmd := exec.CommandContext(ctx, s.argv[0], s.argv[1:]...)
+		if s.cwd != "" {
+			cmd.Dir = s.cwd
+		}
+		if len(s.env) > 0 {
+			cmd.Env = s.env
+		}
+		if i == 0 {
+			if s.stdin != nil {
+				cmd.Stdin = s.stdin
+			} else if stderrToOS {
+				cmd.Stdin = os.Stdin
+			}
+		} else {
+			cmd.Stdin = pipes[i-1][0]
+		}
+		if i < last {
+			cmd.Stdout = pipes[i][1]
+		} else {
+			cmd.Stdout = stdout
+		}
+		if stderrToOS {
+			cmd.Stderr = os.Stderr
+		} else {
+			cmd.Stderr = &stderrBufs[i]
+		}
+		cmds[i] = cmd
+	}
+
+	started := 0
+	for i, cmd := range cmds {
+		if err := cmd.Start(); err != nil {
+			closePipes()
+			cancel()
+			for j := 0; j < started; j++ {
+				_ = cmds[j].Wait()
+			}
+			return stderrBufs[i].String(), -1, stages[i].formatErr(err, stderrBufs[i].String())
+		}
+		started++
+		if i < last && pipes[i][1] != nil {
+			_ = pipes[i][1].Close()
+			pipes[i][1] = nil
+		}
+		if i > 0 && pipes[i-1][0] != nil {
+			_ = pipes[i-1][0].Close()
+			pipes[i-1][0] = nil
+		}
+	}
+
+	errs := make([]error, len(stages))
+	exitCodes := make([]int, len(stages))
+	for i, cmd := range cmds {
+		errs[i] = cmd.Wait()
+		if errs[i] != nil {
+			exitCodes[i] = -1
+			if exitErr, ok := errs[i].(*exec.ExitError); ok {
+				exitCodes[i] = exitErr.ExitCode()
+			}
+		}
+	}
+
+	// Portable pipefail: report the first non-zero stage failure, ignoring
+	// upstream SIGPIPE when the final stage exited cleanly.
+	for i, err := range errs {
+		if err == nil {
+			continue
+		}
+		if i < last && errs[last] == nil && (exitCodes[i] == 141 || strings.Contains(err.Error(), "broken pipe")) {
+			continue
+		}
+		return stderrBufs[i].String(), exitCodes[i], stages[i].formatErr(err, stderrBufs[i].String())
+	}
+	return "", 0, nil
+}
+
 func (c *_fwCmd) Output() (_fwCmdResult, error) {
+	if c.prev != nil {
+		var stdout bytes.Buffer
+		stderrStr, code, err := c.runPipeline(&stdout, false)
+		return _fwCmdResult{
+			Stdout:   stdout.String(),
+			Stderr:   stderrStr,
+			ExitCode: code,
+		}, err
+	}
 	cmd, cancel, err := c.prepare()
 	if err != nil {
 		return _fwCmdResult{ExitCode: -1}, err
@@ -767,6 +921,10 @@ func (c *_fwCmd) Decode(dst any) error {
 }
 
 func (c *_fwCmd) Run() error {
+	if c.prev != nil {
+		_, _, err := c.runPipeline(os.Stdout, true)
+		return err
+	}
 	cmd, cancel, err := c.prepare()
 	if err != nil {
 		return err
@@ -784,6 +942,10 @@ func (c *_fwCmd) Run() error {
 }
 
 func (c *_fwCmd) Quiet() error {
+	if c.prev != nil {
+		_, _, err := c.runPipeline(io.Discard, false)
+		return err
+	}
 	cmd, cancel, err := c.prepare()
 	if err != nil {
 		return err
@@ -847,11 +1009,18 @@ func (t *fwTranspiler) injectGenericTypes(code string, opts TranspileOptions) st
 }
 
 func (t *fwTranspiler) injectSupportCode(code string) string {
-	if !t.needsBreaker && !t.needsThrottle && !t.needsFanIn && !t.needsUnsafeCast && !t.needsContainsHelper && !t.needsColorHelper && !t.needsTimeBlock && !t.needsLogHelper && !t.needsCmdHelper && !t.needsFlagSliceHelper {
+	if !t.needsBreaker && !t.needsThrottle && !t.needsFanIn && !t.needsUnsafeCast && !t.needsContainsHelper && !t.needsColorHelper && !t.needsTimeBlock && !t.needsLogHelper && !t.needsCmdHelper && !t.needsFlagSliceHelper && len(t.hoistedRegexes) == 0 {
 		return code
 	}
 	var b strings.Builder
 	b.WriteString(code)
+	for _, hr := range t.hoistedRegexes {
+		b.WriteString("\nvar ")
+		b.WriteString(hr.name)
+		b.WriteString(" = regexp.MustCompile(")
+		b.WriteString(strconv.Quote(hr.pattern))
+		b.WriteString(")\n")
+	}
 	if t.needsBreaker {
 		b.WriteString(breakerHelperDef)
 	}
@@ -1005,6 +1174,9 @@ func (t *fwTranspiler) injectImports(code string) string {
 		addNeeded("bytes")
 		addNeeded("io")
 		addNeeded("os/exec")
+	}
+	if t.needsRegexp {
+		addNeeded("regexp")
 	}
 	if t.needsLogHelper {
 		addNeeded("strings")

@@ -346,6 +346,20 @@ func validateTryUsage(root *gotreesitter.Node, lang *gotreesitter.Language, src 
 			switch cur.Type(lang) {
 			case "statement_list", "source_file":
 				return true
+			case "retry_block":
+				if cur.ChildByFieldName("count", lang) == child || cur.ChildByFieldName("delay", lang) == child || cur.ChildByFieldName("backoff", lang) == child || cur.ChildByFieldName("context", lang) == child {
+					return false
+				}
+				return true
+			case "parallel_comprehension":
+				if cur.ChildByFieldName("expr", lang) == child {
+					return true
+				}
+				if cur.ChildByFieldName("workers", lang) == child || cur.ChildByFieldName("iterable", lang) == child || cur.ChildByFieldName("filter", lang) == child {
+					return true
+				}
+			case "concurrent_expression":
+				return true
 			case "fn_declaration", "lambda_expression":
 				if cur.ChildByFieldName("body", lang) == child {
 					return true
@@ -403,10 +417,37 @@ func validateTryUsage(root *gotreesitter.Node, lang *gotreesitter.Language, src 
 		return false
 	}
 
+	isShellPipelineNode := func(expr *gotreesitter.Node) bool {
+		cur := unwrapParens(expr)
+		if cur == nil {
+			return false
+		}
+		if cur.Type(lang) == "shell_command" {
+			return true
+		}
+		if cur.Type(lang) == "binary_expression" {
+			op := cur.ChildByFieldName("operator", lang)
+			if op != nil && text(op) == "|" {
+				left := unwrapParens(cur.ChildByFieldName("left", lang))
+				right := unwrapParens(cur.ChildByFieldName("right", lang))
+				if (left != nil && (left.Type(lang) == "shell_command" || left.Type(lang) == "binary_expression")) ||
+					(right != nil && right.Type(lang) == "shell_command") {
+					return true
+				}
+			}
+		}
+		if env != nil {
+			if typ, err := env.ResolveAt(root, cur, lang, src); err == nil && isFWCmdType(typ) {
+				return true
+			}
+		}
+		return false
+	}
+
 	validateTryNode := func(n *gotreesitter.Node) error {
 		isPostfix := n.Type(lang) == "postfix_try"
 		expr := unwrapParens(n.ChildByFieldName("expr", lang))
-		if expr == nil || (expr.Type(lang) != "call_expression" && expr.Type(lang) != "shell_command" && !isResultExpr(expr)) {
+		if expr == nil || (expr.Type(lang) != "call_expression" && expr.Type(lang) != "parallel_comprehension" && expr.Type(lang) != "concurrent_expression" && !isShellPipelineNode(expr) && !isResultExpr(expr)) {
 			if isPostfix {
 				return fmt.Errorf("? currently only supports direct call expressions, Result values, or command templates")
 			}
@@ -423,6 +464,23 @@ func validateTryUsage(root *gotreesitter.Node, lang *gotreesitter.Language, src 
 			switch cur.Type(lang) {
 			case "retry_block":
 				return nil
+			case "concurrent_expression":
+				return nil
+			case "parallel_comprehension":
+				// `?` inside the worker expression propagates into the parallel worker;
+				// `?` inside iterable/workers/filter propagates into the enclosing callable.
+				if exprField := cur.ChildByFieldName("expr", lang); exprField != nil {
+					inExpr := false
+					for p := n.Parent(); p != nil && p != cur; p = p.Parent() {
+						if p == exprField {
+							inExpr = true
+							break
+						}
+					}
+					if inExpr || n == exprField {
+						return nil
+					}
+				}
 			case "lambda_expression":
 				retNode := cur.ChildByFieldName("return_type", lang)
 				if retNode != nil {
@@ -732,8 +790,15 @@ func TranspileWithOptions(source []byte, opts TranspileOptions) (string, []Warni
 	var env *TypeEnv
 	if collected, collectErr := collectTypes(source); collectErr == nil {
 		_ = collected.LoadCollectedImports(findModuleDir(opts.SourceFile))
-		if len(scriptExtraImports) > 0 {
-			_ = collected.LoadImports(scriptExtraImports, findModuleDir(opts.SourceFile))
+		extraEnvImports := append([]string(nil), scriptExtraImports...)
+		if nodeTreeContainsType(root, lang, "duration_literal") {
+			extraEnvImports = append(extraEnvImports, "time")
+		}
+		if nodeTreeContainsType(root, lang, "regex_literal") {
+			extraEnvImports = append(extraEnvImports, "regexp")
+		}
+		if len(extraEnvImports) > 0 {
+			_ = collected.LoadImports(extraEnvImports, findModuleDir(opts.SourceFile))
 		}
 		env = collected
 	}
@@ -817,23 +882,27 @@ type fwTranspiler struct {
 	needsStrings         bool
 	needsSlices          bool
 	needsContainsHelper  bool
-	needsSlog            bool   // log/slog import
-	needsContext         bool   // context import (for slog.Log with trace level)
-	needsLogHelper       bool   // pretty-print handler + init (defines _fwLevelTrace const)
-	needsColorHelper     bool   // fwcolor() helper
-	needsTimeBlock       bool   // tree-drawing prefix helper
-	needsFlagHelper      bool   // auto-injected -v/--quiet flags
-	needsFlag            bool   // flag import
-	needsFlagSliceHelper bool   // _fwStringSliceFlag helper
-	needsCmdHelper       bool   // _fwCmd helper for $`...`
-	fileUsesLogging      bool   // true if file contains log statements/config
-	logConfigLevel       string // from log.config! directive
-	logConfigFormat      string // from log.config! directive
-	logConfigTime        string // from log.config! directive
-	timeBlockCounter     int    // unique var names for time blocks
-	lintRan              bool   // true if lint already ran; skip duplicate checks
-	implReceiver         string // non-empty when inside an impl block
-	implLocked           bool   // true when inside a locked impl block
+	needsSlog            bool // log/slog import
+	needsContext         bool // context import (for slog.Log with trace level)
+	needsLogHelper       bool // pretty-print handler + init (defines _fwLevelTrace const)
+	needsColorHelper     bool // fwcolor() helper
+	needsTimeBlock       bool // tree-drawing prefix helper
+	needsFlagHelper      bool // auto-injected -v/--quiet flags
+	needsFlag            bool // flag import
+	needsFlagSliceHelper bool // _fwStringSliceFlag helper
+	needsCmdHelper       bool // _fwCmd helper for $`...`
+	needsRegexp          bool // regexp import
+	hoistedRegexes       []hoistedRegex
+	hoistedRegexMap      map[string]string
+	fileUsesLogging      bool               // true if file contains log statements/config
+	logConfigLevel       string             // from log.config! directive
+	logConfigFormat      string             // from log.config! directive
+	logConfigTime        string             // from log.config! directive
+	timeBlockCounter     int                // unique var names for time blocks
+	lintRan              bool               // true if lint already ran; skip duplicate checks
+	implReceiver         string             // non-empty when inside an impl block
+	implLocked           bool               // true when inside a locked impl block
+	implCacheNode        *gotreesitter.Node // optional cache modifier inherited from impl block
 	structMutexInfo      map[string]structLockMeta
 	lockedMethods        map[string]map[string]bool
 	lockedFuncs          map[string]bool
@@ -1330,7 +1399,7 @@ func (t *fwTranspiler) emitTryAssignment(lhs []string, op string, tryNode *gotre
 		fmt.Fprintf(&b, "%s %s %s.Unwrap()", strings.Join(lhs, ", "), op, resVar)
 		return b.String()
 	}
-	if t.nodeType(expr) == "shell_command" {
+	if t.isFWCmdExpr(expr) {
 		callText += ".Text()"
 	}
 	var b strings.Builder
@@ -1384,6 +1453,14 @@ func (t *fwTranspiler) emit(n *gotreesitter.Node) string {
 		return t.emitMapComprehension(n)
 	case "shell_command":
 		return t.emitShellCommand(n)
+	case "duration_literal":
+		return t.emitDurationLiteral(n)
+	case "size_literal":
+		return t.emitSizeLiteral(n)
+	case "regex_literal":
+		return t.emitRegexLiteral(n)
+	case "binary_expression":
+		return t.emitBinaryExpression(n)
 	case "flags_block":
 		return t.emitFlagsBlock(n)
 	case "in_expression":
@@ -1444,6 +1521,8 @@ func (t *fwTranspiler) emit(n *gotreesitter.Node) string {
 		return t.emitRepeat(n)
 	case "list_comprehension":
 		return t.emitListComprehension(n)
+	case "parallel_comprehension":
+		return t.emitParallelComprehension(n)
 	case "swap_statement":
 		return t.emitSwap(n)
 	case "function_declaration":
@@ -1488,6 +1567,8 @@ func (t *fwTranspiler) emit(n *gotreesitter.Node) string {
 		return t.emitSelectorExpression(n)
 	case "concurrent_block":
 		return t.emitConcurrent(n)
+	case "concurrent_expression":
+		return t.emitConcurrentExpression(n)
 	case "throttle_block":
 		return t.emitThrottle(n)
 	case "retry_block":
@@ -2124,7 +2205,7 @@ func (t *fwTranspiler) emitPostfixTry(n *gotreesitter.Node) string {
 	exprType := t.resolvedType(expr)
 
 	var b strings.Builder
-	if t.nodeType(expr) == "shell_command" {
+	if t.isFWCmdExpr(expr) {
 		fmt.Fprintf(&b, "if %s := %s.Run(); %s != nil {\n\t%s\n}", errName, callText, errName, t.tryReturnStatement(errName))
 		return b.String()
 	}
@@ -3034,11 +3115,14 @@ func (t *fwTranspiler) emitImplBlock(n *gotreesitter.Node) string {
 
 	previousReceiver := t.implReceiver
 	previousLocked := t.implLocked
+	previousCache := t.implCacheNode
 	t.implReceiver = t.text(typeNode)
 	t.implLocked = t.childByField(n, "locked") != nil
+	t.implCacheNode = t.childByField(n, "cache")
 	defer func() {
 		t.implReceiver = previousReceiver
 		t.implLocked = previousLocked
+		t.implCacheNode = previousCache
 	}()
 
 	var out strings.Builder

@@ -61,11 +61,13 @@ func resolveAtNode(env *TypeEnv, node, target *gotreesitter.Node, lang *gotreesi
 		return false, nil, nil
 	case "if_let_statement":
 		return resolveIfLetAt(env, node, target, lang, src)
+	case "guard_let_statement":
+		return resolveGuardLetAt(env, node, target, lang, src)
 	case "for_in_statement":
 		return resolveForInAt(env, node, target, lang, src)
 	case "for_in_index_statement":
 		return resolveForInIndexAt(env, node, target, lang, src)
-	case "list_comprehension":
+	case "list_comprehension", "parallel_comprehension":
 		return resolveListComprehensionAt(env, node, target, lang, src)
 	default:
 		for i := 0; i < int(node.NamedChildCount()); i++ {
@@ -117,6 +119,25 @@ func resolveIfLetAt(env *TypeEnv, node, target *gotreesitter.Node, lang *gotrees
 	}
 	if len(blocks) > 1 && containsNode(blocks[1], target) {
 		return resolveAtNode(env, blocks[1], target, lang, src)
+	}
+	return false, nil, nil
+}
+
+func resolveGuardLetAt(env *TypeEnv, node, target *gotreesitter.Node, lang *gotreesitter.Language, src []byte) (bool, Type, error) {
+	value := node.ChildByFieldName("value", lang)
+	whereNode := node.ChildByFieldName("where", lang)
+	body := node.ChildByFieldName("body", lang)
+	if containsNode(value, target) {
+		return resolveAtNode(env, value, target, lang, src)
+	}
+	if whereNode != nil && containsNode(whereNode, target) {
+		env.PushScope()
+		defer env.PopScope()
+		registerSequentialBindings(env, node, lang, src)
+		return resolveAtNode(env, whereNode, target, lang, src)
+	}
+	if body != nil && containsNode(body, target) {
+		return resolveAtNode(env, body, target, lang, src)
 	}
 	return false, nil, nil
 }

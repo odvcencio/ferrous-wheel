@@ -123,15 +123,23 @@ flags! {
 	dry_run: bool = false, short: "n", "preview"
 }
 fn greet(name: string = "world") -> string => f"hello {name}"
+memo fn fib(n: int) -> int => n < 2 ? n : fib(n - 1) + fib(n - 2)
+cached(ttl: 30s, singleflight) fn load(k: string) -> string => k
 let mut xs = [1, 2, 3]
 let { host, port: pt } = cfg
 let [head, ...rest] = xs
 let m = map{"ok": true}
 let sq = map{n: n * n for n in 1..=4}
+let par = parallel(2) [x * 2 for i, x in xs if x > 1]
+let (a, b) = concurrent(greet("a"), greet("b"))
+let buf = 64KB
+let d = 250ms
+let re = r` + "`^hello\\s+(?P<who>\\w+)$`" + `
 let out = $` + "`echo {host}`" + `?
 let ok = 2 in 1..=5
 let missing = 9 !in 1..=5
 if let Some(v) = opt { _ = v }
+guard let cleaned = trim(host) where cleaned != "" else return
 let n = parse("x") or err => { return 0 }
 info "status", s: color.green("ok")
 `)
@@ -150,7 +158,7 @@ info "status", s: color.green("ok")
 			captured[cap.Name]++
 		}
 	}
-	for _, want := range []string{"comment", "keyword", "function", "variable.parameter", "variable.definition", "property", "string.special", "operator", "function.builtin"} {
+	for _, want := range []string{"comment", "keyword", "function", "variable.parameter", "variable.definition", "property", "string.special", "operator", "function.builtin", "number"} {
 		if captured[want] == 0 {
 			t.Errorf("expected capture %q to match scripting sample, got %+v", want, captured)
 		}

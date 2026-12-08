@@ -10,6 +10,10 @@
 
 ;; ─── Functions & calls ───────────────────────────────────────────────────────
 (fn_declaration "locked" @keyword)
+(fn_cache_modifier "memo" @keyword)
+(fn_cache_modifier "cached" @keyword)
+(fn_cache_opt key: (identifier) @property)
+(fn_cache_opt flag: (identifier) @constant)
 (fn_declaration "fn" @keyword)
 (fn_declaration name: (identifier) @function)
 (fn_declaration "->" @operator)
@@ -106,6 +110,9 @@
 
 (fstring) @string.special
 (shell_command) @string.special
+(regex_literal) @string.special
+(duration_literal) @number
+(size_literal) @number
 
 (range_expression [".." "..="] @operator)
 
@@ -116,6 +123,13 @@
 (list_comprehension "if" @keyword)
 (list_comprehension index: (identifier) @variable.definition)
 (list_comprehension var: (identifier) @variable.definition)
+
+(parallel_comprehension "parallel" @keyword)
+(parallel_comprehension "for" @keyword)
+(parallel_comprehension "in" @keyword)
+(parallel_comprehension "if" @keyword)
+(parallel_comprehension index: (identifier) @variable.definition)
+(parallel_comprehension var: (identifier) @variable.definition)
 
 (pipeline_expression "|>" @operator)
 (pipeline_expression right: (identifier) @function)
@@ -137,6 +151,7 @@
 (guard_let_statement "let" @keyword)
 (guard_let_statement "mut" @keyword)
 (guard_let_statement pattern: (identifier) @variable.definition)
+(guard_let_statement "where" @keyword)
 (guard_let_statement "else" @keyword)
 
 (unless_statement "unless" @keyword)
@@ -205,6 +220,7 @@
 (fan_in_expression "in" @keyword)
 
 (concurrent_block "concurrent" @keyword)
+(concurrent_expression "concurrent" @keyword)
 
 (throttle_block "throttle" @keyword)
 (throttle_block "burst" @keyword)

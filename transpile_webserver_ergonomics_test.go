@@ -331,6 +331,42 @@ fn bad() {
 	if err == nil || !strings.Contains(err.Error(), "immutable") {
 		t.Fatalf("expected immutability error on non-mut guard let binding, got: %v", err)
 	}
+
+	fwWhere := `import "strings"
+
+struct Item { val: int }
+
+fn optNum(ok: bool, v: int) -> Option[int] {
+	if ok { return Some(v) }
+	None()
+}
+
+fn ptrItem(ok: bool, v: int) -> *Item {
+	if ok { return &Item{val: v} }
+	nil
+}
+
+fn clean(s: string) -> string {
+	guard let trimmed = strings.TrimSpace(s) where trimmed != "" else return "empty"
+	trimmed
+}
+
+fn posOpt(ok: bool, v: int) -> int {
+	guard let Some(n) = optNum(ok, v) where n > 0 else return -1
+	n
+}
+
+fn posPtr(ok: bool, v: int) -> int {
+	guard let p = ptrItem(ok, v) where p.val > 0 else return -2
+	p.val
+}
+
+fmt.Println(f"{clean("  hi  ")}|{clean("   ")}|{posOpt(true, 9)}|{posOpt(true, -3)}|{posOpt(false, 9)}|{posPtr(true, 7)}|{posPtr(true, 0)}|{posPtr(false, 7)}")
+`
+	stdoutWhere, _ := compileAndRunFW(t, fwWhere)
+	if strings.TrimSpace(stdoutWhere) != "hi|empty|9|-1|-1|7|-2|-2" {
+		t.Fatalf("guard let where got %q", strings.TrimSpace(stdoutWhere))
+	}
 }
 
 func TestFnImplicitReturnAndContextualNoneErrAndWebBatteries(t *testing.T) {

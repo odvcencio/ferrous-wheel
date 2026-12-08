@@ -209,9 +209,35 @@ var info struct { Name string `json:"name"` }
 $`gh repo view --json name`.Decode(&info)?                   // JSON stdout -> struct
 ```
 
-Available chainable methods: `.Cwd(dir)` / `.Dir(dir)`, `.Env(k, v)`, `.Stdin(r)`, `.StdinString(s)`, `.Timeout(d)`.
+Available chainable methods: `.Cwd(dir)` / `.Dir(dir)`, `.Env(k, v)`, `.Stdin(r)`, `.StdinString(s)`, `.Timeout(d)` (supports duration literals like `5s`, `250ms`), and `.Pipe(next)`.
+Multi-stage pipelines connect natively with `|` (wired directly via `os.Pipe()`, no `/bin/sh`, portable `pipefail` semantics):
+
+```fw
+let top = ($`git log --format=%an` | $`sort` | $`uniq -c` | $`sort -rn` | $`head -5`)?
+```
+
 Available execution methods: `.Text()`, `.Raw()`, `.Bytes()`, `.Lines()`, `.Output()`, `.Decode(&dst)`, `.Run()`, `.Quiet()`, `.Ok()`.
 Inside ``$`...` ``, double quotes group spaces while still interpolating `{expr}`, and single quotes preserve literal text.
+
+### Duration, Byte-Size, and Hoisted Regex Literals
+
+- **Durations** (`ns`, `us`, `µs`, `ms`, `s`, `m`, `h`, `d`, including decimals like `1.5s`): compile directly to `time.Duration` and auto-import `time`.
+- **Byte sizes** (`B`, `KB`, `KiB`, `MB`, `MiB`, `GB`, `GiB`, `TB`, `TiB`): compile to exact untyped integer byte counts (`16MB` -> `16777216`), working with `arena scratch 16MB`, `make([]byte, 64KB)`, and integer parameters.
+- **Regex literals** (``r`...` ``): validated at transpile time, deduplicated, and hoisted once to package-level `regexp.MustCompile(...)` variables (auto-importing `regexp`).
+
+### Compiler-owned `memo` and `cached` functions
+
+Synthesize thread-safe (`sync.RWMutex`) typed caches for pure or expensive functions and `impl` / `locked impl` methods — with optional `ttl:`, `max:`, and `singleflight` request coalescing (never holding cache locks across recursive calls and never caching errors or `Err(...)` results):
+
+```fw
+memo fn fib(n: int) -> int => n < 2 ? n : fib(n - 1) + fib(n - 2)
+
+cached(ttl: 30s, max: 256, singleflight) locked impl Store {
+    fn lookup(self, key: string) -> (Item, error) {
+        loadFromDisk(key)
+    }
+}
+```
 
 ### Declarative CLI flags (`flags!`)
 
@@ -418,7 +444,7 @@ fn kind(ext: string) -> string => match ext {
 }
 ```
 
-`match` supports newline-separated or comma-separated arms, `|` multi-pattern arms, `_` catch-alls, variable binders with guards (`n if n > 0`), enum variant payload destructuring, `Result[T]` (`Ok(v)`/`Err(e)`) and `Option[T]` (`Some(v)`/`None`) patterns, multi-statement block arms, and void statement-position matches.
+`match` supports newline-separated or comma-separated arms, `|` multi-pattern arms, `_` catch-alls, variable binders with guards (`n if n > 0`), enum variant payload destructuring, `Result[T]` (`Ok(v)`/`Err(e)`) and `Option[T]` (`Some(v)`/`None`) patterns, hoisted regex patterns with named capture bindings (`r`^(?P<level>\w+):\s+(?P<msg>.+)$` if level != "DEBUG" => ...`), multi-statement block arms, and void statement-position matches.
 
 ### If-let — conditional binding and variant destructuring
 
@@ -440,10 +466,11 @@ if let Blue(n) = color {
 }
 ```
 
-`guard let` extends `guard ... else ...` to unwrap `Option[T]`, `Result[T]`, enum variants, map comma-ok lookups (`m[k]`), or nilable pointers directly into the enclosing scope:
+`guard let` extends `guard ... else ...` to unwrap `Option[T]`, `Result[T]`, enum variants, map comma-ok lookups (`m[k]`), or nilable pointers directly into the enclosing scope — with an optional `where <cond>` predicate clause (for both unwrapped variants and plain bindings):
 
 ```fw
 guard let Some(task) = store.get(id) else return c.NotFound("missing")
+guard let title = strings.TrimSpace(req.Title) where title != "" else return c.BadRequest("title is required")
 guard let val = scores["alpha"] else return c.BadRequest("missing score")
 guard let mut cfg = loadConfig() else return errors.New("no config")
 ```
@@ -762,7 +789,16 @@ for event in merged {
 }
 ```
 
-### Structured concurrency
+### Bounded `parallel` comprehensions and `concurrent(...)` fan-out
+
+Run parallel map/filter comprehensions with deterministic order and optional worker caps (`parallel(N) [...]?`), or fan out heterogeneous branches into typed tuples (`concurrent(a()?, b()?)?`):
+
+```fw
+let pages = parallel(8) [fetchPage(ctx, u)? for u in urls if u != ""]?
+let (users, orders, stats) = concurrent(fetchUsers(ctx)?, fetchOrders(ctx)?, fetchStats(ctx)?)?
+```
+
+For statement-oriented parallel assignments, use `concurrent { ... }`:
 
 ```fw
 var users []User

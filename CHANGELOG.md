@@ -2,8 +2,15 @@
 
 ## Unreleased
 
-### Webserver & concurrency ergonomics
+### Webserver, systems, & concurrency ergonomics
 
+- **Power-Tool Wave 1 (`memo`/`cached`, `parallel`, `concurrent(...)`, durations/sizes, command pipes, regex `match`, `guard let ... where`)**:
+  - Added `guard let [mut] ... where <cond> else ...` predicates for both plain bindings and variant/nilable unwraps (see updated [examples/webserver.fw](examples/webserver.fw)).
+  - Added first-class decimal duration literals (`ns`, `us`, `µs`, `ms`, `s`, `m`, `h`, `d`, including fractional values like `1.5s`) and uppercase binary byte-size literals (`B`, `KB`, `MB`, `GB`, `TB`, `KiB`..`TiB`), with native duration support in `retry delay` and `breaker cooldown`.
+  - Added compiler-owned `memo` and `cached(ttl:, max:, singleflight)` modifiers for functions and `impl`/`locked impl` methods — with `sync.RWMutex` + lock-free recursive execution, panic-safe singleflight request coalescing, capacity/TTL eviction, pointer-receiver isolation, and success-only caching for `(T, error)` and `Result[T]`.
+  - Added bounded order-preserving `parallel([N]) [... for ...]` comprehensions and value-returning `concurrent(a, b, ...)` tuple expressions supporting nested `?` error propagation alongside full `-race` safety.
+  - Added argv-safe native OS command pipelines (``$`...` | $`...` `` wired via `os.Pipe()`, zero `/bin/sh`, portable `pipefail`, `--policy` `denyProcess` enforcement).
+  - Added transpile-time-validated, deduplicated package-hoisted regex literals (``r`...` ``) with named capture binding + guards inside `match` arms (see [examples/powertool.fw](examples/powertool.fw)).
 - **`guard let` early-exit unwrapping**: Bind `Some(v)`, `Ok(v)`, `Err(e)`, enum variants, map comma-ok lookups (`m[k]`), `Option[T]` identifiers, and nilable pointers with `guard let [mut] ... else ...`, integrated with `TypeEnv` scoping and immutability/shadowing lints.
 - **Implicit `fn` tail returns & contextual `None()`/`Err(e)`**: `fn` blocks ending in a value expression return it automatically, bare `None()` / `Err(e)` infer type parameters from enclosing `fn`/`match`/`return` expectations, and `Option[T]`/`Result[T]` gain `.UnwrapOrElse(...)` and `.OkOr(err)` with full method type resolution.
 - **First-class `struct` declarations**: `struct Name[T] { Field: Type \`tag\` }` lowers to standard Go structs cleanly at package or local scope.
