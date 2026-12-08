@@ -359,3 +359,63 @@ fmt.Println(f"{direct}|{m1}|{m2}|{om1}|{om2}|{gotSome}|{gotErr}|{gotBlue}|{color
 		t.Fatalf("expected %q, got %q", want, strings.TrimSpace(stdout))
 	}
 }
+
+func TestVoidMatchIfChainNoFallthroughAndBuiltinTypes(t *testing.T) {
+	fw := `fn lookup(id: int) -> Option[string] {
+	if id == 1 {
+		return Some("alpha")
+	}
+	return None[string]()
+}
+
+fn check(n: int) -> Result[int] {
+	if n > 0 {
+		return Ok(n * 2)
+	}
+	return Err[int](errors.New("bad"))
+}
+
+var out = make([]string, 0)
+
+fn record(s: string) {
+	out = append(out, s)
+}
+
+let _ = len(out)
+
+match lookup(1) {
+	Some(v) => {
+		let tag = "some:" + v
+		record(tag)
+	}
+	None => record("none")
+}
+
+match lookup(999) {
+	Some(v) => record("some:" + v)
+	None => { record("none") }
+}
+
+match check(5) {
+	Ok(v) => { out = append(out, f"ok:{v}") }
+	Err(e) => { out = append(out, f"err:{e.Error()}") }
+}
+
+match check(-1) {
+	Ok(v) => { out = append(out, f"ok:{v}") }
+	Err(e) => { out = append(out, f"err:{e.Error()}") }
+}
+
+let copied = match true {
+	true => append([]string(nil), out...)
+	false => make([]string, 0)
+}
+
+fmt.Println(strings.Join(copied, "|"))
+`
+	stdout, _ := compileAndRunFW(t, fw)
+	want := "some:alpha|none|ok:10|err:bad"
+	if strings.TrimSpace(stdout) != want {
+		t.Fatalf("expected %q, got %q", want, strings.TrimSpace(stdout))
+	}
+}

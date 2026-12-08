@@ -2608,7 +2608,7 @@ func (t *fwTranspiler) emitMatch(n *gotreesitter.Node) string {
 		allVoid := true
 		for _, arm := range arms {
 			if t.nodeType(arm.body) == "block" {
-				if t.blockLastExpr(arm.body) != nil {
+				if last := t.blockLastExpr(arm.body); last != nil && !t.isVoidCallExpr(last) && !t.isMultiReturnStmtCall(last) {
 					allVoid = false
 					break
 				}
@@ -2674,7 +2674,14 @@ func (t *fwTranspiler) emitMatch(n *gotreesitter.Node) string {
 	emitArmBody := func(body *gotreesitter.Node) string {
 		if t.nodeType(body) == "block" {
 			if isVoidMatch {
-				return strings.TrimSpace(stripOuterBraces(t.emitBlock(body)))
+				inner := strings.TrimSpace(stripOuterBraces(t.emitBlock(body)))
+				if blockEndsWithReturn(body, t.lang) {
+					return inner
+				}
+				if inner == "" {
+					return "return"
+				}
+				return inner + "\nreturn"
 			}
 			if blockEndsWithReturn(body, t.lang) {
 				return strings.TrimSpace(stripOuterBraces(t.emitBlock(body)))
@@ -2692,7 +2699,10 @@ func (t *fwTranspiler) emitMatch(n *gotreesitter.Node) string {
 		}
 		exprOut := t.emitExprValue(body)
 		if isVoidMatch {
-			return exprOut
+			if exprOut == "" {
+				return "return"
+			}
+			return exprOut + "\nreturn"
 		}
 		return "return " + exprOut
 	}

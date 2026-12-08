@@ -1631,6 +1631,9 @@ func (t *fwTranspiler) emitLet(n *gotreesitter.Node) string {
 		t.registerLetBinding(name, regType, isMut)
 		return fmt.Sprintf("var %s %s = %s", name, t.text(typeNode), valOut)
 	}
+	if name == "_" {
+		return fmt.Sprintf("_ = %s", valOut)
+	}
 	t.registerLetBinding(name, t.resolvedType(n), isMut)
 	return fmt.Sprintf("%s := %s", name, valOut)
 }

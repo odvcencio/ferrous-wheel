@@ -201,6 +201,20 @@ func (e *TypeEnv) Resolve(n *gotreesitter.Node, lang *gotreesitter.Language, src
 			switch text(fn) {
 			case "len", "cap", "copy":
 				return Primitive("int"), nil
+			case "append":
+				if args := field("arguments"); args != nil && args.NamedChildCount() >= 1 {
+					return e.Resolve(args.NamedChild(0), lang, src)
+				}
+			case "make":
+				if args := field("arguments"); args != nil && args.NamedChildCount() >= 1 {
+					return e.resolveTypeExpr(args.NamedChild(0), lang, src)
+				}
+			case "new":
+				if args := field("arguments"); args != nil && args.NamedChildCount() >= 1 {
+					if elem, err := e.resolveTypeExpr(args.NamedChild(0), lang, src); err == nil {
+						return &PointerType{Elem: elem}, nil
+					}
+				}
 			case "string", "bool", "byte", "rune",
 				"int", "int8", "int16", "int32", "int64",
 				"uint", "uint8", "uint16", "uint32", "uint64", "uintptr",
