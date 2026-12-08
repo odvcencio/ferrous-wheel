@@ -478,7 +478,8 @@ func networkImport(importPath string) bool {
 		importPath == "net/rpc" || strings.HasPrefix(importPath, "net/rpc/") || importPath == "net/smtp" ||
 		importPath == "crypto/tls" || importPath == "golang.org/x/net" ||
 		strings.HasPrefix(importPath, "golang.org/x/net/") || importPath == "google.golang.org/grpc" ||
-		strings.HasPrefix(importPath, "google.golang.org/grpc/")
+		strings.HasPrefix(importPath, "google.golang.org/grpc/") ||
+		importPath == "m31labs.dev/ferrous-wheel/web"
 }
 
 func filePathArgs(importPath, method string) ([]int, bool) {

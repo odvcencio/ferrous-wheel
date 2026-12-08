@@ -187,7 +187,7 @@ let lines = strings.Split(strings.TrimSpace(string(raw)), "\n")
 fmt.Println(f"go.mod has {len(lines)} lines")
 ```
 
-- **Auto-imports in script mode**: Unqualified references to common Go stdlib packages (`bufio`, `bytes`, `context`, `errors`, `exec`, `filepath`, `flag`, `fmt`, `http`, `io`, `json`, `maps`, `math`, `os`, `regexp`, `slices`, `sort`, `strconv`, `strings`, `sync`, `time`, `url`) as well as `ops` and `hostfs` are imported automatically — including inside `f"..."` and ``$`...` `` interpolations — unless shadowed by a local declaration.
+- **Auto-imports in script mode**: Unqualified references to common Go stdlib packages (`bufio`, `bytes`, `context`, `errors`, `exec`, `filepath`, `flag`, `fmt`, `http`, `io`, `json`, `maps`, `math`, `os`, `regexp`, `slices`, `sort`, `strconv`, `strings`, `sync`, `time`, `url`) as well as `ops`, `hostfs`, and `web` are imported automatically — including inside `f"..."` and ``$`...` `` interpolations — unless shadowed by a local declaration.
 - **Top-level `?` and `defer!`**: Work directly at script scope, and `fn main() -> error` / `func main() error` wrap cleanly into standard Go `main()`.
 
 ### Argv-safe command templates (``$`...` `` / `$"..."`)
@@ -246,7 +246,23 @@ fn main {
 }
 ```
 
-Single-expression `=>` bodies infer their return type automatically. Inside `impl` blocks, methods support `self`, `mut self` (pointer receiver), and `Self` as the receiver type alias.
+Single-expression `=>` bodies infer their return type automatically. Inside `impl` blocks, methods support `self`, `mut self` (pointer receiver), and `Self` as the receiver type alias. Calling lambdas with inferred contextual signatures (such as `http.HandlerFunc(fn(w, r) { ... })` or `app.Get("/health", fn(c) => ...)`) infer parameter and return types automatically, and lambdas returning `error` or `Result[T]` support `?`.
+
+### Single-file HTTP servers (`web`)
+
+The zero-dependency auto-imported `web` micro-package (`m31labs.dev/ferrous-wheel/web`) wraps Go's `net/http` `ServeMux` with typed context helpers, route groups/middleware, JSON binding, automatic `HTTPError` JSON responses, panic recovery, `log/slog` request logging, and graceful `SIGINT`/`SIGTERM` shutdown. Standalone `.fw` scripts work completely offline outside any Go module (see [examples/webserver.fw](examples/webserver.fw)):
+
+```fw
+struct CreateTask { Title: string `json:"title"` }
+
+let app = web.New()
+app.Get("/health", fn(c) => c.JSON(map{"ok": true}))
+app.Post("/tasks", fn(c) {
+    let req = web.Bind[CreateTask](c)?
+    c.Created(store.add(req.Title))
+})
+app.Listen(":8080")?
+```
 
 ---
 
@@ -277,6 +293,32 @@ derive Stringer for Direction   // generates String() string
 derive JSON for Direction       // generates MarshalJSON / UnmarshalJSON
 derive Equal for Direction      // generates Equal(other Direction) bool
 ```
+
+### First-class `struct` declarations and `locked fn` / `locked impl`
+
+Declare structs with colon-typed fields and optional struct tags, and let the compiler manage `sync.RWMutex` / `sync.Mutex` locking with compile-time self-deadlock checks:
+
+```fw
+struct TaskStore {
+    next:  int
+    tasks: []Task
+}
+
+locked impl TaskStore {
+    fn list(self) -> []Task => append([]Task(nil), self.tasks...) // emits RLock / defer RUnlock
+
+    fn add(mut self, title: string) -> Task {                      // emits Lock / defer Unlock
+        self.next += 1
+        let t = Task{ID: self.next, Title: title}
+        self.tasks = append(self.tasks, t)
+        return t
+    }
+}
+```
+
+- When a struct has no explicit `sync.Mutex` / `sync.RWMutex` field, `locked impl` or `locked fn` synthesizes `_fwMu sync.RWMutex` automatically and forces pointer receivers so mutexes are never copied by value.
+- `self` acquires `RLock`/`RUnlock` (on `sync.RWMutex`) while `mut self` acquires `Lock`/`Unlock`. Standalone top-level `locked fn` uses a synthesized package-level `sync.Mutex`.
+- Direct calls from a locked method to another locked method on `self` (or direct recursion inside a standalone `locked fn`) are rejected at compile time so non-reentrant Go mutexes cannot self-deadlock.
 
 ### Impl blocks — group methods with their type
 

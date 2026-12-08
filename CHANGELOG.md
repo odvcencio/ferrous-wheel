@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Webserver & concurrency ergonomics
+
+- **First-class `struct` declarations**: `struct Name[T] { Field: Type \`tag\` }` lowers to standard Go structs cleanly at package or local scope.
+- **`locked fn` and `locked impl`**: Automatic lock/unlock guards with `self` -> `RLock`/`defer RUnlock`, `mut self` -> `Lock`/`defer Unlock`, auto-synthesized `sync.RWMutex` when no explicit mutex field exists, package-level `sync.Mutex` for standalone `locked fn`, pointer-receiver enforcement, and compile-time self-deadlock rejection.
+- **Imported method typing & contextual lambdas**: `TypeEnv` now indexes exported methods on Go named and interface types (`NamedType.Methods` / `InterfaceType.Methods`), enabling chained imported single-`error` `or` handling, typed `fn(w, r)` / `fn(c)` lambdas in Go `http` and `web` APIs, `?` inside `error`/`Result`-returning lambdas, and implicit tail-expression returns.
+- **Zero-dependency `web` micro-package**: Auto-imported `m31labs.dev/ferrous-wheel/web` with `App`/`Group` routing, `Context` helpers, `web.Bind[T]`, structured JSON `HTTPError` responses, panic recovery, `log/slog` request logging, `SIGINT`/`SIGTERM` graceful shutdown, offline standalone script embedding, `--policy` `denyNetwork` coverage, and [examples/webserver.fw](examples/webserver.fw).
+- **Compiler fixes**: Fixed void statement-position `match` arm fall-through (`emitMatch`), `let _ = expr` emitting `_ = expr`, and Go `append`/`make`/`new` builtin type resolution.
+
 ## v0.9.0 — 2026-12-07
 
 ### Scripting ergonomics & CLI runner

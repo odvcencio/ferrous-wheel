@@ -274,6 +274,8 @@ func (c *collector) visitNode(n *gotreesitter.Node) {
 		c.collectFn(n)
 	case "type_declaration":
 		c.collectTypeDecl(n)
+	case "struct_declaration":
+		c.collectFWStruct(n)
 	case "enum_declaration":
 		c.collectEnum(n)
 	case "var_declaration":
@@ -558,6 +560,34 @@ func (c *collector) collectTypeSpec(n *gotreesitter.Node) {
 		}, nameNode)
 	}
 	// Other type specs (interfaces, aliases) can be added later
+}
+
+func (c *collector) collectFWStruct(n *gotreesitter.Node) {
+	nameNode := c.childByField(n, "name")
+	if nameNode == nil {
+		return
+	}
+	name := c.text(nameNode)
+	fields := make(map[string]Type)
+	for i := 0; i < int(n.NamedChildCount()); i++ {
+		child := n.NamedChild(i)
+		if child == nil || c.nodeType(child) != "struct_field_decl" {
+			continue
+		}
+		fnNode := c.childByField(child, "name")
+		ftNode := c.childByField(child, "type")
+		if fnNode == nil || ftNode == nil {
+			continue
+		}
+		if pt := parseTypeString(c.text(ftNode)); pt != nil {
+			fields[c.text(fnNode)] = pt
+		}
+	}
+	c.registerStruct(name, &StructType{
+		Name:       name,
+		Fields:     fields,
+		Comparable: true,
+	}, nameNode)
 }
 
 // extractStructFields walks a struct_type's field_declaration_list.

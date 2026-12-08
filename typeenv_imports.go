@@ -16,36 +16,89 @@ func (e *TypeEnv) LoadImports(paths []string, moduleDir string) error {
 		return nil
 	}
 
-	cfg := &packages.Config{
-		Mode: packages.NeedTypes | packages.NeedName,
-		Dir:  moduleDir,
-	}
-
-	pkgs, err := packages.Load(cfg, paths...)
-	if err != nil {
-		return fmt.Errorf("load packages: %w", err)
-	}
-
-	for _, pkg := range pkgs {
-		if len(pkg.Errors) > 0 {
-			return fmt.Errorf("package %s: %v", pkg.PkgPath, pkg.Errors[0])
-		}
-		if pkg.Types == nil {
+	var otherPaths []string
+	hasWeb := false
+	for _, p := range paths {
+		if p == "m31labs.dev/ferrous-wheel/web" {
+			hasWeb = true
 			continue
 		}
-		scope := buildImportScope(pkg.Types)
-		e.imports[pkg.Name] = scope
-		if _, ok := e.importPathMap[pkg.Name]; !ok {
-			e.importPathMap[pkg.Name] = pkg.PkgPath
+		otherPaths = append(otherPaths, p)
+	}
+
+	registerBuiltinWeb := func() {
+		scope := builtinWebImportScope()
+		e.imports["web"] = scope
+		if _, ok := e.importPathMap["web"]; !ok {
+			e.importPathMap["web"] = "m31labs.dev/ferrous-wheel/web"
 		}
 		for alias, path := range e.importPathMap {
-			if path == pkg.PkgPath {
-				if alias == pkg.Name {
+			if path == "m31labs.dev/ferrous-wheel/web" {
+				if alias == "web" {
 					e.imports[alias] = scope
 					continue
 				}
-				e.imports[alias] = importScopeWithAlias(scope, pkg.Name, alias)
+				e.imports[alias] = importScopeWithAlias(scope, "web", alias)
 			}
+		}
+	}
+
+	loadList := func(list []string, allowWebFallback bool) error {
+		if len(list) == 0 {
+			return nil
+		}
+		cfg := &packages.Config{
+			Mode: packages.NeedTypes | packages.NeedName,
+			Dir:  moduleDir,
+		}
+		pkgs, err := packages.Load(cfg, list...)
+		if err != nil {
+			if allowWebFallback {
+				registerBuiltinWeb()
+				return nil
+			}
+			return fmt.Errorf("load packages: %w", err)
+		}
+		for _, pkg := range pkgs {
+			if len(pkg.Errors) > 0 {
+				if allowWebFallback && pkg.PkgPath == "m31labs.dev/ferrous-wheel/web" {
+					registerBuiltinWeb()
+					continue
+				}
+				return fmt.Errorf("package %s: %v", pkg.PkgPath, pkg.Errors[0])
+			}
+			if pkg.Types == nil {
+				if allowWebFallback && pkg.PkgPath == "m31labs.dev/ferrous-wheel/web" {
+					registerBuiltinWeb()
+				}
+				continue
+			}
+			scope := buildImportScope(pkg.Types)
+			e.imports[pkg.Name] = scope
+			if _, ok := e.importPathMap[pkg.Name]; !ok {
+				e.importPathMap[pkg.Name] = pkg.PkgPath
+			}
+			for alias, path := range e.importPathMap {
+				if path == pkg.PkgPath {
+					if alias == pkg.Name {
+						e.imports[alias] = scope
+						continue
+					}
+					e.imports[alias] = importScopeWithAlias(scope, pkg.Name, alias)
+				}
+			}
+		}
+		return nil
+	}
+
+	if err := loadList(otherPaths, false); err != nil {
+		return err
+	}
+	if hasWeb {
+		if moduleDir != "" {
+			_ = loadList([]string{"m31labs.dev/ferrous-wheel/web"}, true)
+		} else {
+			registerBuiltinWeb()
 		}
 	}
 	e.bindNamedTypes()
@@ -71,72 +124,104 @@ func importScopeWithAlias(scope ImportScope, packageName, alias string) ImportSc
 }
 
 func importTypeWithAlias(typ Type, packageName, alias string) Type {
+	return importTypeWithAliasVisited(typ, packageName, alias, make(map[Type]Type))
+}
+
+func importTypeWithAliasVisited(typ Type, packageName, alias string, visited map[Type]Type) Type {
 	switch t := typ.(type) {
 	case nil, Primitive, *UntypedConstType, *UnresolvedType, *TypeParamType:
 		return typ
 	case *PointerType:
-		return &PointerType{Elem: importTypeWithAlias(t.Elem, packageName, alias)}
+		return &PointerType{Elem: importTypeWithAliasVisited(t.Elem, packageName, alias, visited)}
 	case *SliceType:
-		return &SliceType{Elem: importTypeWithAlias(t.Elem, packageName, alias)}
+		return &SliceType{Elem: importTypeWithAliasVisited(t.Elem, packageName, alias, visited)}
 	case *MapType:
 		return &MapType{
-			Key:   importTypeWithAlias(t.Key, packageName, alias),
-			Value: importTypeWithAlias(t.Value, packageName, alias),
+			Key:   importTypeWithAliasVisited(t.Key, packageName, alias, visited),
+			Value: importTypeWithAliasVisited(t.Value, packageName, alias, visited),
 		}
 	case *ChanType:
-		return &ChanType{Elem: importTypeWithAlias(t.Elem, packageName, alias), Dir: t.Dir}
+		return &ChanType{Elem: importTypeWithAliasVisited(t.Elem, packageName, alias, visited), Dir: t.Dir}
 	case *FuncType:
-		params := make([]Type, 0, len(t.Params))
+		if cached, ok := visited[t]; ok {
+			return cached
+		}
+		fn := &FuncType{
+			Params:  make([]Type, 0, len(t.Params)),
+			Results: make([]Type, 0, len(t.Results)),
+		}
+		visited[t] = fn
 		for _, param := range t.Params {
-			params = append(params, importTypeWithAlias(param, packageName, alias))
+			fn.Params = append(fn.Params, importTypeWithAliasVisited(param, packageName, alias, visited))
 		}
-		results := make([]Type, 0, len(t.Results))
 		for _, result := range t.Results {
-			results = append(results, importTypeWithAlias(result, packageName, alias))
+			fn.Results = append(fn.Results, importTypeWithAliasVisited(result, packageName, alias, visited))
 		}
-		return &FuncType{Params: params, Results: results}
+		return fn
 	case *TupleType:
 		elems := make([]Type, 0, len(t.Elems))
 		for _, elem := range t.Elems {
-			elems = append(elems, importTypeWithAlias(elem, packageName, alias))
+			elems = append(elems, importTypeWithAliasVisited(elem, packageName, alias, visited))
 		}
 		return &TupleType{Elems: elems}
 	case *StructType:
-		fields := make(map[string]Type, len(t.Fields))
+		if cached, ok := visited[t]; ok {
+			return cached
+		}
+		st := &StructType{Name: t.Name, Fields: make(map[string]Type, len(t.Fields)), Comparable: t.Comparable}
+		visited[t] = st
 		for name, fieldType := range t.Fields {
-			fields[name] = importTypeWithAlias(fieldType, packageName, alias)
+			st.Fields[name] = importTypeWithAliasVisited(fieldType, packageName, alias, visited)
 		}
-		return &StructType{Name: t.Name, Fields: fields, Comparable: t.Comparable}
+		return st
 	case *InterfaceType:
-		methods := make(map[string]*FuncType, len(t.Methods))
-		for name, method := range t.Methods {
-			methods[name] = importTypeWithAlias(method, packageName, alias).(*FuncType)
+		if cached, ok := visited[t]; ok {
+			return cached
 		}
-		return &InterfaceType{Name: t.Name, Methods: methods}
+		it := &InterfaceType{Name: t.Name, Methods: make(map[string]*FuncType, len(t.Methods))}
+		visited[t] = it
+		for name, method := range t.Methods {
+			it.Methods[name] = importTypeWithAliasVisited(method, packageName, alias, visited).(*FuncType)
+		}
+		return it
 	case *EnumType:
-		variants := make(map[string][]Type, len(t.Variants))
+		if cached, ok := visited[t]; ok {
+			return cached
+		}
+		en := &EnumType{Name: t.Name, Variants: make(map[string][]Type, len(t.Variants))}
+		visited[t] = en
 		for name, payloads := range t.Variants {
 			copied := make([]Type, 0, len(payloads))
 			for _, payload := range payloads {
-				copied = append(copied, importTypeWithAlias(payload, packageName, alias))
+				copied = append(copied, importTypeWithAliasVisited(payload, packageName, alias, visited))
 			}
-			variants[name] = copied
+			en.Variants[name] = copied
 		}
-		return &EnumType{Name: t.Name, Variants: variants}
+		return en
 	case *GenericType:
 		args := make([]Type, 0, len(t.TypeParams))
 		for _, arg := range t.TypeParams {
-			args = append(args, importTypeWithAlias(arg, packageName, alias))
+			args = append(args, importTypeWithAliasVisited(arg, packageName, alias, visited))
 		}
 		return &GenericType{Name: t.Name, TypeParams: args}
 	case *NamedType:
+		if cached, ok := visited[t]; ok {
+			return cached
+		}
 		pkg := t.Pkg
 		if pkg == packageName {
 			pkg = alias
 		}
 		clone := &NamedType{Pkg: pkg, Name: t.Name}
+		visited[t] = clone
 		if t.Underlying != nil {
-			clone.Underlying = importTypeWithAlias(t.Underlying, packageName, alias)
+			clone.Underlying = importTypeWithAliasVisited(t.Underlying, packageName, alias, visited)
+		}
+		if len(t.Methods) > 0 {
+			clone.Methods = make(map[string]*FuncType, len(t.Methods))
+			for name, method := range t.Methods {
+				clone.Methods[name] = importTypeWithAliasVisited(method, packageName, alias, visited).(*FuncType)
+			}
 		}
 		return clone
 	default:
@@ -233,40 +318,58 @@ func (e *TypeEnv) LookupImportedVar(pkg, name string) (Type, error) {
 // CRITICAL: Must check for *types.Named BEFORE calling .Underlying()
 // to preserve named type info (e.g., os.File stays as NamedType).
 func fromGoType(t types.Type) Type {
-	return fromGoTypeWith(t, make(map[types.Type]bool))
+	return fromGoTypeWith(t, make(map[types.Type]Type))
 }
 
-func fromGoTypeWith(t types.Type, seen map[types.Type]bool) Type {
+func fromGoTypeWith(t types.Type, seen map[types.Type]Type) Type {
+	if t == nil {
+		return Primitive("any")
+	}
 	if basic, ok := t.(*types.Basic); ok {
 		return Primitive(basic.Name())
 	}
+	if tp, ok := t.(*types.TypeParam); ok {
+		return &TypeParamType{Name: tp.Obj().Name()}
+	}
 	if alias, ok := t.(*types.Alias); ok {
+		if cached, ok := seen[t]; ok {
+			return cached
+		}
 		pkg := ""
 		if alias.Obj().Pkg() != nil {
 			pkg = alias.Obj().Pkg().Name()
 		}
-		if seen[t] {
-			return &NamedType{Pkg: pkg, Name: alias.Obj().Name()}
-		}
-		seen[t] = true
-		return &NamedType{Pkg: pkg, Name: alias.Obj().Name(), Underlying: fromGoTypeWith(types.Unalias(alias), seen)}
+		nt := &NamedType{Pkg: pkg, Name: alias.Obj().Name()}
+		seen[t] = nt
+		nt.Underlying = fromGoTypeWith(types.Unalias(alias), seen)
+		return nt
 	}
 
 	// Preserve named type information before unwrapping
 	if named, ok := t.(*types.Named); ok {
-		if seen[t] {
-			pkg := ""
-			if named.Obj().Pkg() != nil {
-				pkg = named.Obj().Pkg().Name()
-			}
-			return &NamedType{Pkg: pkg, Name: named.Obj().Name()}
+		if cached, ok := seen[t]; ok {
+			return cached
 		}
-		seen[t] = true
 		pkg := ""
 		if named.Obj().Pkg() != nil {
 			pkg = named.Obj().Pkg().Name()
 		}
-		return &NamedType{Pkg: pkg, Name: named.Obj().Name(), Underlying: fromGoTypeWith(named.Underlying(), seen)}
+		nt := &NamedType{Pkg: pkg, Name: named.Obj().Name()}
+		seen[t] = nt
+		nt.Underlying = fromGoTypeWith(named.Underlying(), seen)
+		if nMethods := named.NumMethods(); nMethods > 0 {
+			nt.Methods = make(map[string]*FuncType, nMethods)
+			for i := range nMethods {
+				m := named.Method(i)
+				if !m.Exported() {
+					continue
+				}
+				if sig, ok := m.Type().(*types.Signature); ok {
+					nt.Methods[m.Name()] = fromGoSignatureWith(sig, seen)
+				}
+			}
+		}
+		return nt
 	}
 	switch t := t.(type) {
 	case *types.Pointer:
@@ -294,7 +397,21 @@ func fromGoTypeWith(t types.Type, seen map[types.Type]bool) Type {
 		}
 		return &StructType{Name: "", Fields: fields, Comparable: types.Comparable(t)}
 	case *types.Interface:
-		return &InterfaceType{Name: ""}
+		if cached, ok := seen[t]; ok {
+			return cached
+		}
+		it := &InterfaceType{Name: "", Methods: make(map[string]*FuncType, t.NumMethods())}
+		seen[t] = it
+		for i := range t.NumMethods() {
+			m := t.Method(i)
+			if !m.Exported() {
+				continue
+			}
+			if sig, ok := m.Type().(*types.Signature); ok {
+				it.Methods[m.Name()] = fromGoSignatureWith(sig, seen)
+			}
+		}
+		return it
 	default:
 		return Primitive("any")
 	}
@@ -302,10 +419,10 @@ func fromGoTypeWith(t types.Type, seen map[types.Type]bool) Type {
 
 // fromGoSignature converts a go/types.Signature to FuncType.
 func fromGoSignature(sig *types.Signature) *FuncType {
-	return fromGoSignatureWith(sig, make(map[types.Type]bool))
+	return fromGoSignatureWith(sig, make(map[types.Type]Type))
 }
 
-func fromGoSignatureWith(sig *types.Signature, seen map[types.Type]bool) *FuncType {
+func fromGoSignatureWith(sig *types.Signature, seen map[types.Type]Type) *FuncType {
 	params := make([]Type, 0, sig.Params().Len())
 	for i := range sig.Params().Len() {
 		params = append(params, fromGoTypeWith(sig.Params().At(i).Type(), seen))
@@ -315,6 +432,121 @@ func fromGoSignatureWith(sig *types.Signature, seen map[types.Type]bool) *FuncTy
 		results = append(results, fromGoTypeWith(sig.Results().At(i).Type(), seen))
 	}
 	return &FuncType{Params: params, Results: results}
+}
+
+func builtinWebImportScope() ImportScope {
+	errType := Primitive("error")
+	strType := Primitive("string")
+	intType := Primitive("int")
+	anyType := Primitive("any")
+
+	ctxType := &NamedType{Pkg: "web", Name: "Context"}
+	ctxPtr := &PointerType{Elem: ctxType}
+	ctxType.Underlying = &StructType{
+		Name: "Context",
+		Fields: map[string]Type{
+			"Writer":  &NamedType{Pkg: "http", Name: "ResponseWriter"},
+			"Request": &PointerType{Elem: &NamedType{Pkg: "http", Name: "Request"}},
+		},
+	}
+	ctxType.Methods = map[string]*FuncType{
+		"Context":    {Results: []Type{&NamedType{Pkg: "context", Name: "Context"}}},
+		"Param":      {Params: []Type{strType}, Results: []Type{strType}},
+		"ParamInt":   {Params: []Type{strType}, Results: []Type{intType, errType}},
+		"Query":      {Params: []Type{strType, &SliceType{Elem: strType}}, Results: []Type{strType}},
+		"QueryInt":   {Params: []Type{strType, intType}, Results: []Type{intType, errType}},
+		"Header":     {Params: []Type{strType}, Results: []Type{strType}},
+		"SetHeader":  {Params: []Type{strType, strType}},
+		"Bind":       {Params: []Type{anyType}, Results: []Type{errType}},
+		"JSON":       {Params: []Type{anyType, &SliceType{Elem: intType}}, Results: []Type{errType}},
+		"Created":    {Params: []Type{anyType}, Results: []Type{errType}},
+		"NoContent":  {Results: []Type{errType}},
+		"Text":       {Params: []Type{strType, &SliceType{Elem: intType}}, Results: []Type{errType}},
+		"HTML":       {Params: []Type{strType, &SliceType{Elem: intType}}, Results: []Type{errType}},
+		"BadRequest": {Params: []Type{strType}, Results: []Type{errType}},
+		"NotFound":   {Params: []Type{strType}, Results: []Type{errType}},
+		"Error":      {Params: []Type{intType, strType}, Results: []Type{errType}},
+	}
+
+	handlerType := &NamedType{
+		Pkg:        "web",
+		Name:       "Handler",
+		Underlying: &FuncType{Params: []Type{ctxPtr}, Results: []Type{errType}},
+	}
+	mwType := &NamedType{
+		Pkg:        "web",
+		Name:       "Middleware",
+		Underlying: &FuncType{Params: []Type{handlerType}, Results: []Type{handlerType}},
+	}
+	optType := &NamedType{
+		Pkg:  "web",
+		Name: "Option",
+	}
+	httpErrType := &NamedType{
+		Pkg:  "web",
+		Name: "HTTPError",
+		Underlying: &StructType{
+			Name: "HTTPError",
+			Fields: map[string]Type{
+				"Status":  intType,
+				"Message": strType,
+				"Err":     errType,
+			},
+		},
+	}
+
+	groupType := &NamedType{Pkg: "web", Name: "Group"}
+	groupPtr := &PointerType{Elem: groupType}
+	routeMethod := &FuncType{Params: []Type{strType, handlerType, &SliceType{Elem: mwType}}}
+	useMethod := &FuncType{Params: []Type{&SliceType{Elem: mwType}}}
+	groupType.Methods = map[string]*FuncType{
+		"Use":    useMethod,
+		"Group":  {Params: []Type{strType, &SliceType{Elem: mwType}}, Results: []Type{groupPtr}},
+		"Get":    routeMethod,
+		"Post":   routeMethod,
+		"Put":    routeMethod,
+		"Patch":  routeMethod,
+		"Delete": routeMethod,
+		"Handle": routeMethod,
+	}
+
+	appType := &NamedType{Pkg: "web", Name: "App"}
+	appPtr := &PointerType{Elem: appType}
+	appType.Methods = map[string]*FuncType{
+		"Use":    useMethod,
+		"Group":  {Params: []Type{strType, &SliceType{Elem: mwType}}, Results: []Type{groupPtr}},
+		"Get":    routeMethod,
+		"Post":   routeMethod,
+		"Put":    routeMethod,
+		"Patch":  routeMethod,
+		"Delete": routeMethod,
+		"Handle": routeMethod,
+		"ServeHTTP": {Params: []Type{
+			&NamedType{Pkg: "http", Name: "ResponseWriter"},
+			&PointerType{Elem: &NamedType{Pkg: "http", Name: "Request"}},
+		}},
+		"Listen": {Params: []Type{strType}, Results: []Type{errType}},
+	}
+
+	return ImportScope{
+		Funcs: map[string]*FuncType{
+			"New":             {Params: []Type{&SliceType{Elem: optType}}, Results: []Type{appPtr}},
+			"Bind":            {Params: []Type{ctxPtr}, Results: []Type{&TypeParamType{Name: "T"}, errType}},
+			"Err":             {Params: []Type{intType, strType}, Results: []Type{&PointerType{Elem: httpErrType}}},
+			"WithoutLogging":  {Results: []Type{optType}},
+			"WithoutRecovery": {Results: []Type{optType}},
+		},
+		Types: map[string]Type{
+			"App":        appType,
+			"Group":      groupType,
+			"Context":    ctxType,
+			"Handler":    handlerType,
+			"Middleware": mwType,
+			"Option":     optType,
+			"HTTPError":  httpErrType,
+		},
+		Vars: map[string]Type{},
+	}
 }
 
 // toGoType converts our Type to go/types.Type for interface satisfaction checks.

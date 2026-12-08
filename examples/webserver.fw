@@ -1,0 +1,95 @@
+#!/usr/bin/env ferrous-wheel
+
+log.config!(level: .info, format: .pretty, time: .wall)
+
+flags! {
+    addr: string = ":8080", short: "a", "listen address"
+    verbose: bool = false, short: "v", "enable debug request logs"
+}
+
+struct Task {
+    ID:    int    `json:"id"`
+    Title: string `json:"title"`
+    Done:  bool   `json:"done"`
+}
+
+struct TaskStore {
+    next:  int
+    tasks: []Task
+}
+
+struct CreateTask {
+    Title: string `json:"title"`
+}
+
+locked impl TaskStore {
+    fn list(self, status: string) -> []Task => match status {
+        "open" => [t for t in self.tasks if !t.Done]
+        "done" => [t for t in self.tasks if t.Done]
+        _      => append([]Task(nil), self.tasks...)
+    }
+
+    fn get(self, id: int) -> Option[Task] {
+        for t in self.tasks {
+            if t.ID == id { return Some(t) }
+        }
+        return None[Task]()
+    }
+
+    fn add(mut self, title: string) -> Task {
+        self.next += 1
+        let t = Task{ID: self.next, Title: title, Done: false}
+        self.tasks = append(self.tasks, t)
+        return t
+    }
+
+    fn complete(mut self, id: int) -> Option[Task] {
+        for i in 0..len(self.tasks) {
+            if self.tasks[i].ID == id {
+                self.tasks[i].Done = true
+                return Some(self.tasks[i])
+            }
+        }
+        return None[Task]()
+    }
+}
+
+let store = &TaskStore{}
+store.add("ship ferrous-wheel")
+store.add("benchmark hot-cached scripts")
+
+let app = web.New()
+
+app.Get("/health", fn(c) => c.JSON(map{"ok": true, "service": "ferrous-tasks", "count": len(store.list(""))}))
+
+app.Get("/tasks", fn(c) => c.JSON(map{"tasks": store.list(c.Query("status"))}))
+
+app.Get("/tasks/{id}", fn(c) {
+    let id = c.ParamInt("id")?
+    match store.get(id) {
+        Some(t) => c.JSON(t)
+        None    => c.NotFound(f"task {id} not found")
+    }
+})
+
+app.Post("/tasks", fn(c) {
+    let req = web.Bind[CreateTask](c)?
+    let title = strings.TrimSpace(req.Title)
+    guard title != "" else return c.BadRequest("title is required")
+    let task = store.add(title)
+    info "task created", id: task.ID, title: task.Title
+    c.Created(task)
+})
+
+app.Post("/tasks/{id}/done", fn(c) {
+    let id = c.ParamInt("id")?
+    match store.complete(id) {
+        Some(t) => {
+            info "task completed", id: t.ID
+            c.JSON(t)
+        }
+        None => c.NotFound(f"task {id} not found")
+    }
+})
+
+app.Listen(addr)?

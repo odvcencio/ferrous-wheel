@@ -9,6 +9,7 @@
   (#eq? @variable.builtin "self"))
 
 ;; ─── Functions & calls ───────────────────────────────────────────────────────
+(fn_declaration "locked" @keyword)
 (fn_declaration "fn" @keyword)
 (fn_declaration name: (identifier) @function)
 (fn_declaration "->" @operator)
@@ -21,6 +22,10 @@
 (named_argument name: (identifier) @variable.parameter)
 
 ;; ─── Type system ─────────────────────────────────────────────────────────────
+(struct_declaration "struct" @keyword)
+(struct_declaration name: (identifier) @type.definition)
+(struct_field_decl name: (identifier) @property)
+
 (enum_declaration "enum" @keyword)
 (enum_declaration name: (identifier) @type.definition)
 (enum_variant name: (identifier) @constructor)
@@ -30,6 +35,7 @@
 (derive_declaration "for" @keyword)
 (derive_declaration type: (identifier) @type)
 
+(impl_block "locked" @keyword)
 (impl_block "impl" @keyword)
 (impl_block type: (identifier) @type)
 

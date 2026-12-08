@@ -47,6 +47,7 @@ var scriptAutoStdlibPackages = map[string]string{
 	"sync":     "sync",
 	"time":     "time",
 	"url":      "net/url",
+	"web":      "m31labs.dev/ferrous-wheel/web",
 }
 
 var inlineSelectorIdentRe = regexp.MustCompile(`\b([A-Za-z_][A-Za-z0-9_]*)\.[A-Z]`)
@@ -420,6 +421,282 @@ func collectParamDeclNames(params *gotreesitter.Node, lang *gotreesitter.Languag
 	}
 }
 
+func (t *fwTranspiler) preScanLocksAndStructs(root *gotreesitter.Node) {
+	t.structMutexInfo = make(map[string]structLockMeta)
+	t.lockedMethods = make(map[string]map[string]bool)
+	t.lockedFuncs = make(map[string]bool)
+	if root == nil {
+		return
+	}
+
+	type mutexCand struct {
+		fieldName string
+		isRW      bool
+	}
+	structCands := make(map[string][]mutexCand)
+	definedStructs := make(map[string]bool)
+
+	checkMutexType := func(typeText string) (isMutex bool, isRW bool) {
+		s := strings.TrimSpace(strings.TrimPrefix(typeText, "*"))
+		switch s {
+		case "sync.RWMutex":
+			return true, true
+		case "sync.Mutex":
+			return true, false
+		default:
+			return false, false
+		}
+	}
+
+	var scanStructs func(n *gotreesitter.Node)
+	scanStructs = func(n *gotreesitter.Node) {
+		if n == nil {
+			return
+		}
+		switch t.nodeType(n) {
+		case "struct_declaration":
+			nn := t.childByField(n, "name")
+			if nn != nil {
+				name := t.text(nn)
+				definedStructs[name] = true
+				for i := 0; i < int(n.NamedChildCount()); i++ {
+					ch := n.NamedChild(i)
+					if ch == nil || t.nodeType(ch) != "struct_field_decl" {
+						continue
+					}
+					fn := t.childByField(ch, "name")
+					ft := t.childByField(ch, "type")
+					if fn != nil && ft != nil {
+						if isMu, isRW := checkMutexType(t.text(ft)); isMu {
+							structCands[name] = append(structCands[name], mutexCand{fieldName: t.text(fn), isRW: isRW})
+						}
+					}
+				}
+			}
+			return
+		case "type_declaration":
+			for i := 0; i < int(n.NamedChildCount()); i++ {
+				spec := n.NamedChild(i)
+				if spec == nil || t.nodeType(spec) != "type_spec" {
+					continue
+				}
+				nn := t.childByField(spec, "name")
+				tn := t.childByField(spec, "type")
+				if nn == nil || tn == nil || t.nodeType(tn) != "struct_type" {
+					continue
+				}
+				name := t.text(nn)
+				definedStructs[name] = true
+				for j := 0; j < int(tn.NamedChildCount()); j++ {
+					fl := tn.NamedChild(j)
+					if fl == nil || t.nodeType(fl) != "field_declaration_list" {
+						continue
+					}
+					for k := 0; k < int(fl.NamedChildCount()); k++ {
+						fd := fl.NamedChild(k)
+						if fd == nil || t.nodeType(fd) != "field_declaration" {
+							continue
+						}
+						ftNode := t.childByField(fd, "type")
+						if ftNode == nil {
+							continue
+						}
+						if isMu, isRW := checkMutexType(t.text(ftNode)); isMu {
+							for m := 0; m < int(fd.NamedChildCount()); m++ {
+								ch := fd.NamedChild(m)
+								if ch != nil && t.nodeType(ch) == "field_identifier" {
+									structCands[name] = append(structCands[name], mutexCand{fieldName: t.text(ch), isRW: isRW})
+								}
+							}
+						}
+					}
+				}
+			}
+			return
+		}
+		for i := 0; i < int(n.NamedChildCount()); i++ {
+			scanStructs(n.NamedChild(i))
+		}
+	}
+	scanStructs(root)
+
+	needsStructLock := make(map[string]bool)
+	var scanLocks func(n *gotreesitter.Node)
+	scanLocks = func(n *gotreesitter.Node) {
+		if n == nil {
+			return
+		}
+		switch t.nodeType(n) {
+		case "impl_block":
+			tn := t.childByField(n, "type")
+			if tn == nil {
+				return
+			}
+			base := t.text(tn)
+			if idx := strings.IndexByte(base, '['); idx >= 0 {
+				base = base[:idx]
+			}
+			blockLocked := t.childByField(n, "locked") != nil
+			for _, item := range implBodyItems(n, t.lang) {
+				if t.nodeType(item) != "fn_declaration" {
+					continue
+				}
+				if blockLocked || t.childByField(item, "locked") != nil {
+					needsStructLock[base] = true
+					if mn := t.childByField(item, "name"); mn != nil {
+						if t.lockedMethods[base] == nil {
+							t.lockedMethods[base] = make(map[string]bool)
+						}
+						t.lockedMethods[base][t.text(mn)] = true
+					}
+				}
+			}
+			return
+		case "fn_declaration":
+			if t.childByField(n, "locked") != nil {
+				if nn := t.childByField(n, "name"); nn != nil {
+					t.lockedFuncs[t.text(nn)] = true
+				}
+			}
+			return
+		}
+		for i := 0; i < int(n.NamedChildCount()); i++ {
+			scanLocks(n.NamedChild(i))
+		}
+	}
+	scanLocks(root)
+
+	for base := range needsStructLock {
+		cands := structCands[base]
+		switch {
+		case len(cands) > 1:
+			t.structMutexInfo[base] = structLockMeta{
+				multipleErr: fmt.Sprintf("struct %s has multiple mutex fields; keep a single sync.Mutex or sync.RWMutex field for locked methods", base),
+			}
+		case len(cands) == 1:
+			t.structMutexInfo[base] = structLockMeta{
+				fieldName: cands[0].fieldName,
+				isRW:      cands[0].isRW,
+			}
+		case definedStructs[base]:
+			t.structMutexInfo[base] = structLockMeta{
+				fieldName:  "_fwMu",
+				isRW:       true,
+				synthesize: true,
+			}
+		default:
+			t.structMutexInfo[base] = structLockMeta{}
+		}
+	}
+}
+
+func (t *fwTranspiler) emitStructDecl(n *gotreesitter.Node) string {
+	directive := t.emitLineDirective(n)
+	nameNode := t.childByField(n, "name")
+	if nameNode == nil {
+		return t.text(n)
+	}
+	name := t.text(nameNode)
+	typeParams := ""
+	if tp := t.childByField(n, "type_parameters"); tp != nil {
+		typeParams = t.text(tp)
+	}
+	var b strings.Builder
+	b.WriteString(directive)
+	fmt.Fprintf(&b, "type %s%s struct {\n", name, typeParams)
+	for i := 0; i < int(n.NamedChildCount()); i++ {
+		ch := n.NamedChild(i)
+		if ch == nil || t.nodeType(ch) != "struct_field_decl" {
+			continue
+		}
+		fn := t.childByField(ch, "name")
+		ft := t.childByField(ch, "type")
+		if fn == nil || ft == nil {
+			continue
+		}
+		fmt.Fprintf(&b, "\t%s %s", t.text(fn), t.text(ft))
+		if tag := t.childByField(ch, "tag"); tag != nil {
+			fmt.Fprintf(&b, " %s", t.text(tag))
+		}
+		b.WriteByte('\n')
+	}
+	if meta := t.structMutexInfo[name]; meta.synthesize {
+		t.needsSync = true
+		b.WriteString("\t_fwMu sync.RWMutex\n")
+	}
+	b.WriteByte('}')
+	return b.String()
+}
+
+func (t *fwTranspiler) emitTypeDecl(n *gotreesitter.Node) string {
+	out := t.emitDefault(n)
+	for i := 0; i < int(n.NamedChildCount()); i++ {
+		spec := n.NamedChild(i)
+		if spec == nil || t.nodeType(spec) != "type_spec" {
+			continue
+		}
+		nn := t.childByField(spec, "name")
+		tn := t.childByField(spec, "type")
+		if nn == nil || tn == nil || t.nodeType(tn) != "struct_type" {
+			continue
+		}
+		meta := t.structMutexInfo[t.text(nn)]
+		if !meta.synthesize {
+			continue
+		}
+		t.needsSync = true
+		// Insert `_fwMu sync.RWMutex` cleanly inside this struct_type block.
+		specText := t.emitDefault(spec)
+		if braceIdx := strings.IndexByte(specText, '{'); braceIdx >= 0 {
+			updatedSpec := specText[:braceIdx+1] + "\n\t_fwMu sync.RWMutex\n" + strings.TrimPrefix(specText[braceIdx+1:], "\n")
+			out = strings.Replace(out, specText, updatedSpec, 1)
+		}
+	}
+	return out
+}
+
+func (t *fwTranspiler) checkLockedDeadlocks(fnNode *gotreesitter.Node, baseName, methodName string, isMethod bool) {
+	body := t.childByField(fnNode, "body")
+	if body == nil {
+		return
+	}
+	var walk func(n *gotreesitter.Node)
+	walk = func(n *gotreesitter.Node) {
+		if n == nil {
+			return
+		}
+		nt := t.nodeType(n)
+		if n != body && (nt == "func_literal" || nt == "lambda_expression") {
+			return
+		}
+		if nt == "call_expression" {
+			fn := t.childByField(n, "function")
+			if isMethod && fn != nil && t.nodeType(fn) == "selector_expression" {
+				op := t.childByField(fn, "operand")
+				fld := t.childByField(fn, "field")
+				if op != nil && fld != nil && t.text(op) == "self" {
+					targetMethod := t.text(fld)
+					if t.lockedMethods[baseName][targetMethod] {
+						pos := n.StartPoint()
+						t.transpileErrors = append(t.transpileErrors, fmt.Errorf(
+							"line %d:%d: locked method %s.%s cannot call locked method %s.%s on self (Go mutexes are not reentrant and would deadlock)",
+							pos.Row+1, pos.Column+1, baseName, methodName, baseName, targetMethod))
+					}
+				}
+			} else if !isMethod && fn != nil && t.nodeType(fn) == "identifier" && t.text(fn) == methodName {
+				pos := n.StartPoint()
+				t.transpileErrors = append(t.transpileErrors, fmt.Errorf(
+					"line %d:%d: locked fn %s cannot call itself recursively (Go mutexes are not reentrant and would deadlock)",
+					pos.Row+1, pos.Column+1, methodName))
+			}
+		}
+		for i := 0; i < int(n.NamedChildCount()); i++ {
+			walk(n.NamedChild(i))
+		}
+	}
+	walk(body)
+}
+
 func (t *fwTranspiler) collectFnSignatures(root *gotreesitter.Node) {
 	if root == nil {
 		return
@@ -602,7 +879,7 @@ func (t *fwTranspiler) emitSourceFile(n *gotreesitter.Node) string {
 			flushComments(&importParts)
 			importParts = append(importParts, t.emit(child))
 		case "type_declaration", "const_declaration", "var_declaration",
-			"enum_declaration", "derive_declaration", "impl_block",
+			"struct_declaration", "enum_declaration", "derive_declaration", "impl_block",
 			"function_declaration", "fn_declaration", "method_declaration",
 			"packed_annotation", "log_config":
 			flushComments(&declParts)
@@ -712,11 +989,13 @@ func (t *fwTranspiler) emitFnDecl(n *gotreesitter.Node) string {
 	name := t.text(nameNode)
 	typeParamsDecl, _ := t.typeParameterDeclAndArgs(t.childByField(n, "type_parameters"))
 	_, receiverMode := t.extractFnParams(n)
+	isLocked := t.childByField(n, "locked") != nil || (t.implLocked && t.implReceiver != "")
 
 	var recvPrefix string
 	var selfType Type
+	baseName := ""
 	if t.implReceiver != "" {
-		baseName := t.implReceiver
+		baseName = t.implReceiver
 		if idx := strings.IndexByte(baseName, '['); idx >= 0 {
 			baseName = baseName[:idx]
 		}
@@ -729,13 +1008,44 @@ func (t *fwTranspiler) emitFnDecl(n *gotreesitter.Node) string {
 				selfType = &NamedType{Name: t.implReceiver}
 			}
 		}
-		if receiverMode == "mut" {
+		// Locked methods always use pointer receivers so the mutex is never copied by value.
+		if receiverMode == "mut" || isLocked {
 			recvPrefix = "(self *" + t.implReceiver + ") "
 			if selfType != nil {
 				selfType = &PointerType{Elem: selfType}
 			}
 		} else {
 			recvPrefix = "(self " + t.implReceiver + ") "
+		}
+	}
+
+	var lockPrefix string
+	var muDeclPrefix string
+	if isLocked {
+		if t.implReceiver != "" {
+			meta := t.structMutexInfo[baseName]
+			if meta.multipleErr != "" {
+				pos := n.StartPoint()
+				t.transpileErrors = append(t.transpileErrors, fmt.Errorf("line %d:%d: %s", pos.Row+1, pos.Column+1, meta.multipleErr))
+			} else if meta.fieldName == "" {
+				pos := n.StartPoint()
+				t.transpileErrors = append(t.transpileErrors, fmt.Errorf(
+					"line %d:%d: locked method %s.%s requires %s to be declared in the same file or contain a sync.Mutex / sync.RWMutex field",
+					pos.Row+1, pos.Column+1, baseName, name, baseName))
+			} else {
+				lockMethod, unlockMethod := "Lock", "Unlock"
+				if meta.isRW && receiverMode != "mut" {
+					lockMethod, unlockMethod = "RLock", "RUnlock"
+				}
+				lockPrefix = fmt.Sprintf("\tself.%s.%s()\n\tdefer self.%s.%s()\n", meta.fieldName, lockMethod, meta.fieldName, unlockMethod)
+				t.checkLockedDeadlocks(n, baseName, name, true)
+			}
+		} else {
+			t.needsSync = true
+			muVar := "_fwMu_" + name
+			muDeclPrefix = fmt.Sprintf("var %s sync.Mutex\n", muVar)
+			lockPrefix = fmt.Sprintf("\t%s.Lock()\n\tdefer %s.Unlock()\n", muVar, muVar)
+			t.checkLockedDeadlocks(n, "", name, false)
 		}
 	}
 
@@ -882,13 +1192,21 @@ func (t *fwTranspiler) emitFnDecl(n *gotreesitter.Node) string {
 		return emitFnBody()
 	})
 
+	if lockPrefix != "" {
+		if idx := strings.IndexByte(bodyCode, '{'); idx >= 0 {
+			rest := strings.TrimPrefix(bodyCode[idx+1:], "\n")
+			bodyCode = bodyCode[:idx+1] + "\n" + lockPrefix + rest
+		}
+	}
+
 	if isMainErrWrapper {
 		t.needsFmt = true
 		t.needsOS = true
-		return fmt.Sprintf("%sfunc _fwUserMain() error %s\n\nfunc main() {\n\tif err := _fwUserMain(); err != nil {\n\t\tfmt.Fprintf(os.Stderr, \"%%v\\n\", err)\n\t\tos.Exit(1)\n\t}\n}", directive, bodyCode)
+		return fmt.Sprintf("%s%sfunc _fwUserMain() error %s\n\nfunc main() {\n\tif err := _fwUserMain(); err != nil {\n\t\tfmt.Fprintf(os.Stderr, \"%%v\\n\", err)\n\t\tos.Exit(1)\n\t}\n}", muDeclPrefix, directive, bodyCode)
 	}
 
 	var sig strings.Builder
+	sig.WriteString(muDeclPrefix)
 	sig.WriteString(directive)
 	sig.WriteString("func ")
 	sig.WriteString(recvPrefix)
@@ -1121,6 +1439,56 @@ func (t *fwTranspiler) lookupCallSignature(fnNode *gotreesitter.Node) (fwFnSig, 
 	return fwFnSig{}, false
 }
 
+func (t *fwTranspiler) resolveCalleeParamTypes(fnNode *gotreesitter.Node) []Type {
+	if t.typeEnv == nil || fnNode == nil {
+		return nil
+	}
+	fnType, err := t.typeEnv.Resolve(fnNode, t.lang, t.src)
+	if err != nil || fnType == nil {
+		return nil
+	}
+	if ft, ok := fnType.(*FuncType); ok {
+		return ft.Params
+	}
+	if namedFT := unwrapFuncType(fnType); namedFT != nil {
+		return []Type{fnType}
+	}
+	return nil
+}
+
+func (t *fwTranspiler) emitWithExpectedType(n *gotreesitter.Node, expected Type) string {
+	prev := t.expectedType
+	t.expectedType = expected
+	defer func() { t.expectedType = prev }()
+	return t.emit(n)
+}
+
+func (t *fwTranspiler) emitArgsWithExpectedTypes(argsNode *gotreesitter.Node, paramTypes []Type) string {
+	if len(paramTypes) == 0 {
+		return t.emit(argsNode)
+	}
+	rawArgs := collectArgNodes(argsNode)
+	hasLambda := false
+	for _, a := range rawArgs {
+		if a != nil && t.nodeType(a) == "lambda_expression" {
+			hasLambda = true
+			break
+		}
+	}
+	if !hasLambda {
+		return t.emit(argsNode)
+	}
+	parts := make([]string, 0, len(rawArgs))
+	for i, arg := range rawArgs {
+		var exp Type
+		if i < len(paramTypes) {
+			exp = paramTypes[i]
+		}
+		parts = append(parts, t.emitWithExpectedType(arg, exp))
+	}
+	return "(" + strings.Join(parts, ", ") + ")"
+}
+
 // resolveCallArgList resolves named arguments and default parameter values for calls and pipelines.
 func (t *fwTranspiler) resolveCallArgList(fnNode *gotreesitter.Node, rawArgs []*gotreesitter.Node, prependedFirst string, sig *fwFnSig) (string, bool) {
 	hasNamed := false
@@ -1184,6 +1552,14 @@ func (t *fwTranspiler) resolveCallArgList(fnNode *gotreesitter.Node, rawArgs []*
 		posIdx = 1
 	}
 
+	calleeParamTypes := t.resolveCalleeParamTypes(fnNode)
+	expectedForSlot := func(idx int) Type {
+		if idx >= 0 && idx < len(calleeParamTypes) {
+			return calleeParamTypes[idx]
+		}
+		return nil
+	}
+
 	seenNamed := false
 	var extraVariadic []string
 	for _, arg := range rawArgs {
@@ -1219,7 +1595,7 @@ func (t *fwTranspiler) resolveCallArgList(fnNode *gotreesitter.Node, rawArgs []*
 					pos.Row+1, pos.Column+1, argName, t.text(fnNode)))
 				return "", true
 			}
-			slots[paramIdx] = t.emit(valNode)
+			slots[paramIdx] = t.emitWithExpectedType(valNode, expectedForSlot(paramIdx))
 			filled[paramIdx] = true
 			continue
 		}
@@ -1238,7 +1614,7 @@ func (t *fwTranspiler) resolveCallArgList(fnNode *gotreesitter.Node, rawArgs []*
 				filled[posIdx] = true
 				continue
 			}
-			slots[posIdx] = t.emit(arg)
+			slots[posIdx] = t.emitWithExpectedType(arg, expectedForSlot(posIdx))
 			filled[posIdx] = true
 			posIdx++
 			continue
@@ -1307,7 +1683,7 @@ func (t *fwTranspiler) emitCall(n *gotreesitter.Node) string {
 	if rewritten, ok := t.resolveCallArgList(fnNode, rawArgs, "", sigPtr); ok {
 		argListText = rewritten
 	} else {
-		argListText = t.emit(argsNode)
+		argListText = t.emitArgsWithExpectedTypes(argsNode, t.resolveCalleeParamTypes(fnNode))
 	}
 	t.expectedType = prevExpected
 
@@ -2599,7 +2975,25 @@ func (t *fwTranspiler) emitMatch(n *gotreesitter.Node) string {
 		return ""
 	}
 
-	isStmtPos := isStatementContextNode(n.Parent(), t.lang)
+	matchExpected := t.expectedType
+	t.expectedType = nil
+	defer func() { t.expectedType = matchExpected }()
+
+	isStmtPos := isStatementContextNode(n.Parent(), t.lang) && !t.inValueExpr && matchExpected == nil
+
+	isVoidArmBody := func(body *gotreesitter.Node) bool {
+		if body == nil {
+			return false
+		}
+		if t.nodeType(body) == "block" {
+			last := t.blockLastExpr(body)
+			if last == nil {
+				return true
+			}
+			return t.isVoidCallExpr(last) || t.isMultiReturnStmtCall(last)
+		}
+		return t.isVoidCallExpr(body) || t.isMultiReturnStmtCall(body)
+	}
 
 	// Resolve unified return type across all arms
 	returnType := "interface{}"
@@ -2608,11 +3002,28 @@ func (t *fwTranspiler) emitMatch(n *gotreesitter.Node) string {
 		allVoid := true
 		for _, arm := range arms {
 			if t.nodeType(arm.body) == "block" {
-				if last := t.blockLastExpr(arm.body); last != nil && !t.isVoidCallExpr(last) && !t.isMultiReturnStmtCall(last) {
+				last := t.blockLastExpr(arm.body)
+				if last == nil {
+					continue
+				}
+				if t.nodeType(last) == "match_expression" {
+					nestedVoid := true
+					for k := 0; k < int(last.NamedChildCount()); k++ {
+						nc := last.NamedChild(k)
+						if nc != nil && t.nodeType(nc) == "match_arm" && !isVoidArmBody(t.childByField(nc, "body")) {
+							nestedVoid = false
+							break
+						}
+					}
+					if nestedVoid {
+						continue
+					}
+				}
+				if !t.isVoidCallExpr(last) && !t.isMultiReturnStmtCall(last) {
 					allVoid = false
 					break
 				}
-			} else if !t.isVoidCallExpr(arm.body) && !t.isMultiReturnStmtCall(arm.body) {
+			} else if !isVoidArmBody(arm.body) {
 				allVoid = false
 				break
 			}
@@ -2669,6 +3080,12 @@ func (t *fwTranspiler) emitMatch(n *gotreesitter.Node) string {
 				returnType = unified.String()
 			}
 		}
+	}
+	if !isVoidMatch && returnType == "interface{}" && matchExpected != nil {
+		if u, ok := matchExpected.(*UntypedConstType); ok {
+			matchExpected = u.Default()
+		}
+		returnType = matchExpected.String()
 	}
 
 	emitArmBody := func(body *gotreesitter.Node) string {

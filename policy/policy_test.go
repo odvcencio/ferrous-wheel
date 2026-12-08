@@ -270,6 +270,17 @@ func TestCheckScriptingConstructsAndAutoImports(t *testing.T) {
 			t.Fatalf("expected inside mmap allowed, got diags=%+v err=%v", diags, err)
 		}
 	})
+
+	t.Run("script auto-import web denied by DenyNetwork", func(t *testing.T) {
+		src := []byte("let app = web.New()\nlet _ = app\n")
+		diags, err := Check(src, "web_script.fw", Config{DenyNetwork: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(diags) != 1 || diags[0].Kind != "network" || diags[0].Line != 1 {
+			t.Fatalf("expected network denial on line 1, got %+v", diags)
+		}
+	})
 }
 
 func ExampleCheck() {

@@ -59,6 +59,29 @@ func Grammar() *GrammarType {
 			Field("name", Sym("identifier")),
 		))
 
+		g.Define("struct_field_decl", Seq(
+			Field("name", Sym("identifier")),
+			Str(":"),
+			Field("type", Sym("_type")),
+			Optional(Field("tag", Sym("_string_literal"))),
+		))
+
+		g.Define("struct_declaration", Seq(
+			Str("struct"),
+			Field("name", Sym("identifier")),
+			Optional(Field("type_parameters", Sym("type_parameter_list"))),
+			Str("{"),
+			Optional(Seq(
+				Sym("struct_field_decl"),
+				Repeat(Seq(
+					Choice(Pat(`\n`), Str(";"), Str(","), Str("\x00")),
+					Sym("struct_field_decl"),
+				)),
+				Optional(Choice(Pat(`\n`), Str(";"), Str(","), Str("\x00"))),
+			)),
+			Str("}"),
+		))
+
 		g.Define("enum_declaration", Seq(
 			Str("enum"),
 			Field("name", Sym("identifier")),
@@ -302,6 +325,7 @@ func Grammar() *GrammarType {
 		))
 
 		g.Define("fn_declaration", PrecRight(1, Seq(
+			Optional(Field("locked", Str("locked"))),
 			Str("fn"),
 			Field("name", Sym("identifier")),
 			Field("type_parameters", Optional(Sym("type_parameter_list"))),
@@ -601,6 +625,7 @@ func Grammar() *GrammarType {
 			Str("}"),
 		))
 		g.Define("impl_block", Seq(
+			Optional(Field("locked", Str("locked"))),
 			Str("impl"),
 			Field("type", Choice(Sym("generic_type"), Sym("identifier"))),
 			Field("body", Alias(Sym("_impl_body"), "block", true)),
@@ -983,6 +1008,7 @@ func Grammar() *GrammarType {
 
 		// Wire into grammar
 		for _, r := range []*Rule{
+			Sym("struct_declaration"),
 			Sym("enum_declaration"),
 			Sym("derive_declaration"),
 			Sym("impl_block"),
@@ -1027,6 +1053,7 @@ func Grammar() *GrammarType {
 			Sym("let_multi_declaration"),
 			Sym("let_struct_declaration"),
 			Sym("let_slice_declaration"),
+			Sym("struct_declaration"),
 			Sym("enum_declaration"),
 			Sym("match_expression"),
 			Sym("if_let_statement"),
@@ -1143,6 +1170,7 @@ func Grammar() *GrammarType {
 		// impl_block has block like function_declaration
 		AddConflict(g, "_top_level_declaration", "impl_block")
 		AddConflict(g, "_top_level_declaration", "derive_declaration")
+		AddConflict(g, "_statement", "struct_declaration")
 
 		// --- Low-level feature conflicts ---
 		AddConflict(g, "_statement", "arena_block")

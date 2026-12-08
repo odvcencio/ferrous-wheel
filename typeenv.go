@@ -346,43 +346,67 @@ func locationLabel(file string) string {
 }
 
 func (e *TypeEnv) bindType(typ Type) Type {
+	return e.bindTypeWith(typ, make(map[Type]bool))
+}
+
+func (e *TypeEnv) bindTypeWith(typ Type, visited map[Type]bool) Type {
 	switch t := typ.(type) {
-	case nil, Primitive, *StructType, *EnumType, *InterfaceType, *UntypedConstType, *UnresolvedType, *TypeParamType:
+	case nil, Primitive, *StructType, *EnumType, *UntypedConstType, *UnresolvedType, *TypeParamType:
 		return typ
+	case *InterfaceType:
+		if visited[t] {
+			return t
+		}
+		visited[t] = true
+		for name, method := range t.Methods {
+			if bound, ok := e.bindTypeWith(method, visited).(*FuncType); ok {
+				t.Methods[name] = bound
+			}
+		}
+		return t
 	case *PointerType:
-		t.Elem = e.bindType(t.Elem)
+		t.Elem = e.bindTypeWith(t.Elem, visited)
 		return t
 	case *SliceType:
-		t.Elem = e.bindType(t.Elem)
+		t.Elem = e.bindTypeWith(t.Elem, visited)
 		return t
 	case *MapType:
-		t.Key = e.bindType(t.Key)
-		t.Value = e.bindType(t.Value)
+		t.Key = e.bindTypeWith(t.Key, visited)
+		t.Value = e.bindTypeWith(t.Value, visited)
 		return t
 	case *ChanType:
-		t.Elem = e.bindType(t.Elem)
+		t.Elem = e.bindTypeWith(t.Elem, visited)
 		return t
 	case *FuncType:
 		for i, param := range t.Params {
-			t.Params[i] = e.bindType(param)
+			t.Params[i] = e.bindTypeWith(param, visited)
 		}
 		for i, result := range t.Results {
-			t.Results[i] = e.bindType(result)
+			t.Results[i] = e.bindTypeWith(result, visited)
 		}
 		return t
 	case *TupleType:
 		for i, elem := range t.Elems {
-			t.Elems[i] = e.bindType(elem)
+			t.Elems[i] = e.bindTypeWith(elem, visited)
 		}
 		return t
 	case *GenericType:
 		for i, arg := range t.TypeParams {
-			t.TypeParams[i] = e.bindType(arg)
+			t.TypeParams[i] = e.bindTypeWith(arg, visited)
 		}
 		return t
 	case *NamedType:
+		if visited[t] {
+			return t
+		}
+		visited[t] = true
 		if t.Underlying != nil {
-			t.Underlying = e.bindType(t.Underlying)
+			t.Underlying = e.bindTypeWith(t.Underlying, visited)
+			for name, method := range t.Methods {
+				if bound, ok := e.bindTypeWith(method, visited).(*FuncType); ok {
+					t.Methods[name] = bound
+				}
+			}
 			return t
 		}
 		if t.Pkg != "" {

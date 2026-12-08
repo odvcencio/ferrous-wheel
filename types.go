@@ -172,6 +172,7 @@ type NamedType struct {
 	Pkg        string
 	Name       string
 	Underlying Type
+	Methods    map[string]*FuncType
 }
 
 func (n *NamedType) String() string {

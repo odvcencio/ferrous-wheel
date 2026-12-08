@@ -242,6 +242,10 @@
     ],
     [
       "_statement",
+      "struct_declaration"
+    ],
+    [
+      "_statement",
       "arena_block"
     ],
     [
@@ -1025,6 +1029,10 @@
           "type": "SYMBOL"
         },
         {
+          "name": "struct_declaration",
+          "type": "SYMBOL"
+        },
+        {
           "name": "enum_declaration",
           "type": "SYMBOL"
         },
@@ -1172,6 +1180,10 @@
         },
         {
           "name": "import_declaration",
+          "type": "SYMBOL"
+        },
+        {
+          "name": "struct_declaration",
           "type": "SYMBOL"
         },
         {
@@ -4310,6 +4322,22 @@
       "content": {
         "members": [
           {
+            "members": [
+              {
+                "content": {
+                  "type": "STRING",
+                  "value": "locked"
+                },
+                "name": "locked",
+                "type": "FIELD"
+              },
+              {
+                "type": "BLANK"
+              }
+            ],
+            "type": "CHOICE"
+          },
+          {
             "type": "STRING",
             "value": "fn"
           },
@@ -6806,6 +6834,22 @@
     },
     "impl_block": {
       "members": [
+        {
+          "members": [
+            {
+              "content": {
+                "type": "STRING",
+                "value": "locked"
+              },
+              "name": "locked",
+              "type": "FIELD"
+            },
+            {
+              "type": "BLANK"
+            }
+          ],
+          "type": "CHOICE"
+        },
         {
           "type": "STRING",
           "value": "impl"
@@ -11347,6 +11391,167 @@
         }
       ],
       "type": "CHOICE"
+    },
+    "struct_declaration": {
+      "members": [
+        {
+          "type": "STRING",
+          "value": "struct"
+        },
+        {
+          "content": {
+            "name": "identifier",
+            "type": "SYMBOL"
+          },
+          "name": "name",
+          "type": "FIELD"
+        },
+        {
+          "members": [
+            {
+              "content": {
+                "name": "type_parameter_list",
+                "type": "SYMBOL"
+              },
+              "name": "type_parameters",
+              "type": "FIELD"
+            },
+            {
+              "type": "BLANK"
+            }
+          ],
+          "type": "CHOICE"
+        },
+        {
+          "type": "STRING",
+          "value": "{"
+        },
+        {
+          "members": [
+            {
+              "members": [
+                {
+                  "name": "struct_field_decl",
+                  "type": "SYMBOL"
+                },
+                {
+                  "content": {
+                    "members": [
+                      {
+                        "members": [
+                          {
+                            "type": "PATTERN",
+                            "value": "\\n"
+                          },
+                          {
+                            "type": "STRING",
+                            "value": ";"
+                          },
+                          {
+                            "type": "STRING",
+                            "value": ","
+                          },
+                          {
+                            "type": "STRING",
+                            "value": "\u0000"
+                          }
+                        ],
+                        "type": "CHOICE"
+                      },
+                      {
+                        "name": "struct_field_decl",
+                        "type": "SYMBOL"
+                      }
+                    ],
+                    "type": "SEQ"
+                  },
+                  "type": "REPEAT"
+                },
+                {
+                  "members": [
+                    {
+                      "members": [
+                        {
+                          "type": "PATTERN",
+                          "value": "\\n"
+                        },
+                        {
+                          "type": "STRING",
+                          "value": ";"
+                        },
+                        {
+                          "type": "STRING",
+                          "value": ","
+                        },
+                        {
+                          "type": "STRING",
+                          "value": "\u0000"
+                        }
+                      ],
+                      "type": "CHOICE"
+                    },
+                    {
+                      "type": "BLANK"
+                    }
+                  ],
+                  "type": "CHOICE"
+                }
+              ],
+              "type": "SEQ"
+            },
+            {
+              "type": "BLANK"
+            }
+          ],
+          "type": "CHOICE"
+        },
+        {
+          "type": "STRING",
+          "value": "}"
+        }
+      ],
+      "type": "SEQ"
+    },
+    "struct_field_decl": {
+      "members": [
+        {
+          "content": {
+            "name": "identifier",
+            "type": "SYMBOL"
+          },
+          "name": "name",
+          "type": "FIELD"
+        },
+        {
+          "type": "STRING",
+          "value": ":"
+        },
+        {
+          "content": {
+            "name": "_type",
+            "type": "SYMBOL"
+          },
+          "name": "type",
+          "type": "FIELD"
+        },
+        {
+          "members": [
+            {
+              "content": {
+                "name": "_string_literal",
+                "type": "SYMBOL"
+              },
+              "name": "tag",
+              "type": "FIELD"
+            },
+            {
+              "type": "BLANK"
+            }
+          ],
+          "type": "CHOICE"
+        }
+      ],
+      "type": "SEQ"
     },
     "struct_type": {
       "members": [

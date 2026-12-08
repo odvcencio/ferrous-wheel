@@ -541,6 +541,7 @@ var topLevelAllowedNodeTypes = map[string]bool{
 	"type_declaration":     true,
 	"var_declaration":      true,
 	// FW sugar explicitly added to _top_level_declaration in grammar.go:
+	"struct_declaration": true,
 	"enum_declaration":   true,
 	"derive_declaration": true,
 	"impl_block":         true,

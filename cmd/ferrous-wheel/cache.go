@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"golang.org/x/mod/modfile"
+	fwweb "m31labs.dev/ferrous-wheel/web"
 )
 
 func cacheDisabled() bool {
@@ -60,6 +61,9 @@ func singleFileCachePath(goCode, sourcePath string) string {
 	writePart("goflags", []byte(os.Getenv("GOFLAGS")))
 	writePart("cgo", []byte(os.Getenv("CGO_ENABLED")))
 	writePart("code", []byte(goCode))
+	if strings.Contains(goCode, `"m31labs.dev/ferrous-wheel/web"`) {
+		writePart("fwweb", []byte(fwweb.EmbeddedSource))
+	}
 
 	parentMod := ""
 	if sourcePath != "" {

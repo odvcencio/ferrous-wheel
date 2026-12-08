@@ -424,6 +424,29 @@ func validateTryUsage(root *gotreesitter.Node, lang *gotreesitter.Language, src 
 			case "retry_block":
 				return nil
 			case "lambda_expression":
+				retNode := cur.ChildByFieldName("return_type", lang)
+				if retNode != nil {
+					types := resultTypes(retNode)
+					if len(types) == 1 {
+						if _, isRes := resultTypeInnerText(types[0]); isRes {
+							return nil
+						}
+					}
+					if len(types) > 0 && types[len(types)-1] == "error" {
+						return nil
+					}
+				}
+				if ctxFT := resolveContextualLambdaFuncType(env, root, cur, lang, src); ctxFT != nil && len(ctxFT.Results) > 0 {
+					last := ctxFT.Results[len(ctxFT.Results)-1]
+					if last != nil {
+						if _, isRes := isResultType(last); len(ctxFT.Results) == 1 && isRes {
+							return nil
+						}
+						if last.String() == "error" {
+							return nil
+						}
+					}
+				}
 				return fmt.Errorf("try is not supported inside lambda expressions")
 			case "concurrent_block", "breaker_block", "fan_out_block":
 				return fmt.Errorf("try is not supported directly inside %s; wrap the call in retry or handle the error explicitly", cur.Type(lang))
@@ -744,6 +767,7 @@ func TranspileWithOptions(source []byte, opts TranspileOptions) (string, []Warni
 		fileUsesLogging: treeUsesLogging(root, lang),
 	}
 	t.collectFnSignatures(root)
+	t.preScanLocksAndStructs(root)
 
 	result := t.emit(root)
 
@@ -809,6 +833,10 @@ type fwTranspiler struct {
 	timeBlockCounter     int    // unique var names for time blocks
 	lintRan              bool   // true if lint already ran; skip duplicate checks
 	implReceiver         string // non-empty when inside an impl block
+	implLocked           bool   // true when inside a locked impl block
+	structMutexInfo      map[string]structLockMeta
+	lockedMethods        map[string]map[string]bool
+	lockedFuncs          map[string]bool
 	lastPipeValue        string // set by emitPipeline for selector reconstruction
 	tryTargets           []tryTarget
 	tryCounter           int
@@ -816,7 +844,15 @@ type fwTranspiler struct {
 	hoistTryStack        [][]string
 	fnSignatures         map[string]fwFnSig
 	expectedType         Type
+	inValueExpr          bool
 	extraImports         []string
+}
+
+type structLockMeta struct {
+	fieldName   string
+	isRW        bool
+	synthesize  bool
+	multipleErr string
 }
 
 type tryTargetKind int
@@ -1372,6 +1408,10 @@ func (t *fwTranspiler) emit(n *gotreesitter.Node) string {
 		return t.emitCall(n)
 	case "fn_declaration":
 		return t.emitFnDecl(n)
+	case "struct_declaration":
+		return t.emitStructDecl(n)
+	case "type_declaration":
+		return t.emitTypeDecl(n)
 	case "method_declaration":
 		return t.emitMethodDecl(n)
 	case "func_literal":
@@ -1738,23 +1778,28 @@ func (t *fwTranspiler) containsNodeType(n *gotreesitter.Node, nodeType string) b
 
 // blockLastExpr returns the last expression node from a block's statement_list.
 // If the block is empty or the last statement is not an expression_statement
-// (or another expression-capable node like if_statement), it returns nil.
+// (or another expression-capable node like if_statement or match_expression),
+// it returns nil.
 func (t *fwTranspiler) blockLastExpr(block *gotreesitter.Node) *gotreesitter.Node {
 	nc := int(block.NamedChildCount())
 	for i := nc - 1; i >= 0; i-- {
 		c := block.NamedChild(i)
-		if t.nodeType(c) == "statement_list" {
+		nt := t.nodeType(c)
+		if nt == "comment" {
+			continue
+		}
+		if nt == "statement_list" {
 			return t.blockLastExpr(c)
 		}
-		if t.nodeType(c) == "expression_statement" {
+		if nt == "expression_statement" {
 			if c.NamedChildCount() > 0 {
 				return c.NamedChild(0)
 			}
 			return c
 		}
-		// An if_statement at the end of a block is also a valid tail expression
-		// (it will be recursively transpiled as an if-expression IIFE)
-		if t.nodeType(c) == "if_statement" {
+		// if_statement / match_expression at the end of a block are valid tail expressions
+		// (transpiled recursively as IIFEs when in expression position).
+		if nt == "if_statement" || nt == "match_expression" {
 			return c
 		}
 		// last child is a statement, not an expression
@@ -1909,6 +1954,9 @@ func (t *fwTranspiler) collectIfExprBranchTypes(n *gotreesitter.Node) []Type {
 // if_statement, it forces emission as an if-expression IIFE regardless of
 // the node's position in the tree.
 func (t *fwTranspiler) emitExprValue(n *gotreesitter.Node) string {
+	prev := t.inValueExpr
+	t.inValueExpr = true
+	defer func() { t.inValueExpr = prev }()
 	if t.nodeType(n) == "if_statement" {
 		return t.emitIfExpression(n)
 	}
@@ -2152,6 +2200,95 @@ func (t *fwTranspiler) emitSafeNav(n *gotreesitter.Node) string {
 	}()`, warn, o, f)
 }
 
+func unwrapFuncType(typ Type) *FuncType {
+	for i := 0; i < 8 && typ != nil; i++ {
+		switch t := typ.(type) {
+		case *FuncType:
+			return t
+		case *NamedType:
+			typ = t.Underlying
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
+func resolveContextualLambdaFuncType(env *TypeEnv, root, lambdaNode *gotreesitter.Node, lang *gotreesitter.Language, src []byte) *FuncType {
+	if env == nil || lambdaNode == nil {
+		return nil
+	}
+	parent := lambdaNode.Parent()
+	if parent == nil {
+		return nil
+	}
+	// Typed `let x: Handler = fn(...) { ... }`
+	if parent.Type(lang) == "let_declaration" && parent.ChildByFieldName("value", lang) == lambdaNode {
+		if ann := parent.ChildByFieldName("type_annotation", lang); ann != nil {
+			if typ, err := env.resolveTypeExpr(ann, lang, src); err == nil {
+				return unwrapFuncType(typ)
+			}
+		}
+		return nil
+	}
+	argNode := lambdaNode
+	if parent.Type(lang) == "named_argument" && parent.ChildByFieldName("value", lang) == lambdaNode {
+		argNode = parent
+		parent = parent.Parent()
+	}
+	var argList *gotreesitter.Node
+	var callExpr *gotreesitter.Node
+	switch {
+	case parent != nil && parent.Type(lang) == "argument_list":
+		argList = parent
+		callExpr = parent.Parent()
+	case parent != nil && parent.Type(lang) == "call_expression":
+		callExpr = parent
+	default:
+		return nil
+	}
+	if callExpr == nil || callExpr.Type(lang) != "call_expression" {
+		return nil
+	}
+	callee := callExpr.ChildByFieldName("function", lang)
+	if callee == nil {
+		return nil
+	}
+	var calleeType Type
+	var err error
+	if root != nil {
+		calleeType, err = env.ResolveAt(root, callee, lang, src)
+	} else {
+		calleeType, err = env.Resolve(callee, lang, src)
+	}
+	if err != nil {
+		return nil
+	}
+	if namedFT := unwrapFuncType(calleeType); namedFT != nil {
+		if _, isFunc := calleeType.(*FuncType); !isFunc {
+			return namedFT
+		}
+	}
+	ft, ok := calleeType.(*FuncType)
+	if !ok {
+		return nil
+	}
+	argIdx := -1
+	if argList != nil {
+		for i := 0; i < int(argList.NamedChildCount()); i++ {
+			child := argList.NamedChild(i)
+			if child != nil && child.StartByte() == argNode.StartByte() && child.EndByte() == argNode.EndByte() {
+				argIdx = i
+				break
+			}
+		}
+	}
+	if argIdx < 0 || argIdx >= len(ft.Params) {
+		return nil
+	}
+	return unwrapFuncType(ft.Params[argIdx])
+}
+
 // fn(x, y) body -> func literal
 func (t *fwTranspiler) emitLambda(n *gotreesitter.Node) string {
 	params := t.childByField(n, "params")
@@ -2160,197 +2297,230 @@ func (t *fwTranspiler) emitLambda(n *gotreesitter.Node) string {
 		return t.text(n)
 	}
 
+	outerExpected := t.expectedType
+	expectedFT := unwrapFuncType(outerExpected)
+
 	return t.withTypeScope(func() {
-		for i := 0; i < int(params.NamedChildCount()); i++ {
-			c := params.NamedChild(i)
-			if t.nodeType(c) != "lambda_typed_param" {
-				continue
-			}
-			nameNode := t.childByField(c, "name")
-			typeNode := t.childByField(c, "type")
-			if nameNode == nil || typeNode == nil {
-				continue
-			}
-			t.registerBinding(t.text(nameNode), t.resolvedTypeExpr(typeNode))
-		}
+		// Typed & contextual parameters are registered below once contextualFT is resolved.
 	}, func() string {
-		// Typed path: check for lambda_typed_param nodes and return_type field
-		if t.typeEnv != nil {
-			hasTypedParams := false
-			for i := 0; i < int(params.NamedChildCount()); i++ {
-				if t.nodeType(params.NamedChild(i)) == "lambda_typed_param" {
-					hasTypedParams = true
-					break
-				}
-			}
-
-			if hasTypedParams {
-				var b strings.Builder
-				b.WriteString("func(")
-				first := true
-				for i := 0; i < int(params.NamedChildCount()); i++ {
-					c := params.NamedChild(i)
-					if t.nodeType(c) == "lambda_typed_param" {
-						nameNode := t.childByField(c, "name")
-						typeNode := t.childByField(c, "type")
-						if nameNode != nil && typeNode != nil {
-							if !first {
-								b.WriteString(", ")
-							}
-							first = false
-							fmt.Fprintf(&b, "%s %s", t.text(nameNode), t.text(typeNode))
-						}
-					} else if t.nodeType(c) == "identifier" {
-						if !first {
-							b.WriteString(", ")
-						}
-						first = false
-						fmt.Fprintf(&b, "%s interface{}", t.text(c))
-					}
-				}
-				b.WriteString(")")
-
-				// Check for return type annotation
-				retType := t.childByField(n, "return_type")
-				if retType != nil {
-					fmt.Fprintf(&b, " %s ", t.text(retType))
-				} else {
-					// Try to resolve return type from body
-					lambdaType, err := t.typeEnv.Resolve(n, t.lang, t.src)
-					if err == nil {
-						if t.inferCtx != nil {
-							lambdaType = t.inferCtx.Apply(lambdaType)
-						}
-						if ft, ok := lambdaType.(*FuncType); ok && len(ft.Results) > 0 {
-							rt := t.normalizeBindingType(ft.Results[0])
-							if rt != nil {
-								fmt.Fprintf(&b, " %s ", rt.String())
-							} else {
-								b.WriteString(" interface{} ")
-							}
-						} else {
-							b.WriteString(" interface{} ")
-						}
-					} else {
-						b.WriteString(" interface{} ")
-					}
-				}
-
-				bodyText := t.emit(body)
-				if t.nodeType(body) == "block" {
-					b.WriteString(bodyText)
-				} else {
-					fmt.Fprintf(&b, "{ return %s }", bodyText)
-				}
-				return b.String()
-			}
-		}
-
-		// fallback: type resolution failed — untyped params
-		var paramNames []string
+		paramNodes := make([]*gotreesitter.Node, 0, int(params.NamedChildCount()))
+		paramNames := make([]string, 0, int(params.NamedChildCount()))
+		hasTypedParams := false
 		for i := 0; i < int(params.NamedChildCount()); i++ {
 			c := params.NamedChild(i)
-			if t.nodeType(c) == "identifier" {
+			if c == nil {
+				continue
+			}
+			nt := t.nodeType(c)
+			if nt == "lambda_typed_param" {
+				hasTypedParams = true
+				paramNodes = append(paramNodes, c)
+				if nn := t.childByField(c, "name"); nn != nil {
+					paramNames = append(paramNames, t.text(nn))
+				} else {
+					paramNames = append(paramNames, "")
+				}
+			} else if nt == "identifier" {
+				paramNodes = append(paramNodes, c)
 				paramNames = append(paramNames, t.text(c))
 			}
 		}
 
-		// Try to infer lambda type from call context (bidirectional inference).
-		// If the lambda is an argument to a function with a known signature,
-		// use the expected parameter type to type the lambda's params.
-		if expectedFT := t.inferLambdaTypeFromCallContext(n, len(paramNames)); expectedFT != nil {
-			var b strings.Builder
-			b.WriteString("func(")
-			for i, p := range paramNames {
-				if i > 0 {
-					b.WriteString(", ")
-				}
-				if i < len(expectedFT.Params) {
-					t.registerBinding(p, expectedFT.Params[i])
-					fmt.Fprintf(&b, "%s %s", p, expectedFT.Params[i].String())
-				} else {
-					fmt.Fprintf(&b, "%s interface{}", p)
-				}
-			}
-			b.WriteString(")")
-			if len(expectedFT.Results) > 0 {
-				fmt.Fprintf(&b, " %s ", expectedFT.Results[0].String())
-			} else {
-				b.WriteString(" ")
-			}
-			bodyText := t.emit(body)
-			if t.nodeType(body) == "block" {
-				b.WriteString(bodyText)
-			} else {
-				fmt.Fprintf(&b, "{ return %s }", bodyText)
-			}
-			return b.String()
+		contextualFT := expectedFT
+		if contextualFT == nil {
+			contextualFT = t.inferLambdaTypeFromCallContext(n, len(paramNodes))
+		}
+		pipeFT := (*FuncType)(nil)
+		if contextualFT == nil && !hasTypedParams {
+			pipeFT = t.inferLambdaTypeFromPipelineContext(n, paramNames, body)
+		}
+		if contextualFT != nil && len(contextualFT.Params) != len(paramNodes) {
+			contextualFT = nil
 		}
 
-		// Try to infer unary lambda type from an enclosing pipeline (`val |> fn(x) ...`).
-		if pipeFT := t.inferLambdaTypeFromPipelineContext(n, paramNames, body); pipeFT != nil {
-			var b strings.Builder
-			b.WriteString("func(")
-			for i, p := range paramNames {
-				if i > 0 {
-					b.WriteString(", ")
-				}
-				if i < len(pipeFT.Params) {
-					t.registerBinding(p, pipeFT.Params[i])
-					fmt.Fprintf(&b, "%s %s", p, pipeFT.Params[i].String())
-				} else {
-					fmt.Fprintf(&b, "%s interface{}", p)
-				}
-			}
-			b.WriteString(")")
-			if len(pipeFT.Results) > 0 && pipeFT.Results[0] != nil {
-				fmt.Fprintf(&b, " %s ", pipeFT.Results[0].String())
-			} else {
-				b.WriteString(" interface{} ")
-			}
-			bodyText := t.emit(body)
-			if t.nodeType(body) == "block" {
-				b.WriteString(bodyText)
-			} else {
-				fmt.Fprintf(&b, "{ return %s }", bodyText)
-			}
-			return b.String()
-		}
-
-		// For 0-arg lambdas (`fn() 42`) or explicit `-> retType`, infer return type when resolvable.
-		retStr := "interface{}"
-		if retType := t.childByField(n, "return_type"); retType != nil {
-			retStr = t.text(retType)
-		} else if len(paramNames) == 0 && t.typeEnv != nil && t.nodeType(body) != "block" {
-			if rt, err := t.typeEnv.Resolve(body, t.lang, t.src); err == nil {
-				if t.inferCtx != nil {
-					rt = t.inferCtx.Apply(rt)
-				}
-				rt = t.normalizeBindingType(rt)
-				if rt != nil {
-					retStr = rt.String()
-				}
-			}
-		}
-
-		// Build Go func literal with interface{} params
 		var b strings.Builder
 		b.WriteString("func(")
-		for i, p := range paramNames {
+		for i, c := range paramNodes {
 			if i > 0 {
 				b.WriteString(", ")
 			}
-			fmt.Fprintf(&b, "%s interface{}", p)
+			if t.nodeType(c) == "lambda_typed_param" {
+				nameNode := t.childByField(c, "name")
+				typeNode := t.childByField(c, "type")
+				if nameNode != nil && typeNode != nil {
+					t.registerBinding(t.text(nameNode), t.resolvedTypeExpr(typeNode))
+					fmt.Fprintf(&b, "%s %s", t.text(nameNode), t.text(typeNode))
+				}
+				continue
+			}
+			pName := t.text(c)
+			var pType Type
+			if contextualFT != nil && i < len(contextualFT.Params) {
+				pType = t.normalizeBindingType(contextualFT.Params[i])
+			} else if pipeFT != nil && i < len(pipeFT.Params) {
+				pType = t.normalizeBindingType(pipeFT.Params[i])
+			}
+			if pType != nil {
+				t.registerBinding(pName, pType)
+				fmt.Fprintf(&b, "%s %s", pName, pType.String())
+			} else {
+				fmt.Fprintf(&b, "%s interface{}", pName)
+			}
 		}
-		fmt.Fprintf(&b, ") %s ", retStr)
+		b.WriteString(")")
 
-		bodyText := t.emit(body)
-		if t.nodeType(body) == "block" {
-			b.WriteString(bodyText)
+		var expectedRet0 Type
+		var retTypes []string
+		isContextualVoid := false
+
+		if retNode := t.childByField(n, "return_type"); retNode != nil {
+			retText := strings.TrimSpace(t.text(retNode))
+			fmt.Fprintf(&b, " %s ", retText)
+			expectedRet0 = t.resolvedTypeExpr(retNode)
+			retTypes = []string{retText}
+		} else if contextualFT != nil {
+			if len(contextualFT.Results) == 0 {
+				b.WriteString(" ")
+				isContextualVoid = true
+			} else if len(contextualFT.Results) == 1 {
+				rt := t.normalizeBindingType(contextualFT.Results[0])
+				if rt != nil {
+					fmt.Fprintf(&b, " %s ", rt.String())
+					expectedRet0 = rt
+					retTypes = []string{rt.String()}
+				} else {
+					b.WriteString(" interface{} ")
+				}
+			} else {
+				parts := make([]string, len(contextualFT.Results))
+				for i, r := range contextualFT.Results {
+					nt := t.normalizeBindingType(r)
+					if nt != nil {
+						parts[i] = nt.String()
+					} else {
+						parts[i] = "interface{}"
+					}
+				}
+				fmt.Fprintf(&b, " (%s) ", strings.Join(parts, ", "))
+				retTypes = parts
+			}
+		} else if pipeFT != nil {
+			if len(pipeFT.Results) > 0 && pipeFT.Results[0] != nil {
+				fmt.Fprintf(&b, " %s ", pipeFT.Results[0].String())
+				expectedRet0 = pipeFT.Results[0]
+				retTypes = []string{pipeFT.Results[0].String()}
+			} else {
+				b.WriteString(" interface{} ")
+			}
+		} else if t.typeEnv != nil && (hasTypedParams || len(paramNodes) == 0) {
+			retStr := "interface{}"
+			if hasTypedParams {
+				if lambdaType, err := t.typeEnv.Resolve(n, t.lang, t.src); err == nil {
+					if t.inferCtx != nil {
+						lambdaType = t.inferCtx.Apply(lambdaType)
+					}
+					if ft, ok := lambdaType.(*FuncType); ok && len(ft.Results) > 0 {
+						if rt := t.normalizeBindingType(ft.Results[0]); rt != nil {
+							retStr = rt.String()
+							expectedRet0 = rt
+						}
+					}
+				}
+			} else if t.nodeType(body) != "block" {
+				if rt, err := t.typeEnv.Resolve(body, t.lang, t.src); err == nil {
+					if t.inferCtx != nil {
+						rt = t.inferCtx.Apply(rt)
+					}
+					if rt = t.normalizeBindingType(rt); rt != nil {
+						retStr = rt.String()
+						expectedRet0 = rt
+					}
+				}
+			}
+			fmt.Fprintf(&b, " %s ", retStr)
+			if retStr != "interface{}" {
+				retTypes = []string{retStr}
+			}
 		} else {
-			fmt.Fprintf(&b, "{ return %s }", bodyText)
+			b.WriteString(" interface{} ")
 		}
 
+		prevExpected := t.expectedType
+		defer func() { t.expectedType = prevExpected }()
+
+		emitLambdaBody := func() string {
+			if t.nodeType(body) != "block" {
+				if isContextualVoid {
+					t.expectedType = nil
+					return fmt.Sprintf("{\n\t%s\n}", t.emit(body))
+				}
+				t.expectedType = expectedRet0
+				return fmt.Sprintf("{ return %s }", t.emitExprValue(body))
+			}
+
+			if len(retTypes) == 1 && !blockEndsWithReturn(body, t.lang) {
+				lastExpr := t.blockLastExpr(body)
+				canReturnTail := lastExpr != nil && !t.isVoidCallExpr(lastExpr) &&
+					(t.nodeType(lastExpr) != "if_statement" || t.childByField(lastExpr, "alternative") != nil)
+				if canReturnTail {
+					var prefixBuf strings.Builder
+					var stmtList *gotreesitter.Node
+					for i := 0; i < int(body.NamedChildCount()); i++ {
+						if c := body.NamedChild(i); c != nil && t.nodeType(c) == "statement_list" {
+							stmtList = c
+							break
+						}
+					}
+					t.expectedType = nil
+					if stmtList != nil {
+						lastIdx := int(stmtList.NamedChildCount()) - 1
+						for lastIdx >= 0 && t.nodeType(stmtList.NamedChild(lastIdx)) == "comment" {
+							lastIdx--
+						}
+						for i := 0; i < lastIdx; i++ {
+							c := stmtList.NamedChild(i)
+							stmtOut := t.withStatementHoist(func() string {
+								return t.emit(c)
+							})
+							if strings.TrimSpace(stmtOut) != "" {
+								prefixBuf.WriteString(indentLines(stmtOut, "\t") + "\n")
+							}
+						}
+					}
+					t.expectedType = expectedRet0
+					tailVal := t.emitExprValue(lastExpr)
+					return "{\n" + prefixBuf.String() + fmt.Sprintf("\treturn %s\n}", tailVal)
+				}
+				t.expectedType = nil
+				blockOut := t.emitBlock(body)
+				if retTypes[0] == "error" {
+					if idx := strings.LastIndexByte(blockOut, '}'); idx >= 0 {
+						blockOut = blockOut[:idx] + "\treturn nil\n" + blockOut[idx:]
+					}
+				}
+				return blockOut
+			}
+
+			t.expectedType = nil
+			return t.emitBlock(body)
+		}
+
+		var bodyOut string
+		if len(retTypes) == 1 {
+			if inner, isRes := resultTypeInnerText(retTypes[0]); isRes {
+				bodyOut = t.withTryTarget(tryTarget{kind: tryTargetResult, resultInnerType: inner}, emitLambdaBody)
+			} else if retTypes[0] == "error" {
+				bodyOut = t.withTryTarget(tryTarget{kind: tryTargetFunction, returnTypes: retTypes}, emitLambdaBody)
+			} else {
+				bodyOut = emitLambdaBody()
+			}
+		} else if len(retTypes) > 1 && retTypes[len(retTypes)-1] == "error" {
+			bodyOut = t.withTryTarget(tryTarget{kind: tryTargetFunction, returnTypes: retTypes}, emitLambdaBody)
+		} else {
+			bodyOut = emitLambdaBody()
+		}
+
+		b.WriteString(bodyOut)
 		return b.String()
 	})
 }
@@ -2432,6 +2602,14 @@ func (t *fwTranspiler) inferLambdaTypeFromCallContext(lambdaNode *gotreesitter.N
 	if err != nil {
 		return nil
 	}
+	if namedFT := unwrapFuncType(calleeType); namedFT != nil {
+		if _, isFunc := calleeType.(*FuncType); !isFunc {
+			if len(namedFT.Params) == paramCount {
+				return namedFT
+			}
+			return nil
+		}
+	}
 	ft, ok := calleeType.(*FuncType)
 	if !ok {
 		return nil
@@ -2454,10 +2632,9 @@ func (t *fwTranspiler) inferLambdaTypeFromCallContext(lambdaNode *gotreesitter.N
 		return nil
 	}
 
-	// The expected type at that position should be a FuncType
-	expectedParam := ft.Params[argIdx]
-	expectedFT, ok := expectedParam.(*FuncType)
-	if !ok {
+	// The expected type at that position should be a FuncType (or NamedType wrapping one)
+	expectedFT := unwrapFuncType(ft.Params[argIdx])
+	if expectedFT == nil {
 		return nil
 	}
 
@@ -2872,8 +3049,13 @@ func (t *fwTranspiler) emitImplBlock(n *gotreesitter.Node) string {
 	}
 
 	previousReceiver := t.implReceiver
+	previousLocked := t.implLocked
 	t.implReceiver = t.text(typeNode)
-	defer func() { t.implReceiver = previousReceiver }()
+	t.implLocked = t.childByField(n, "locked") != nil
+	defer func() {
+		t.implReceiver = previousReceiver
+		t.implLocked = previousLocked
+	}()
 
 	var out strings.Builder
 	for _, child := range implBodyItems(n, t.lang) {

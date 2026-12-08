@@ -270,17 +270,41 @@ func (e *TypeEnv) Resolve(n *gotreesitter.Node, lang *gotreesitter.Language, src
 		if err != nil {
 			return nil, err
 		}
+		// Type conversion (e.g., http.HandlerFunc(fn(w, r) { ... }))
+		if _, isNamed := fnType.(*NamedType); isNamed {
+			return fnType, nil
+		}
 		ft, ok := fnType.(*FuncType)
 		if !ok {
 			return nil, fmt.Errorf("%s is not callable", text(fn))
 		}
-		switch len(ft.Results) {
+		results := ft.Results
+		if ta := field("type_arguments"); ta != nil && ta.NamedChildCount() >= 1 {
+			var resolvedArgs []Type
+			for i := 0; i < int(ta.NamedChildCount()); i++ {
+				if argT, aerr := e.resolveTypeExpr(ta.NamedChild(i), lang, src); aerr == nil {
+					resolvedArgs = append(resolvedArgs, argT)
+				}
+			}
+			if len(resolvedArgs) > 0 {
+				substituted := make([]Type, len(results))
+				for i, r := range results {
+					if _, isTP := r.(*TypeParamType); isTP {
+						substituted[i] = resolvedArgs[0]
+					} else {
+						substituted[i] = r
+					}
+				}
+				results = substituted
+			}
+		}
+		switch len(results) {
 		case 0:
 			return nil, fmt.Errorf("%s returns no value", text(fn))
 		case 1:
-			return ft.Results[0], nil
+			return results[0], nil
 		default:
-			return &TupleType{Elems: ft.Results}, nil
+			return &TupleType{Elems: results}, nil
 		}
 
 	case "composite_literal":
@@ -889,6 +913,9 @@ func (e *TypeEnv) ResolveFieldAccess(objType Type, fieldName string) (Type, erro
 	var origNamed *NamedType
 	if named, ok := objType.(*NamedType); ok {
 		origNamed = named
+		if fn, hasMethod := named.Methods[fieldName]; hasMethod {
+			return fn, nil
+		}
 		if named.Underlying == nil {
 			if fn, err := e.LookupFunc(named.Name + "." + fieldName); err == nil {
 				return fn, nil
@@ -898,6 +925,11 @@ func (e *TypeEnv) ResolveFieldAccess(objType Type, fieldName string) (Type, erro
 		objType = named.Underlying
 	}
 	switch t := objType.(type) {
+	case *InterfaceType:
+		if fn, ok := t.Methods[fieldName]; ok {
+			return fn, nil
+		}
+		return nil, fmt.Errorf("interface %s has no method %s", t.Name, fieldName)
 	case *StructType:
 		if ft, ok := t.Fields[fieldName]; ok {
 			return ft, nil

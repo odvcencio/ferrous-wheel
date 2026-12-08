@@ -183,7 +183,7 @@
       "patterns": [
         {
           "name": "keyword.other.fw",
-          "match": "\\b(enum|derive|impl)\\b"
+          "match": "\\b(enum|derive|impl|locked)\\b"
         },
         {
           "name": "variable.language.self.fw",
