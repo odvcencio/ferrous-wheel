@@ -1,0 +1,108 @@
+package main
+
+import "fmt"
+
+// --- 1. Lean / Bend2-Style Validation & Proof Layer ---
+
+theorem de_morgan_identity(a: bool, b: bool) proves !(a && b) == (!a || !b) by truth_table
+
+theorem diff_of_squares(x: int, y: int) proves (x - y) * (x + y) == x*x - y*y by algebra
+
+theorem bounded_margin(lo: int, hi: int) requires lo >= 10 requires hi > lo proves hi >= 11 by bounds
+
+struct Account {
+	name: string where len(name) > 0
+	balance: int where balance >= 0
+	invariant balance >= 0
+}
+
+fn credit(amount: int, bonus: int) -> (res int)
+	requires amount > 0
+	requires bonus >= 0
+	ensures res >= 1
+{
+	return amount + bonus
+}
+
+// --- 2. Embedded SQL + Schema Verification + Hover Result Simulator ---
+
+schema! {
+	table users {
+		id: int, pk
+		name: text
+		role: text
+		age: int
+	}
+	table orders {
+		id: int, pk
+		user_id: int, fk: "users.id"
+		amount: float
+	}
+}
+
+// --- 3. Embedded GoSX Components & Islands ---
+
+island StatusBadge(label: string, count: int) => gsx`<span class="badge" data-count={count}>{label}: {count}</span>`
+
+component ReportCard(title: string) {
+	return gsx`<section class="card"><h1>{title}</h1><StatusBadge label="verified" count={3} /></section>`
+}
+
+fn renderTagList(items: []string) -> *_fwGSXNode {
+	return gsx`<ul>{[<li>{item}</li> for item in items]}</ul>`
+}
+
+fn main() {
+	let okAcct = Account{name: "Ada", balance: 250}
+	let badAcct = Account{name: "", balance: -1}
+	fmt.Println("account ok:", okAcct.Validate() == nil, "bad:", badAcct.Validate() != nil)
+	fmt.Println("credit:", credit(40, 2))
+
+	let role = "admin"
+	let minAge = 21
+	let query = sql`SELECT u.id, u.name, COUNT(o.id) AS orders FROM users u LEFT JOIN orders o ON u.id = o.user_id WHERE u.role = {role} AND u.age >= {minAge} GROUP BY u.id, u.name ORDER BY orders DESC LIMIT 5`
+	fmt.Println("sql:", query.SQL)
+	fmt.Println("qsql:", query.QuestionSQL(), "args:", len(query.Args))
+
+	let card = ReportCard(ReportCardProps{Title: "Ferrous Wheel <Wave 2>"})
+	let list = renderTagList([]string{"Proofs", "SQL & GoSX", "Selena & Elio"})
+	fmt.Println("gsx card:", card.Render())
+	fmt.Println("gsx list:", list.Render())
+
+	let shader = selena`
+material PulseGlow {
+	param speed : float = 2.0
+	param tint  : vec3
+	param base  : color
+
+	surface(geo) -> color {
+		let n = normalize(geo.worldNormal)
+		return base + vec4(tint * max(n.y, 0.0) * speed, 1.0)
+	}
+}
+`
+	let (packed, err) = shader.Pack(map[string]any{
+		"speed": float32(2.0),
+		"tint":  [3]float32{0.2, 0.8, 1.0},
+		"base":  [4]float32{0.1, 0.2, 0.3, 1.0},
+	})
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("selena %s std140=%dB wgsl=%d glsl=%d metal=%d gles=%d\n",
+		shader.Name, len(packed), len(shader.WGSL), len(shader.GLSL), len(shader.Metal), len(shader.GLES))
+
+	let kernel = elio`
+@group(0) @binding(0) uniform count: u32;
+@group(0) @binding(1) storage read src: []f32;
+@group(0) @binding(2) storage read_write dst: []f32;
+
+@workgroup(64) kernel integrate(gid: global_invocation_id) {
+	let i = gid.x;
+	if i >= count { return; }
+	dst[i] = src[i] * 2.0;
+}
+`
+	fmt.Printf("elio %s gather=%v groups=%v\n",
+		kernel.Name, kernel.GatherEligible, kernel.DispatchGroups(256, 1, 1))
+}

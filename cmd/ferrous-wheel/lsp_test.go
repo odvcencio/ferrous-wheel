@@ -488,3 +488,98 @@ func TestParseDiagnosticPosition(t *testing.T) {
 		t.Fatalf("expected (2, 8), got (%d, %d)", line2, col2)
 	}
 }
+
+func findPositionOf(src, needle string) position {
+	idx := strings.Index(src, needle)
+	if idx < 0 {
+		return position{}
+	}
+	prefix := src[:idx]
+	line := strings.Count(prefix, "\n")
+	lastNL := strings.LastIndexByte(prefix, '\n')
+	col := idx - (lastNL + 1)
+	return position{Line: line, Character: col}
+}
+
+func TestLSPPolyglotAndProofHoversAndDiagnostics(t *testing.T) {
+	src := `package main
+
+theorem sq_pos(x: int) proves x*x >= 0 by algebra
+
+fn runtime_parity(x: int) -> (res int)
+	requires x >= 0
+	ensures res%2 == 0
+{
+	if x%2 == 0 {
+		return x
+	}
+	return x + 1
+}
+
+schema! {
+	table users {
+		id: int, pk
+		name: text
+		age: int
+	}
+}
+
+island Badge(title: string) => gsx` + "`<span>{title}</span>`" + `
+
+fn demo() {
+	q := sql` + "`SELECT id, name FROM users WHERE age >= 20 ORDER BY id LIMIT 2`" + `
+	sh := selena` + "`material M { param tint : vec3\nsurface(g) -> color { return vec4(tint, 1.0) } }`" + `
+	k := elio` + "`@group(0) @binding(0) storage read_write dst: []f32;\n@workgroup(64) kernel k(gid: global_invocation_id) { dst[gid.x] = 1.0; }`" + `
+	ui := gsx` + "`<div><b>ok</b></div>`" + `
+	_, _, _, _ = q, sh, k, ui
+}
+`
+	var out strings.Builder
+	srv := newLSPServer(&out)
+	uri := "file:///tmp/polyglot_lsp.fw"
+	srv.openDoc(uri, src)
+
+	checkHover := func(needle string, wants ...string) {
+		t.Helper()
+		pos := findPositionOf(src, needle)
+		id := json.RawMessage("10")
+		resp := srv.hover(&id, hoverParams{
+			TextDocument: struct{ URI string }{URI: uri},
+			Position:     pos,
+		})
+		if resp == nil || resp.Result == nil {
+			t.Fatalf("hover(%q at %+v) returned nil", needle, pos)
+		}
+		var hr hoverResult
+		if err := json.Unmarshal(resp.Result, &hr); err != nil {
+			t.Fatalf("unmarshal hover(%q): %v", needle, err)
+		}
+		for _, want := range wants {
+			if !strings.Contains(hr.Contents.Value, want) {
+				t.Fatalf("hover(%q) missing %q in:\n%s", needle, want, hr.Contents.Value)
+			}
+		}
+	}
+
+	checkHover("sql`", "SQL Query Preview", "|")
+	checkHover("selena`", "Selena Material", "Std140")
+	checkHover("elio`", "Elio Compute Kernel", "Gather-Eligible")
+	checkHover("gsx`<div>", "GoSX")
+	checkHover("island Badge", "GoSX")
+	checkHover("theorem sq_pos", "Proof Obligation", "proved")
+
+	// Verify Severity 3 Info diagnostic emitted for runtime-guarded ensures
+	srv.publishDiagnostics(uri)
+	srv.mu.Lock()
+	diags := srv.lastDiags[uri]
+	srv.mu.Unlock()
+	foundInfo := false
+	for _, d := range diags {
+		if d.Severity == 3 && strings.Contains(d.Message, "runtime_parity") {
+			foundInfo = true
+		}
+	}
+	if !foundInfo {
+		t.Fatalf("expected Severity 3 runtime-fallback info diagnostic for runtime_parity, got %+v", diags)
+	}
+}

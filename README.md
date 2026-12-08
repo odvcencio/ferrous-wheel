@@ -70,6 +70,8 @@ ferrous-wheel -e    'fmt.Println(2 + 40)'          # inline one-liner (or `eval`
 ferrous-wheel eval  --cwd ./work 'fmt.Println($`pwd`?)'
 ferrous-wheel test  ./pkg -v                       # run .fw + *_test.fw via go test overlay
 ferrous-wheel emit  myfile.fw                      # transpile to Go on stdout (`-` for stdin)
+ferrous-wheel emit  --gsx myfile.fw                # emit native .gsx components and islands
+ferrous-wheel verify [--strict] myfile.fw          # run formal theorems, contracts, and lock analysis
 ferrous-wheel build myfile.fw -o dist/myapp        # compile a native binary
 ferrous-wheel package --compiler-sha256 HEX --go-version go1.25.1 --go-sha256 HEX --target linux/amd64 --out dist/pkg myfile.fw
 ferrous-wheel cache dir                            # show compiled script cache directory
@@ -1015,6 +1017,23 @@ func processCSV(path string) []Record {
 ```
 
 ---
+
+## Validation, Proofs, & Embedded Polyglot DSLs
+
+See [examples/polyglot_verified.fw](examples/polyglot_verified.fw) for a single-file runnable example covering all Wave 2 features with zero new external Go dependencies:
+
+- **Validation & Proof Layer (`theorem`, `requires`/`ensures`, `where`/`invariant`)**:
+  - `theorem name(params) [requires ...] proves <goal> by <tactic>` with pure-Go tactics (`truth_table`, `algebra`, `bounds`, `decide`, `auto`), plus optional Lean 4 (`by lean`) / Z3 SMT-LIB2 (`by z3`) export & external prover execution.
+  - Statically proved `theorem`s and `ensures` clauses are proof-erased at compile time; unproved `ensures` and `requires` enforce runtime checks; refined structs (`where` + `invariant`) generate `Validate() error` (auto-invoked by `web.Bind[T]`).
+  - Inter-procedural `locked` analysis detects lock-order inversion deadlock cycles at compile time.
+  - Run `ferrous-wheel verify [--strict] <file.fw>` to inspect proof status and counterexamples.
+- **Embedded SQL & Live Hover Simulator (`schema!`, `sql`...``)**:
+  - Declare tables with `schema! { table users { id: int, pk ... } }` and parameterize queries safely via `sql`SELECT ... WHERE id = {id}`` (`_fwSQLQuery` with `.SQL`, `.Args`, `.QuestionSQL()`, `.Query`, `.QueryRow`, `.Exec`).
+  - Validates table/column names against `schema!` and Go structs at compile time; LSP hover executes an in-memory relational simulator (`SELECT`/`JOIN`/`WHERE`/`GROUP BY`/`HAVING`/aggregates/`ORDER BY`/`LIMIT`/`INSERT`/`UPDATE`/`DELETE`) and renders a Markdown result table.
+- **Embedded GoSX, Selena, & Elio (`component`/`island`/`gsx`...``, `selena`...``, `elio`...``)**:
+  - `component` / `island` declarations and `gsx`...`` templates synthesize `*Props` structs, transpile `{...}` FW expressions & list comprehensions, HTML-escape values safely, and export native `.gsx` via `ferrous-wheel emit --gsx`.
+  - `selena`...`` shader blocks compute std140 uniform layouts (`Pack()`) and emit WGSL, GLSL, Metal, and GLES shaders.
+  - `elio`...`` compute kernels validate bindings/workgroups, analyze WebGL2 Gather eligibility, compute `DispatchGroups`, and emit WGSL, GLSL compute, and Metal kernels.
 
 ## Design notes
 

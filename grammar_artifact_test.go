@@ -122,6 +122,24 @@ func TestHighlightsQueryMatchesScriptingSyntax(t *testing.T) {
 flags! {
 	dry_run: bool = false, short: "n", "preview"
 }
+schema! {
+	table users {
+		id: int, pk
+		name: string
+	}
+}
+struct Port {
+	Number: int where Number > 0
+	invariant Number <= 65535
+}
+fn add(a: int, b: int) -> int
+	requires a >= 0 && b >= 0
+	ensures result >= a
+{
+	return a + b
+}
+theorem add_comm(a: int, b: int) proves a + b == b + a by algebra
+component Badge(label: string) => gsx` + "`<span>{label}</span>`" + `
 fn greet(name: string = "world") -> string => f"hello {name}"
 memo fn fib(n: int) -> int => n < 2 ? n : fib(n - 1) + fib(n - 2)
 cached(ttl: 30s, singleflight) fn load(k: string) -> string => k
@@ -135,6 +153,9 @@ let (a, b) = concurrent(greet("a"), greet("b"))
 let buf = 64KB
 let d = 250ms
 let re = r` + "`^hello\\s+(?P<who>\\w+)$`" + `
+let q = sql` + "`SELECT id, name FROM users WHERE id = {1}`" + `
+let sh = selena` + "`material Base { param tint: color surface(geo) -> color { return tint } }`" + `
+let kn = elio` + "`@workgroup(64) kernel k(gid: global_invocation_id) { let i = gid.x; }`" + `
 let out = $` + "`echo {host}`" + `?
 let ok = 2 in 1..=5
 let missing = 9 !in 1..=5
@@ -162,5 +183,19 @@ info "status", s: color.green("ok")
 		if captured[want] == 0 {
 			t.Errorf("expected capture %q to match scripting sample, got %+v", want, captured)
 		}
+	}
+}
+
+func TestInjectionsQueryCompilesStrictly(t *testing.T) {
+	lang, err := GetFWLanguage()
+	if err != nil {
+		t.Fatalf("GetFWLanguage: %v", err)
+	}
+	scm, err := os.ReadFile("injections.scm")
+	if err != nil {
+		t.Fatalf("read injections.scm: %v", err)
+	}
+	if _, err := gotreesitter.NewQueryWithOptions(string(scm), lang, gotreesitter.WithStrictPatternValidation()); err != nil {
+		t.Fatalf("strict query validation failed for injections.scm: %v", err)
 	}
 }

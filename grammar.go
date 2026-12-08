@@ -64,6 +64,17 @@ func Grammar() *GrammarType {
 			Str(":"),
 			Field("type", Sym("_type")),
 			Optional(Field("tag", Sym("_string_literal"))),
+			Optional(Seq(Str("where"), Field("where", Sym("_expression")))),
+		))
+
+		g.Define("struct_invariant", Seq(
+			Str("invariant"),
+			Field("cond", Sym("_expression")),
+		))
+
+		g.Define("_struct_member", Choice(
+			Sym("struct_invariant"),
+			Sym("struct_field_decl"),
 		))
 
 		g.Define("struct_declaration", Seq(
@@ -72,10 +83,10 @@ func Grammar() *GrammarType {
 			Optional(Field("type_parameters", Sym("type_parameter_list"))),
 			Str("{"),
 			Optional(Seq(
-				Sym("struct_field_decl"),
+				Sym("_struct_member"),
 				Repeat(Seq(
 					Choice(Pat(`\n`), Str(";"), Str(","), Str("\x00")),
-					Sym("struct_field_decl"),
+					Sym("_struct_member"),
 				)),
 				Optional(Choice(Pat(`\n`), Str(";"), Str(","), Str("\x00"))),
 			)),
@@ -342,6 +353,21 @@ func Grammar() *GrammarType {
 			),
 		))
 
+		g.Define("requires_clause", Seq(
+			Str("requires"),
+			Field("cond", Sym("_expression")),
+		))
+
+		g.Define("ensures_clause", Seq(
+			Str("ensures"),
+			Field("cond", Sym("_expression")),
+		))
+
+		g.Define("fn_contract", Repeat1(Choice(
+			Sym("requires_clause"),
+			Sym("ensures_clause"),
+		)))
+
 		g.Define("fn_declaration", PrecRight(1, Seq(
 			Optional(Field("cache", Sym("fn_cache_modifier"))),
 			Optional(Field("locked", Str("locked"))),
@@ -361,6 +387,54 @@ func Grammar() *GrammarType {
 					Field("result", Choice(Sym("parameter_list"), Sym("_simple_type"))),
 				)),
 			),
+			Optional(Field("contract", Sym("fn_contract"))),
+			Choice(
+				Field("body", Sym("block")),
+				Seq(Str("=>"), Field("body", Choice(Sym("block"), Sym("_lambda_body")))),
+			),
+		)))
+
+		g.Define("theorem_declaration", Seq(
+			Str("theorem"),
+			Field("name", Sym("identifier")),
+			Optional(Field("parameters", Sym("fn_parameter_list"))),
+			Optional(Field("requires", Repeat1(Sym("requires_clause")))),
+			Str("proves"),
+			Field("goal", Sym("_expression")),
+			Optional(Seq(Str("by"), Field("tactic", Choice(Sym("identifier"), Sym("block"))))),
+		))
+
+		g.Define("schema_col_opt", Choice(
+			Seq(Field("key", Sym("identifier")), Str(":"), Field("value", Sym("_expression"))),
+			Field("flag", Sym("identifier")),
+		))
+
+		g.Define("schema_column", Seq(
+			Field("name", Sym("identifier")),
+			Str(":"),
+			Field("type", Sym("_type")),
+			Repeat(Seq(Str(","), Sym("schema_col_opt"))),
+		))
+
+		g.Define("schema_table", Seq(
+			Field("kind", Sym("identifier")),
+			Field("name", Sym("identifier")),
+			Str("{"),
+			Repeat(Sym("schema_column")),
+			Str("}"),
+		))
+
+		g.Define("schema_block", Seq(
+			Str("schema!"),
+			Str("{"),
+			Repeat1(Sym("schema_table")),
+			Str("}"),
+		))
+
+		g.Define("component_declaration", PrecRight(1, Seq(
+			Field("kind", Choice(Str("component"), Str("island"))),
+			Field("name", Sym("identifier")),
+			Optional(Field("parameters", Sym("fn_parameter_list"))),
 			Choice(
 				Field("body", Sym("block")),
 				Seq(Str("=>"), Field("body", Choice(Sym("block"), Sym("_lambda_body")))),
@@ -610,6 +684,15 @@ func Grammar() *GrammarType {
 
 		// --- compiled regex literal: r`\d+` ---
 		g.Define("regex_literal", Token(Seq(Str("r`"), Pat("[^`]*"), Str("`"))))
+
+		// --- embedded polyglot DSLs: sql`...`, gsx`...`, selena`...`, elio`...` ---
+		g.Define("sql_query", Token(Choice(
+			Seq(Str("sql`"), Pat("[^`]*"), Str("`")),
+			Seq(Str(`sql"`), Repeat(fDqPart), Str(`"`)),
+		)))
+		g.Define("gsx_template", Token(Seq(Str("gsx`"), Pat("[^`]*"), Str("`"))))
+		g.Define("selena_shader", Token(Seq(Str("selena`"), Pat("[^`]*"), Str("`"))))
+		g.Define("elio_kernel", Token(Seq(Str("elio`"), Pat("[^`]*"), Str("`"))))
 
 		// --- guard statement ---
 		// guard cond else return err
@@ -1089,6 +1172,9 @@ func Grammar() *GrammarType {
 			Sym("impl_block"),
 			Sym("log_config"),
 			Sym("fn_declaration"),
+			Sym("theorem_declaration"),
+			Sym("schema_block"),
+			Sym("component_declaration"),
 		} {
 			AppendChoice(g, "_top_level_declaration", r)
 		}
@@ -1109,6 +1195,10 @@ func Grammar() *GrammarType {
 			Sym("duration_literal"),
 			Sym("size_literal"),
 			Sym("regex_literal"),
+			Sym("sql_query"),
+			Sym("gsx_template"),
+			Sym("selena_shader"),
+			Sym("elio_kernel"),
 			Sym("list_comprehension"),
 			Sym("parallel_comprehension"),
 			Sym("list_literal"),
@@ -1166,8 +1256,10 @@ func Grammar() *GrammarType {
 			Sym("log_statement"),
 			Sym("log_with_block"),
 			Sym("log_time_block"),
-			// CLI flags
+			// CLI flags & schemas
 			Sym("flags_block"),
+			Sym("schema_block"),
+			Sym("theorem_declaration"),
 		} {
 			AppendChoice(g, "_statement", r)
 		}
@@ -1235,6 +1327,8 @@ func Grammar() *GrammarType {
 		AddConflict(g, "_statement", "swap_statement")
 		AddConflict(g, "_statement", "derive_declaration")
 		AddConflict(g, "_statement", "impl_block")
+		AddConflict(g, "_statement", "schema_block")
+		AddConflict(g, "_statement", "theorem_declaration")
 		AddConflict(g, "_expression", "list_comprehension")
 		AddConflict(g, "_expression", "parallel_comprehension")
 		AddConflict(g, "parallel_comprehension", "_expression")

@@ -625,6 +625,7 @@ func (t *fwTranspiler) emitStructDecl(n *gotreesitter.Node) string {
 		b.WriteString("\t_fwMu sync.RWMutex\n")
 	}
 	b.WriteByte('}')
+	b.WriteString(t.emitStructRefinementValidator(n, name, typeParams, t.structMutexInfo[name].synthesize))
 	return b.String()
 }
 
@@ -881,7 +882,8 @@ func (t *fwTranspiler) emitSourceFile(n *gotreesitter.Node) string {
 		case "type_declaration", "const_declaration", "var_declaration",
 			"struct_declaration", "enum_declaration", "derive_declaration", "impl_block",
 			"function_declaration", "fn_declaration", "method_declaration",
-			"packed_annotation", "log_config":
+			"packed_annotation", "log_config",
+			"theorem_declaration", "schema_block", "component_declaration":
 			flushComments(&declParts)
 			declParts = append(declParts, t.emit(child))
 		default:
@@ -1244,6 +1246,8 @@ func (t *fwTranspiler) emitFnDecl(n *gotreesitter.Node) string {
 		}
 		return emitFnBody()
 	})
+
+	bodyCode = t.wrapFnWithContract(n, resultNode, resultText, bodyCode)
 
 	if lockPrefix != "" {
 		if idx := strings.IndexByte(bodyCode, '{'); idx >= 0 {

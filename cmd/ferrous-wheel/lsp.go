@@ -488,6 +488,37 @@ func (s *lspServer) publishDiagnostics(uri string) {
 				Severity: 2,
 			})
 		}
+		if report, verr := ferrouswheel.VerifySource([]byte(text), ferrouswheel.VerifyOptions{}); verr == nil && report != nil {
+			for _, it := range report.Items {
+				if it.Status != ferrouswheel.ProofRuntime && it.Status != ferrouswheel.ProofDisproved {
+					continue
+				}
+				line := it.Line - 1
+				col := it.Col - 1
+				if line < 0 {
+					line = 0
+				}
+				if col < 0 {
+					col = 0
+				}
+				sev := 3 // Information hint for runtime fallback
+				msg := fmt.Sprintf("[%s] %s: %s (%s)", it.Kind, it.Name, it.Detail, it.Tactic)
+				if it.Status == ferrouswheel.ProofDisproved {
+					sev = 1
+					if it.Counterexample != "" {
+						msg += fmt.Sprintf(" [counterexample: %s]", it.Counterexample)
+					}
+				}
+				diags = append(diags, diagnostic{
+					Range: lspRange{
+						Start: position{Line: line, Character: col},
+						End:   position{Line: line, Character: col + 1},
+					},
+					Message:  msg,
+					Severity: sev,
+				})
+			}
+		}
 	}
 	s.mu.Lock()
 	s.lastDiags[uri] = diags
@@ -513,6 +544,52 @@ func (s *lspServer) hover(id *json.RawMessage, p hoverParams) *jsonrpcMessage {
 		root = doc.tree.RootNode()
 	}
 	node := nodeAtPosition(root, p.Position)
+	if node != nil && doc.lang != nil {
+		for cur := node; cur != nil; cur = cur.Parent() {
+			switch cur.Type(doc.lang) {
+			case "sql_query":
+				if preview := ferrouswheel.PreviewSQLAtNode(root, cur, doc.lang, doc.src, doc.env); preview != "" {
+					return s.respond(id, hoverResult{
+						Contents: markupContent{Kind: "markdown", Value: preview},
+					})
+				}
+			case "selena_shader":
+				if preview := ferrouswheel.FormatSelenaHover(cur, doc.lang, doc.src); preview != "" {
+					return s.respond(id, hoverResult{
+						Contents: markupContent{Kind: "markdown", Value: preview},
+					})
+				}
+			case "elio_kernel":
+				if preview := ferrouswheel.FormatElioHover(cur, doc.lang, doc.src); preview != "" {
+					return s.respond(id, hoverResult{
+						Contents: markupContent{Kind: "markdown", Value: preview},
+					})
+				}
+			case "gsx_template":
+				if preview := ferrouswheel.FormatGSXHover(cur, doc.lang, doc.src); preview != "" {
+					return s.respond(id, hoverResult{
+						Contents: markupContent{Kind: "markdown", Value: preview},
+					})
+				}
+			case "component_declaration":
+				if p.Position.Line == int(cur.StartPoint().Row) {
+					if preview := ferrouswheel.FormatGSXHover(cur, doc.lang, doc.src); preview != "" {
+						return s.respond(id, hoverResult{
+							Contents: markupContent{Kind: "markdown", Value: preview},
+						})
+					}
+				}
+			case "theorem_declaration":
+				if report, verr := ferrouswheel.VerifySource(doc.src, ferrouswheel.VerifyOptions{}); verr == nil && report != nil {
+					if md := report.FormatHoverForLine(int(cur.StartPoint().Row) + 1); md != "" {
+						return s.respond(id, hoverResult{
+							Contents: markupContent{Kind: "markdown", Value: "### Proof Obligation\n\n" + md},
+						})
+					}
+				}
+			}
+		}
+	}
 	if node != nil && doc.env != nil && doc.lang != nil {
 		typ, err := doc.env.ResolveAt(root, node, doc.lang, doc.src)
 		if err == nil && typ != nil {
@@ -520,8 +597,14 @@ func (s *lspServer) hover(id *json.RawMessage, p hoverParams) *jsonrpcMessage {
 			if label == "" {
 				label = nodeTextAt(doc.src, node)
 			}
+			val := fmt.Sprintf("```go\n%s %s\n```", label, typ.String())
+			if report, verr := ferrouswheel.VerifySource(doc.src, ferrouswheel.VerifyOptions{}); verr == nil && report != nil {
+				if md := report.FormatHoverForLine(p.Position.Line + 1); md != "" {
+					val += "\n\n**Verification:**\n" + md
+				}
+			}
 			return s.respond(id, hoverResult{
-				Contents: markupContent{Kind: "markdown", Value: fmt.Sprintf("```go\n%s %s\n```", label, typ.String())},
+				Contents: markupContent{Kind: "markdown", Value: val},
 			})
 		}
 	}

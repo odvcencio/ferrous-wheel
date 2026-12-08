@@ -29,6 +29,28 @@
 (struct_declaration "struct" @keyword)
 (struct_declaration name: (identifier) @type.definition)
 (struct_field_decl name: (identifier) @property)
+(struct_field_decl "where" @keyword)
+(struct_invariant "invariant" @keyword)
+
+(requires_clause "requires" @keyword)
+(ensures_clause "ensures" @keyword)
+
+(theorem_declaration "theorem" @keyword)
+(theorem_declaration name: (identifier) @function)
+(theorem_declaration "proves" @keyword)
+(theorem_declaration "by" @keyword)
+(theorem_declaration tactic: (identifier) @constant)
+
+(schema_block "schema!" @keyword)
+(schema_table kind: (identifier) @keyword)
+(schema_table name: (identifier) @type.definition)
+(schema_column name: (identifier) @property)
+(schema_col_opt key: (identifier) @property)
+(schema_col_opt flag: (identifier) @constant)
+
+(component_declaration ["component" "island"] @keyword)
+(component_declaration name: (identifier) @type.definition)
+(component_declaration "=>" @operator)
 
 (enum_declaration "enum" @keyword)
 (enum_declaration name: (identifier) @type.definition)
@@ -111,6 +133,10 @@
 (fstring) @string.special
 (shell_command) @string.special
 (regex_literal) @string.special
+(sql_query) @string.special
+(gsx_template) @string.special
+(selena_shader) @string.special
+(elio_kernel) @string.special
 (duration_literal) @number
 (size_literal) @number
 

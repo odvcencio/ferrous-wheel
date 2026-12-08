@@ -424,6 +424,18 @@ func (e *TypeEnv) Resolve(n *gotreesitter.Node, lang *gotreesitter.Language, src
 	case "shell_command":
 		return fwCmdPointerType(), nil
 
+	case "sql_query":
+		return fwSQLQueryPointerType(), nil
+
+	case "gsx_template":
+		return fwGSXNodePointerType(), nil
+
+	case "selena_shader":
+		return fwSelenaShaderPointerType(), nil
+
+	case "elio_kernel":
+		return fwElioKernelPointerType(), nil
+
 	case "map_comprehension":
 		entry := field("entry")
 		varNode := field("var")

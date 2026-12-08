@@ -700,6 +700,7 @@ func isFWWhitespaceOnly(b []byte) bool {
 type TranspileOptions struct {
 	SourceFile     string // original .fw filename for //line directives
 	LintRan        bool   // true if lint already ran; skip duplicate checks (e.g., if-expr else)
+	StrictProofs   bool   // fail transpilation on any unproven theorem or contract
 	OmitResultType bool   // package build provides Result and its constructors in another file
 	OmitOptionType bool   // package build provides Option and its constructors in another file
 }
@@ -815,6 +816,25 @@ func TranspileWithOptions(source []byte, opts TranspileOptions) (string, []Warni
 		return "", nil, err
 	}
 
+	var proofReport *ProofReport
+	if hasVerificationTargets(root, lang) {
+		proofReport = verifyParsedSource(root, lang, source, env, VerifyOptions{Strict: opts.StrictProofs})
+		if fail, hasFail := proofReport.FirstFailure(); hasFail {
+			msg := fmt.Sprintf("line %d:%d: proof failed (%s %s): %s", fail.Line, fail.Col, fail.Kind, fail.Name, fail.Detail)
+			if fail.Counterexample != "" {
+				msg += fmt.Sprintf(" [counterexample: %s]", fail.Counterexample)
+			}
+			return "", nil, fmt.Errorf("%s", msg)
+		}
+		if opts.StrictProofs && proofReport.HasUnproven() {
+			for _, it := range proofReport.Items {
+				if it.Status != ProofProved {
+					return "", nil, fmt.Errorf("line %d:%d: strict proof failed (%s %s): %s (%s)", it.Line, it.Col, it.Kind, it.Name, it.Status, it.Detail)
+				}
+			}
+		}
+	}
+
 	sourceLabel := errSourceLabel
 	var inferCtx *InferenceContext
 	if env != nil {
@@ -824,9 +844,11 @@ func TranspileWithOptions(source []byte, opts TranspileOptions) (string, []Warni
 	t := &fwTranspiler{
 		src:             source,
 		lang:            lang,
+		srcRoot:         root,
 		sourceFile:      sourceLabel,
 		typeEnv:         env,
 		inferCtx:        inferCtx,
+		proofReport:     proofReport,
 		lintRan:         opts.LintRan,
 		extraImports:    scriptExtraImports,
 		fileUsesLogging: treeUsesLogging(root, lang),
@@ -859,6 +881,7 @@ func TranspileWithOptions(source []byte, opts TranspileOptions) (string, []Warni
 type fwTranspiler struct {
 	src                  []byte
 	lang                 *gotreesitter.Language
+	srcRoot              *gotreesitter.Node
 	sourceFile           string // original .fw filename for //line directives
 	typeEnv              *TypeEnv
 	inferCtx             *InferenceContext
@@ -915,6 +938,16 @@ type fwTranspiler struct {
 	expectedType         Type
 	inValueExpr          bool
 	extraImports         []string
+	proofReport          *ProofReport
+	sqlSchemas           map[string]*SQLTableSchema
+	needsSQLHelper       bool
+	needsSQL             bool
+	needsGSXHelper       bool
+	needsHTML            bool
+	needsMath            bool
+	needsBinary          bool
+	needsSelenaHelper    bool
+	needsElioHelper      bool
 }
 
 type structLockMeta struct {
@@ -1453,6 +1486,18 @@ func (t *fwTranspiler) emit(n *gotreesitter.Node) string {
 		return t.emitMapComprehension(n)
 	case "shell_command":
 		return t.emitShellCommand(n)
+	case "schema_block":
+		return t.emitSchemaBlock(n)
+	case "sql_query":
+		return t.emitSQLQuery(n)
+	case "component_declaration":
+		return t.emitComponentDecl(n)
+	case "gsx_template":
+		return t.emitGSXTemplate(n)
+	case "selena_shader":
+		return t.emitSelenaShader(n)
+	case "elio_kernel":
+		return t.emitElioKernel(n)
 	case "duration_literal":
 		return t.emitDurationLiteral(n)
 	case "size_literal":
@@ -1485,6 +1530,8 @@ func (t *fwTranspiler) emit(n *gotreesitter.Node) string {
 		return t.emitCall(n)
 	case "fn_declaration":
 		return t.emitFnDecl(n)
+	case "theorem_declaration":
+		return t.emitTheoremDecl(n)
 	case "struct_declaration":
 		return t.emitStructDecl(n)
 	case "type_declaration":

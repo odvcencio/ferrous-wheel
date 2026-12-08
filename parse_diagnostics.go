@@ -541,11 +541,14 @@ var topLevelAllowedNodeTypes = map[string]bool{
 	"type_declaration":     true,
 	"var_declaration":      true,
 	// FW sugar explicitly added to _top_level_declaration in grammar.go:
-	"struct_declaration": true,
-	"enum_declaration":   true,
-	"derive_declaration": true,
-	"impl_block":         true,
-	"log_config":         true,
+	"struct_declaration":    true,
+	"enum_declaration":      true,
+	"derive_declaration":    true,
+	"impl_block":            true,
+	"log_config":            true,
+	"theorem_declaration":   true,
+	"schema_block":          true,
+	"component_declaration": true,
 	// packed_annotation wraps a _statement (in practice a type_declaration:
 	// `packed type Packet struct {...}`) and is only added to `_statement`,
 	// not `_top_level_declaration`, but top-level packed struct

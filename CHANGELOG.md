@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Validation, Proofs, & Embedded Polyglot DSLs
+
+- **Power-Tool Wave 2 (Formal Proof Layer, Embedded SQL Simulator, GoSX, Selena, & Elio)** — see [examples/polyglot_verified.fw](examples/polyglot_verified.fw):
+  - **Lean / Bend2-Style Proof & Contract Layer**: Added `theorem ... [requires ...] proves ... by <tactic>` declarations (`truth_table`, `algebra`, `bounds`, `decide`, `auto`, plus `lean`/`z3` SMT-LIB2 & Lean 4 export), `requires`/`ensures` function contracts with proof erasure for statically proved postconditions and runtime guards otherwise, refined struct `where`/`invariant` clauses generating `Validate() error` (auto-invoked by `web.Bind[T]`), compile-time call-site / struct-literal contract checks, and inter-procedural `locked` deadlock cycle detection.
+  - **Embedded SQL + Live Hover Result Simulator**: Added `schema! { table ... { col: type, pk, fk: "..." } }` declarations and `sql`...`` / `sql"..."` parameterized queries (`_fwSQLQuery` with `$1..$N`, `.QuestionSQL()`, `.Query`, `.QueryRow`, `.Exec`), compile-time schema/struct column validation, and an LSP hover simulator rendering Markdown query plans and sample result tables.
+  - **Embedded GoSX (`component` / `island` / `gsx`...``)**: Pure-Go GSX parser and HTML-escaped `_fwGSXNode` compiler supporting synthesized `*Props` structs, `//gosx:island`, `{...}` FW expression & list-comprehension holes, LSP skeleton previews, and `ferrous-wheel emit --gsx` native `.gsx` output.
+  - **Embedded Selena (`selena`...``) & Elio (`elio`...``)**: Pure-Go Selena material parser with exact std140 uniform packing (`Pack()`), WGSL/GLSL/Metal/GLES emitters, and LSP layout previews; pure-Go Elio compute kernel parser with duplicate-slot validation, WebGL2 Gather-eligibility analysis, `DispatchGroups`, WGSL/GLSL/Metal compute emitters, and LSP hover cards.
+  - **CLI & LSP Integration**: Added `ferrous-wheel verify [--strict] <file.fw>`, `ferrous-wheel emit --gsx <file.fw>`, rich Markdown LSP hovers across all embedded DSLs and theorems/contracts, and LSP proof diagnostics.
+
 ### Webserver, systems, & concurrency ergonomics
 
 - **Power-Tool Wave 1 (`memo`/`cached`, `parallel`, `concurrent(...)`, durations/sizes, command pipes, regex `match`, `guard let ... where`)**:

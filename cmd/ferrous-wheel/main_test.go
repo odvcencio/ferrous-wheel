@@ -534,3 +534,66 @@ fmt.Println(greet(target))
 		t.Fatalf("script output = %q, want %q", stdout, "hello ferris")
 	}
 }
+
+func TestVerifyAndEmitGSXCLI(t *testing.T) {
+	dir := t.TempDir()
+	validFW := writeFWFile(t, dir, "valid.fw", `package main
+
+theorem comm(x: int, y: int) proves x + y == y + x by algebra
+`)
+	runtimeFW := writeFWFile(t, dir, "runtime.fw", `package main
+
+fn parity(x: int) -> (res int)
+	requires x >= 0
+	ensures res%2 == 0
+{
+	if x%2 == 0 {
+		return x
+	}
+	return x + 1
+}
+`)
+	brokenFW := writeFWFile(t, dir, "broken.fw", `package main
+
+theorem broken(x: int) requires x >= 0 proves x > 5 by auto
+`)
+	compFW := writeFWFile(t, dir, "comp.fw", `package main
+
+island Badge(label: string) => gsx`+"`<span>{label}</span>`"+`
+`)
+
+	// 1. verify valid
+	var outBuf, errBuf bytes.Buffer
+	code := runVerifyCLI([]string{validFW}, &outBuf, &errBuf)
+	if code != 0 || !strings.Contains(outBuf.String(), "proved") {
+		t.Fatalf("verify valid failed: code=%d out=%q err=%q", code, outBuf.String(), errBuf.String())
+	}
+
+	// 2. verify --strict on runtime-guarded ensures -> exit 1
+	outBuf.Reset()
+	errBuf.Reset()
+	code = runVerifyCLI([]string{"--strict", runtimeFW}, &outBuf, &errBuf)
+	if code != 1 {
+		t.Fatalf("verify --strict on runtime ensures should exit 1, got %d (out=%q)", code, outBuf.String())
+	}
+
+	// 3. verify broken -> exit 1 with disproved + counterexample
+	outBuf.Reset()
+	errBuf.Reset()
+	code = runVerifyCLI([]string{brokenFW}, &outBuf, &errBuf)
+	if code != 1 || !strings.Contains(outBuf.String(), "disproved") || !strings.Contains(outBuf.String(), "counterexample") {
+		t.Fatalf("verify broken unexpected result: code=%d out=%q err=%q", code, outBuf.String(), errBuf.String())
+	}
+
+	// 4. emit --gsx -> stdout native .gsx
+	outBuf.Reset()
+	errBuf.Reset()
+	code = runEmitCLI([]string{"--gsx", compFW}, &outBuf, &errBuf)
+	if code != 0 {
+		t.Fatalf("emit --gsx failed: code=%d err=%q", code, errBuf.String())
+	}
+	gsx := outBuf.String()
+	if !strings.Contains(gsx, "type BadgeProps struct") || !strings.Contains(gsx, "//gosx:island") || !strings.Contains(gsx, "component Badge(props: BadgeProps)") {
+		t.Fatalf("emit --gsx missing expected output:\n%s", gsx)
+	}
+}

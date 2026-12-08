@@ -226,3 +226,47 @@ func TestAppCORSAuthTimeoutStaticRedirectSSE(t *testing.T) {
 		t.Fatalf("sse body = %q, want %q", rec.Body.String(), wantSSE)
 	}
 }
+
+type validatedSignupReq struct {
+	Age  int    `json:"age"`
+	Name string `json:"name"`
+}
+
+func (r validatedSignupReq) Validate() error {
+	if r.Age < 18 {
+		return errors.New("age must be >= 18")
+	}
+	if strings.TrimSpace(r.Name) == "" {
+		return errors.New("name must be non-empty")
+	}
+	return nil
+}
+
+func TestContextBindInvokesValidate(t *testing.T) {
+	app := New(WithoutLogging())
+	app.Post("/signup", func(c *Context) error {
+		req, err := Bind[validatedSignupReq](c)
+		if err != nil {
+			return err
+		}
+		return c.JSON(req, http.StatusOK)
+	})
+
+	// 1. Invalid payload triggers Validate() error -> 400 Bad Request
+	badBody, _ := json.Marshal(validatedSignupReq{Age: 12, Name: "Ada"})
+	req := httptest.NewRequest(http.MethodPost, "/signup", bytes.NewReader(badBody))
+	rec := httptest.NewRecorder()
+	app.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "age must be") {
+		t.Fatalf("invalid signup = (%d, %q), want 400 with validation error", rec.Code, rec.Body.String())
+	}
+
+	// 2. Valid payload passes Validate() -> 200 OK
+	okBody, _ := json.Marshal(validatedSignupReq{Age: 28, Name: "Grace"})
+	req = httptest.NewRequest(http.MethodPost, "/signup", bytes.NewReader(okBody))
+	rec = httptest.NewRecorder()
+	app.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"name":"Grace"`) {
+		t.Fatalf("valid signup = (%d, %q), want 200 OK", rec.Code, rec.Body.String())
+	}
+}

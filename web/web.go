@@ -477,6 +477,11 @@ func (c *Context) Bind(dst any) error {
 			Err:     err,
 		}
 	}
+	if v, ok := dst.(interface{ Validate() error }); ok {
+		if err := v.Validate(); err != nil {
+			return Err(http.StatusBadRequest, err.Error())
+		}
+	}
 	return nil
 }
 

@@ -1009,7 +1009,7 @@ func (t *fwTranspiler) injectGenericTypes(code string, opts TranspileOptions) st
 }
 
 func (t *fwTranspiler) injectSupportCode(code string) string {
-	if !t.needsBreaker && !t.needsThrottle && !t.needsFanIn && !t.needsUnsafeCast && !t.needsContainsHelper && !t.needsColorHelper && !t.needsTimeBlock && !t.needsLogHelper && !t.needsCmdHelper && !t.needsFlagSliceHelper && len(t.hoistedRegexes) == 0 {
+	if !t.needsBreaker && !t.needsThrottle && !t.needsFanIn && !t.needsUnsafeCast && !t.needsContainsHelper && !t.needsColorHelper && !t.needsTimeBlock && !t.needsLogHelper && !t.needsCmdHelper && !t.needsFlagSliceHelper && !t.needsSQLHelper && !t.needsGSXHelper && !t.needsSelenaHelper && !t.needsElioHelper && len(t.hoistedRegexes) == 0 {
 		return code
 	}
 	var b strings.Builder
@@ -1050,6 +1050,18 @@ func (t *fwTranspiler) injectSupportCode(code string) string {
 	}
 	if t.needsTimeBlock {
 		b.WriteString(fwlogTimeHelperDef)
+	}
+	if t.needsSQLHelper {
+		b.WriteString(fwSQLHelperDef)
+	}
+	if t.needsGSXHelper {
+		b.WriteString(fwGSXHelperDef)
+	}
+	if t.needsSelenaHelper {
+		b.WriteString(fwSelenaHelperDef)
+	}
+	if t.needsElioHelper {
+		b.WriteString(fwElioHelperDef)
 	}
 	return b.String()
 }
@@ -1178,6 +1190,22 @@ func (t *fwTranspiler) injectImports(code string) string {
 	if t.needsRegexp {
 		addNeeded("regexp")
 	}
+	if t.needsSQL {
+		addNeeded("database/sql")
+	}
+	if t.needsHTML {
+		addNeeded("html")
+	}
+	if t.needsMath {
+		addNeeded("math")
+	}
+	if t.needsBinary {
+		addNeeded("encoding/binary")
+	}
+	if t.needsGSXHelper {
+		addNeeded("io")
+		addNeeded("strings")
+	}
 	if t.needsLogHelper {
 		addNeeded("strings")
 		addNeeded("sync")
@@ -1236,6 +1264,330 @@ func (t *fwTranspiler) injectImports(code string) string {
 
 	return code
 }
+
+const fwSQLHelperDef = `
+type _fwSQLQuery struct {
+	SQL  string
+	Args []any
+}
+
+func _fwNewSQLQuery(query string, args ...any) *_fwSQLQuery {
+	return &_fwSQLQuery{SQL: query, Args: args}
+}
+
+func (q *_fwSQLQuery) QuestionSQL() string {
+	out := q.SQL
+	for i := len(q.Args); i >= 1; i-- {
+		out = strings.ReplaceAll(out, fmt.Sprintf("$%d", i), "?")
+	}
+	return out
+}
+
+func (q *_fwSQLQuery) Query(db *sql.DB) (*sql.Rows, error) {
+	return db.Query(q.SQL, q.Args...)
+}
+
+func (q *_fwSQLQuery) QueryRow(db *sql.DB) *sql.Row {
+	return db.QueryRow(q.SQL, q.Args...)
+}
+
+func (q *_fwSQLQuery) Exec(db *sql.DB) (sql.Result, error) {
+	return db.Exec(q.SQL, q.Args...)
+}
+`
+
+const fwGSXHelperDef = `
+type _fwGSXNode struct {
+	Tag        string
+	Attrs      [][2]string
+	Children   []*_fwGSXNode
+	Text       string
+	Raw        bool
+	IsFragment bool
+}
+
+var _fwGSXVoidTags = map[string]bool{
+	"area": true, "base": true, "br": true, "col": true, "embed": true,
+	"hr": true, "img": true, "input": true, "link": true, "meta": true,
+	"param": true, "source": true, "track": true, "wbr": true,
+}
+
+func _fwGSXElem(tag string, attrs [][2]string, children ...*_fwGSXNode) *_fwGSXNode {
+	return &_fwGSXNode{Tag: tag, Attrs: attrs, Children: children}
+}
+
+func _fwGSXFragment(children ...*_fwGSXNode) *_fwGSXNode {
+	return &_fwGSXNode{IsFragment: true, Children: children}
+}
+
+func _fwGSXText(v any) *_fwGSXNode {
+	if v == nil {
+		return &_fwGSXNode{IsFragment: true}
+	}
+	if n, ok := v.(*_fwGSXNode); ok {
+		return n
+	}
+	return &_fwGSXNode{Text: fmt.Sprint(v)}
+}
+
+func _fwGSXRawText(s string) *_fwGSXNode {
+	return &_fwGSXNode{Text: s, Raw: true}
+}
+
+func _fwGSXNodeFromAny(v any) *_fwGSXNode {
+	if v == nil {
+		return &_fwGSXNode{IsFragment: true}
+	}
+	switch x := v.(type) {
+	case *_fwGSXNode:
+		if x == nil {
+			return &_fwGSXNode{IsFragment: true}
+		}
+		return x
+	case []*_fwGSXNode:
+		return _fwGSXFragment(x...)
+	case string:
+		return &_fwGSXNode{Text: x}
+	default:
+		return &_fwGSXNode{Text: fmt.Sprint(x)}
+	}
+}
+
+func (n *_fwGSXNode) WriteTo(w io.Writer) (int64, error) {
+	if n == nil {
+		return 0, nil
+	}
+	var total int64
+	writeStr := func(s string) error {
+		if s == "" {
+			return nil
+		}
+		k, err := io.WriteString(w, s)
+		total += int64(k)
+		return err
+	}
+	if n.IsFragment {
+		for _, ch := range n.Children {
+			k, err := ch.WriteTo(w)
+			total += k
+			if err != nil {
+				return total, err
+			}
+		}
+		return total, nil
+	}
+	if n.Tag == "" {
+		if n.Raw {
+			return total, writeStr(n.Text)
+		}
+		return total, writeStr(html.EscapeString(n.Text))
+	}
+	if err := writeStr("<" + n.Tag); err != nil {
+		return total, err
+	}
+	for _, attr := range n.Attrs {
+		if attr[0] == "" {
+			continue
+		}
+		if attr[1] == "true" {
+			if err := writeStr(" " + html.EscapeString(attr[0])); err != nil {
+				return total, err
+			}
+			continue
+		}
+		if attr[1] == "false" {
+			continue
+		}
+		if err := writeStr(" " + html.EscapeString(attr[0]) + "=\"" + html.EscapeString(attr[1]) + "\""); err != nil {
+			return total, err
+		}
+	}
+	if err := writeStr(">"); err != nil {
+		return total, err
+	}
+	if _fwGSXVoidTags[strings.ToLower(n.Tag)] {
+		return total, nil
+	}
+	for _, ch := range n.Children {
+		k, err := ch.WriteTo(w)
+		total += k
+		if err != nil {
+			return total, err
+		}
+	}
+	return total, writeStr("</" + n.Tag + ">")
+}
+
+func (n *_fwGSXNode) Render() string {
+	var b strings.Builder
+	_, _ = n.WriteTo(&b)
+	return b.String()
+}
+
+func (n *_fwGSXNode) String() string {
+	return n.Render()
+}
+`
+
+const fwSelenaHelperDef = `
+type _fwSelenaParam struct {
+	Name   string
+	Type   string
+	Offset int
+	Size   int
+	Align  int
+}
+
+type _fwSelenaShader struct {
+	Name        string
+	WGSL        string
+	GLSL        string
+	Metal       string
+	GLES        string
+	UniformSize int
+	Params      []_fwSelenaParam
+}
+
+func (s *_fwSelenaShader) Pack(values map[string]any) ([]byte, error) {
+	buf := make([]byte, s.UniformSize)
+	for _, p := range s.Params {
+		if p.Size == 0 {
+			continue
+		}
+		val, ok := values[p.Name]
+		if !ok {
+			continue
+		}
+		if err := _fwWriteStd140Value(buf[p.Offset:p.Offset+p.Size], p.Type, val); err != nil {
+			return nil, fmt.Errorf("param %s: %w", p.Name, err)
+		}
+	}
+	return buf, nil
+}
+
+func _fwWriteStd140Value(dst []byte, typ string, val any) error {
+	putF32 := func(idx int, v float32) {
+		if (idx+1)*4 <= len(dst) {
+			binary.LittleEndian.PutUint32(dst[idx*4:], math.Float32bits(v))
+		}
+	}
+	toF32 := func(v any) (float32, bool) {
+		switch x := v.(type) {
+		case float32:
+			return x, true
+		case float64:
+			return float32(x), true
+		case int:
+			return float32(x), true
+		case int64:
+			return float32(x), true
+		case uint32:
+			return float32(x), true
+		}
+		return 0, false
+	}
+	switch v := val.(type) {
+	case int:
+		if typ == "int" || typ == "i32" || typ == "bool" {
+			binary.LittleEndian.PutUint32(dst[0:], uint32(int32(v)))
+			return nil
+		}
+		putF32(0, float32(v))
+		return nil
+	case int32:
+		if typ == "int" || typ == "i32" || typ == "bool" {
+			binary.LittleEndian.PutUint32(dst[0:], uint32(v))
+			return nil
+		}
+		putF32(0, float32(v))
+		return nil
+	case bool:
+		if v {
+			binary.LittleEndian.PutUint32(dst[0:], 1)
+		}
+		return nil
+	case float32, float64:
+		f, _ := toF32(v)
+		putF32(0, f)
+		return nil
+	case [2]float32:
+		putF32(0, v[0])
+		putF32(1, v[1])
+		return nil
+	case [3]float32:
+		putF32(0, v[0])
+		putF32(1, v[1])
+		putF32(2, v[2])
+		return nil
+	case [4]float32:
+		putF32(0, v[0])
+		putF32(1, v[1])
+		putF32(2, v[2])
+		putF32(3, v[3])
+		return nil
+	case []float32:
+		for i, x := range v {
+			putF32(i, x)
+		}
+		return nil
+	case []float64:
+		for i, x := range v {
+			putF32(i, float32(x))
+		}
+		return nil
+	case []any:
+		for i, elem := range v {
+			f, ok := toF32(elem)
+			if !ok {
+				return fmt.Errorf("non-numeric element in slice")
+			}
+			putF32(i, f)
+		}
+		return nil
+	default:
+		return fmt.Errorf("unsupported value type %T for %s", val, typ)
+	}
+}
+`
+
+const fwElioHelperDef = `
+type _fwElioBinding struct {
+	Group   int
+	Binding int
+	Space   string
+	Access  string
+	Name    string
+	Type    string
+}
+
+type _fwElioKernel struct {
+	Name           string
+	Workgroup      [3]uint32
+	Bindings       []_fwElioBinding
+	GatherEligible bool
+	GatherReasons  []string
+	WGSL           string
+	GLSL           string
+	Metal          string
+}
+
+func (k *_fwElioKernel) DispatchGroups(totalX, totalY, totalZ uint32) [3]uint32 {
+	ceilDiv := func(total, wg uint32) uint32 {
+		if total == 0 {
+			return 0
+		}
+		if wg == 0 {
+			wg = 1
+		}
+		return (total + wg - 1) / wg
+	}
+	return [3]uint32{
+		ceilDiv(totalX, k.Workgroup[0]),
+		ceilDiv(totalY, k.Workgroup[1]),
+		ceilDiv(totalZ, k.Workgroup[2]),
+	}
+}
+`
 
 func findPackageClauseEnd(code string) int {
 	offset := 0
