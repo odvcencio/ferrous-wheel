@@ -33,11 +33,11 @@ Or use Ferrous Wheel as a full Go superset for libraries and binaries (`enum`, `
 ## Install
 
 Use Go 1.25.0 or newer. The Go module path is `m31labs.dev/ferrous-wheel`.
-Pin the Ferrous Wheel release in build scripts. This example uses v0.9.0:
+Pin the Ferrous Wheel release in build scripts. This example uses v0.9.1:
 
 ```bash
 mkdir -p .bin
-GOBIN="$PWD/.bin" GOWORK=off go install m31labs.dev/ferrous-wheel/cmd/ferrous-wheel@v0.9.0
+GOBIN="$PWD/.bin" GOWORK=off go install m31labs.dev/ferrous-wheel/cmd/ferrous-wheel@v0.9.1
 ```
 
 The pinned compiler can build or run a script:
@@ -79,7 +79,8 @@ ferrous-wheel cache clean                          # clear compiled script cache
 ferrous-wheel fmt   myfile.fw                      # format .fw source (stdout)
 ferrous-wheel fmt   -w myfile.fw                   # format in-place
 ferrous-wheel fmt   --check myfile.fw              # check formatting (CI)
-ferrous-wheel lint  myfile.fw                      # run lint rules
+ferrous-wheel lint  myfile.fw ./scripts            # report what run would reject or warn about
+ferrous-wheel version                              # print the release this binary was built from
 ferrous-wheel lsp                                  # start language server
 ```
 
@@ -118,6 +119,13 @@ and line. Without a `go.mod`, it builds the input directory in a temporary
 module and includes adjacent assets. `run` still starts the program in the
 caller's working directory. Set `--cwd ./cmd/tool` when the program reads an
 adjacent file at run time.
+
+A `file.fw` script in a Go module can import the local `.fw` packages of that
+module too. `run` and `build` transpile the imported packages and leave the
+other scripts in the folder out of the build. Such a script is built on
+every run: the binary cache is for scripts that import no local `.fw`
+package. `package` refuses it and asks for the directory, because the
+single-file manifest names one source file.
 
 Directory `package` output uses manifest schema 2. Its `sourceFiles` list has
 each reachable `.fw` file in sorted module-relative order. `packageSHA256`

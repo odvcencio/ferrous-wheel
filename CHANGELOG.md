@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## v0.9.1 — 2026-12-08
+
+### Script ergonomics fixes
+
+- **`?` on any call that returns an error**: `call()?` as a statement now works for a function or method of a local `.fw` package and for a closure. These are callees whose result types the compiler does not resolve, and it used to emit `_, err := call()`, which the Go compiler rejects when the call returns only an error. Resolved callees keep the direct lowering and its compile-time checks. An unresolved callee whose last result is not an error stops the script with a message that names the type.
+- **`lint` and `fmt` agree with `run`**: `ferrous-wheel lint` also runs the transpiler's checks, so it reports the parse errors and other errors that `run` and `emit` report, and exits 1. It accepts directories. `fmt` reports a parse error and exits 1; it no longer passes or rewrites a file that does not parse, and it continues with the remaining files. `Lint` and `Format` return a `*ParseError` for such source.
+- **Keyword used as a name**: a parse error on or right after a Ferrous Wheel keyword adds a hint, for example `"guard" is a Ferrous Wheel keyword. If it is a variable or parameter name here, rename it.`
+- **`unused-mut`**: `n++`, `n--`, `&n` and `for n = range xs` count as writes. The rule no longer advises `let` for a binding that the script changes in one of these ways.
+- **Script error variable and line numbers**: a script can declare its own top-level `err` together with `?` (`_, err := os.Stat(path)` failed with "no new variables"). Go compile errors and panic traces in a script body name the line of the statement.
+- **Single-file scripts import local `.fw` packages**: `run file.fw` and `build file.fw` transpile the local `.fw` packages that the script imports. `package file.fw` refuses such a script and asks for the directory.
+- **`Result` and `Option` in more than one package**: each package of a directory build that uses `Result` or `Option` gets its own definition. Before, only the first package did, and the others failed with `undefined: Result`.
+- **`ferrous-wheel version`** (also `--version`) prints the release the binary was built from.
+
 ### Validation, Proofs, & Embedded Polyglot DSLs
 
 - **Power-Tool Wave 2 (Formal Proof Layer, Embedded SQL Simulator, GoSX, Selena, & Elio)** — see [examples/polyglot_verified.fw](examples/polyglot_verified.fw):

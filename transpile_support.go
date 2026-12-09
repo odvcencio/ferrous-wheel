@@ -562,6 +562,36 @@ func _fwlogTreeClose() string {
 }
 `
 
+// tryErrHelperDef backs `call()?` as a statement when the type environment
+// cannot tell how many results the call has. Go passes all results of a call
+// to a variadic parameter, so one helper covers `error`, `(T, error)` and
+// longer result lists. A Result value reports its own error. A last result
+// that is not an error stops the script with a message that names its type.
+const tryErrHelperDef = `
+func _fwLastErr(results ...any) error {
+	if len(results) == 0 {
+		return nil
+	}
+	last := results[len(results)-1]
+	if last == nil {
+		return nil
+	}
+	if err, ok := last.(error); ok {
+		return err
+	}
+	if res, ok := last.(interface {
+		IsErr() bool
+		UnwrapErr() error
+	}); ok {
+		if res.IsErr() {
+			return res.UnwrapErr()
+		}
+		return nil
+	}
+	panic(fmt.Sprintf("ferrous-wheel: ? needs a call whose last result is an error or a Result, got %T", last))
+}
+`
+
 const containsHelperDef = `
 func _fwContains(haystack, needle any) bool {
 	if haystack == nil {
@@ -1009,7 +1039,7 @@ func (t *fwTranspiler) injectGenericTypes(code string, opts TranspileOptions) st
 }
 
 func (t *fwTranspiler) injectSupportCode(code string) string {
-	if !t.needsBreaker && !t.needsThrottle && !t.needsFanIn && !t.needsUnsafeCast && !t.needsContainsHelper && !t.needsColorHelper && !t.needsTimeBlock && !t.needsLogHelper && !t.needsCmdHelper && !t.needsFlagSliceHelper && !t.needsSQLHelper && !t.needsGSXHelper && !t.needsSelenaHelper && !t.needsElioHelper && len(t.hoistedRegexes) == 0 {
+	if !t.needsBreaker && !t.needsThrottle && !t.needsFanIn && !t.needsUnsafeCast && !t.needsContainsHelper && !t.needsTryErrHelper && !t.needsColorHelper && !t.needsTimeBlock && !t.needsLogHelper && !t.needsCmdHelper && !t.needsFlagSliceHelper && !t.needsSQLHelper && !t.needsGSXHelper && !t.needsSelenaHelper && !t.needsElioHelper && len(t.hoistedRegexes) == 0 {
 		return code
 	}
 	var b strings.Builder
@@ -1035,6 +1065,9 @@ func (t *fwTranspiler) injectSupportCode(code string) string {
 	}
 	if t.needsContainsHelper {
 		b.WriteString(containsHelperDef)
+	}
+	if t.needsTryErrHelper {
+		b.WriteString(tryErrHelperDef)
 	}
 	if t.needsCmdHelper {
 		b.WriteString(fwCmdHelperDef)

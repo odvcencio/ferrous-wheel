@@ -34,6 +34,10 @@ type fwSourcePackage struct {
 	moduleRoot string
 	modulePath string
 	files      []fwPackageFile
+	// scriptDir is set for a single-file script. The .fw files of that
+	// directory are separate scripts, not one package, so they stay out
+	// of the build even when the directory is also an imported Go package.
+	scriptDir string
 }
 
 type sourceImport struct {
@@ -62,7 +66,80 @@ func discoverFWPackage(inputDir string, target gobuild.Context) (*fwSourcePackag
 	if err != nil {
 		return nil, fmt.Errorf("resolve package directory: %w", err)
 	}
-	pkg := &fwSourcePackage{dir: realDir}
+	pkg, err := newFWSourcePackage(realDir)
+	if err != nil {
+		return nil, err
+	}
+	if err := pkg.collect([]string{pkg.dir}, target); err != nil {
+		return nil, err
+	}
+	foundEntryFile := false
+	for _, file := range pkg.files {
+		if filepath.Dir(file.path) == pkg.dir {
+			foundEntryFile = true
+			break
+		}
+	}
+	if !foundEntryFile {
+		return nil, fmt.Errorf("package directory has no .fw files: %s", inputDir)
+	}
+	return pkg, nil
+}
+
+// discoverFWImports returns the local .fw packages that a single-file script
+// imports, directly or through other local packages. The script itself is
+// not in the result. It returns nil when the script is outside a Go module or
+// imports no local .fw package: the Go tool then needs no help.
+func discoverFWImports(entryPath string, source []byte, target gobuild.Context) (*fwSourcePackage, error) {
+	abs, err := filepath.Abs(entryPath)
+	if err != nil {
+		return nil, nil
+	}
+	realFile, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return nil, nil
+	}
+	if findParentGoMod(filepath.Dir(realFile)) == "" {
+		return nil, nil
+	}
+	pkg, err := newFWSourcePackage(filepath.Dir(realFile))
+	if err != nil {
+		// A go.mod that cannot be read is the Go tool's to report.
+		return nil, nil
+	}
+	pkg.scriptDir = pkg.dir
+	imports, err := sourceImports(entryPath, source)
+	if err != nil {
+		// The transpiler reports what is wrong with the source.
+		return nil, nil
+	}
+	var roots []string
+	for _, imp := range imports {
+		dir, ok := pkg.localImportDir(imp.path)
+		if !ok {
+			continue
+		}
+		if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+			continue
+		}
+		roots = append(roots, dir)
+	}
+	if len(roots) == 0 {
+		return nil, nil
+	}
+	if err := pkg.collect(roots, target); err != nil {
+		return nil, err
+	}
+	if len(pkg.files) == 0 {
+		return nil, nil
+	}
+	return pkg, nil
+}
+
+// newFWSourcePackage resolves the module that holds dir. dir must be a
+// physical path. Without a go.mod above it, dir is its own root.
+func newFWSourcePackage(dir string) (*fwSourcePackage, error) {
+	pkg := &fwSourcePackage{dir: dir}
 	pkg.moduleRoot = findParentGoMod(pkg.dir)
 	if pkg.moduleRoot != "" {
 		data, err := os.ReadFile(filepath.Join(pkg.moduleRoot, "go.mod"))
@@ -81,6 +158,13 @@ func discoverFWPackage(inputDir string, target gobuild.Context) (*fwSourcePackag
 		return nil, fmt.Errorf("resolve module root: %w", err)
 	}
 	pkg.moduleRoot = realRoot
+	return pkg, nil
+}
+
+// collect reads the .fw files of each root directory and of every local
+// package that those files import, directly or through other packages.
+func (pkg *fwSourcePackage) collect(roots []string, target gobuild.Context) error {
+	realRoot := pkg.moduleRoot
 	state := make(map[string]uint8)
 	var stack []string
 	var visit func(string) error
@@ -117,6 +201,9 @@ func discoverFWPackage(inputDir string, target gobuild.Context) (*fwSourcePackag
 			}
 			isFW := strings.HasSuffix(name, ".fw")
 			if !isFW && !strings.HasSuffix(name, ".go") {
+				continue
+			}
+			if isFW && dir == pkg.scriptDir {
 				continue
 			}
 			if isFW && entry.Type()&os.ModeSymlink != 0 {
@@ -184,21 +271,13 @@ func discoverFWPackage(inputDir string, target gobuild.Context) (*fwSourcePackag
 		}
 		return nil
 	}
-	if err := visit(pkg.dir); err != nil {
-		return nil, err
-	}
-	sort.Slice(pkg.files, func(i, j int) bool { return pkg.files[i].relative < pkg.files[j].relative })
-	foundEntryFile := false
-	for _, file := range pkg.files {
-		if filepath.Dir(file.path) == pkg.dir {
-			foundEntryFile = true
-			break
+	for _, root := range roots {
+		if err := visit(root); err != nil {
+			return err
 		}
 	}
-	if !foundEntryFile {
-		return nil, fmt.Errorf("package directory has no .fw files: %s", inputDir)
-	}
-	return pkg, nil
+	sort.Slice(pkg.files, func(i, j int) bool { return pkg.files[i].relative < pkg.files[j].relative })
+	return nil
 }
 
 func pathWithin(root, path string) bool {
@@ -318,7 +397,15 @@ func stageCLIInputWithPolicy(path string, target gobuild.Context, check *loadedP
 	if err != nil {
 		return nil, fmt.Errorf("read source %s: %w", path, err)
 	}
-	return stageInlineSourceWithPolicy(path, path, source, check)
+	staged, err := stageInlineSourceWithPolicy(path, path, source, check)
+	if err != nil {
+		return nil, err
+	}
+	if err := staged.stageLocalImports(target, check); err != nil {
+		staged.cleanup()
+		return nil, err
+	}
+	return staged, nil
 }
 
 func stageInlineSourceWithPolicy(label, sourcePath string, source []byte, check *loadedPolicy) (*stagedFWPackage, error) {
@@ -406,49 +493,113 @@ func stageFWPackageWithPolicy(inputDir string, target gobuild.Context, check *lo
 			return nil, err
 		}
 	}
-	resultDefined, optionDefined := false, false
-	for i, file := range pkg.files {
-		virtual := file.path + ".go"
+	virtual := func(file fwPackageFile) string {
 		if pkg.modulePath == "" {
-			virtual = filepath.Join(stageDir, filepath.Base(file.path)+".go")
+			return filepath.Join(stageDir, filepath.Base(file.path)+".go")
 		}
-		if _, err := os.Lstat(virtual); err == nil {
-			return nil, fmt.Errorf("%s: generated Go path already exists: %s", file.path, virtual)
+		return file.path + ".go"
+	}
+	if err := writeGeneratedGo(pkg.files, backingDir, virtual, replacements); err != nil {
+		return nil, err
+	}
+	staged.overlayPath, err = writeGoOverlay(stageDir, replacements)
+	if err != nil {
+		return nil, err
+	}
+	return staged, nil
+}
+
+// stageLocalImports lets a single-file script import .fw packages of the Go
+// module it is in. The script keeps its own build directory, as before. The
+// imported packages reach the Go tool through an overlay that puts their
+// generated Go beside the .fw sources, as directory mode does.
+func (s *stagedFWPackage) stageLocalImports(target gobuild.Context, check *loadedPolicy) error {
+	pkg, err := discoverFWImports(s.sourcePath, s.source, target)
+	if err != nil || pkg == nil {
+		return err
+	}
+	if check != nil {
+		// The policy must hold for the imported packages too, or a script
+		// could do through a local package what it may not do itself.
+		if err := check.checkPackage(pkg); err != nil {
+			return err
+		}
+	}
+	if err := s.ensureBuildDir(); err != nil {
+		return err
+	}
+	// The backing files are in a folder of their own: a .go file beside the
+	// script's main.go would be compiled as part of the script.
+	backingDir := filepath.Join(s.stageDir, ".backing")
+	if err := os.Mkdir(backingDir, 0o700); err != nil {
+		return fmt.Errorf("create generated source directory: %w", err)
+	}
+	replacements := make(map[string]string, len(pkg.files))
+	virtual := func(file fwPackageFile) string { return file.path + ".go" }
+	if err := writeGeneratedGo(pkg.files, backingDir, virtual, replacements); err != nil {
+		return err
+	}
+	s.overlayPath, err = writeGoOverlay(backingDir, replacements)
+	if err != nil {
+		return err
+	}
+	s.fwSourcePackage = pkg
+	return nil
+}
+
+// writeGeneratedGo transpiles each .fw file, writes the Go to backingDir and
+// records in replacements where the Go tool must see it. Files of one
+// directory are one Go package: the first file of a package that needs
+// Result or Option defines it for the other files of that package.
+func writeGeneratedGo(files []fwPackageFile, backingDir string, virtual func(fwPackageFile) string, replacements map[string]string) error {
+	type generics struct{ result, option bool }
+	defined := make(map[string]generics)
+	for i, file := range files {
+		target := virtual(file)
+		if _, err := os.Lstat(target); err == nil {
+			return fmt.Errorf("%s: generated Go path already exists: %s", file.path, target)
 		} else if !os.IsNotExist(err) {
-			return nil, fmt.Errorf("inspect generated Go path %s: %w", virtual, err)
+			return fmt.Errorf("inspect generated Go path %s: %w", target, err)
 		}
+		dir := filepath.Dir(file.path)
+		have := defined[dir]
 		goCode, warnings, err := transpileSourceWithOptions(file.path, file.source, ferrouswheel.TranspileOptions{
-			OmitResultType: resultDefined,
-			OmitOptionType: optionDefined,
+			OmitResultType: have.result,
+			OmitOptionType: have.option,
 		})
 		if err != nil {
-			return nil, err
+			return err
 		}
 		result, option, err := packageGenericTypes(goCode)
 		if err != nil {
-			return nil, fmt.Errorf("inspect generated Go for %s: %w", file.path, err)
+			return fmt.Errorf("inspect generated Go for %s: %w", file.path, err)
 		}
-		resultDefined = resultDefined || result
-		optionDefined = optionDefined || option
+		defined[dir] = generics{result: have.result || result, option: have.option || option}
 		goCode = namespaceFWHelpers(goCode, i)
 		printWarnings(os.Stderr, warnings)
 		backing := filepath.Join(backingDir, fmt.Sprintf("source-%04d.go", i))
 		if err := os.WriteFile(backing, []byte(goCode), 0o644); err != nil {
-			return nil, fmt.Errorf("write generated Go for %s: %w", file.path, err)
+			return fmt.Errorf("write generated Go for %s: %w", file.path, err)
 		}
-		replacements[virtual] = backing
+		replacements[target] = backing
 	}
+	return nil
+}
+
+// writeGoOverlay writes the overlay file for `go build -overlay` and returns
+// its path.
+func writeGoOverlay(dir string, replacements map[string]string) (string, error) {
 	data, err := json.Marshal(struct {
 		Replace map[string]string `json:"Replace"`
 	}{Replace: replacements})
 	if err != nil {
-		return nil, fmt.Errorf("encode Go overlay: %w", err)
+		return "", fmt.Errorf("encode Go overlay: %w", err)
 	}
-	staged.overlayPath = filepath.Join(stageDir, "overlay.json")
-	if err := os.WriteFile(staged.overlayPath, data, 0o600); err != nil {
-		return nil, fmt.Errorf("write Go overlay: %w", err)
+	path := filepath.Join(dir, "overlay.json")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		return "", fmt.Errorf("write Go overlay: %w", err)
 	}
-	return staged, nil
+	return path, nil
 }
 
 func packageGenericTypes(goCode string) (result, option bool, err error) {

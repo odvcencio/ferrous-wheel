@@ -253,6 +253,12 @@ func packageSource(options packageOptions) (returnErr error) {
 			return err
 		}
 		defer func() { single.cleanup() }()
+		if single.fwSourcePackage != nil {
+			// The manifest of a single-file package names one source. It
+			// would leave out the imported .fw files that the binary is
+			// also built from. Directory mode records every source.
+			return fmt.Errorf("%s imports a local .fw package: give package the directory that holds the script, so that the manifest records every source file", options.SourcePath)
+		}
 		if err := single.ensureBuildDir(); err != nil {
 			return err
 		}
