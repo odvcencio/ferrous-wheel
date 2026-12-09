@@ -11,6 +11,7 @@ import (
 // It parses the source with tree-sitter, walks the CST, and makes targeted
 // whitespace adjustments while preserving comments and intentional structure.
 // The formatter is idempotent: Format(Format(source)) equals Format(source).
+// Source that does not parse returns a *ParseError.
 func Format(source []byte) ([]byte, error) {
 	lang, err := getFWLanguage()
 	if err != nil {
@@ -27,6 +28,11 @@ func Format(source []byte) ([]byte, error) {
 	root := tree.RootNode()
 	if root == nil {
 		return nil, fmt.Errorf("parse returned nil root")
+	}
+	// Moving whitespace around a tree the parser had to repair can change
+	// what the source means, so broken source is reported, not formatted.
+	if root.HasError() {
+		return nil, newParseErrorsError(root, lang, source, "")
 	}
 
 	f := &formatter{

@@ -96,6 +96,7 @@ func init() {
 }
 
 // Lint runs all lint rules on the given source and returns diagnostics.
+// Source that does not parse returns a *ParseError and no diagnostics.
 func Lint(source []byte) ([]LintDiagnostic, error) {
 	lang, err := getFWLanguage()
 	if err != nil {
@@ -109,6 +110,11 @@ func Lint(source []byte) ([]LintDiagnostic, error) {
 	}
 	defer tree.Release()
 	root := tree.RootNode()
+	// Lint rules read a tree that the parser repaired as if it were sound,
+	// so their findings on broken source mislead. Report the syntax instead.
+	if root != nil && root.HasError() {
+		return nil, newParseErrorsError(root, lang, source, "")
+	}
 
 	// Build a type environment for scope-aware rules.
 	var env *TypeEnv
@@ -566,9 +572,29 @@ func countIdentifierWrites(root *gotreesitter.Node, lang *gotreesitter.Language,
 			return
 		}
 		nodeType := n.Type(lang)
-		if nodeType == "assignment_statement" {
+		switch nodeType {
+		case "assignment_statement":
 			left := n.ChildByFieldName("left", lang)
 			if left != nil {
+				collectLHSNames(left, lang, src, writes, text)
+			}
+		case "inc_statement", "dec_statement":
+			// n++ and n-- change n.
+			if name := writeRootName(n.NamedChild(0), lang, text); name != "" {
+				writes[name]++
+			}
+		case "unary_expression":
+			// &n gives out a pointer that the receiver can write through,
+			// as in json.Unmarshal(data, &n).
+			if op := n.ChildByFieldName("operator", lang); op != nil && text(op) == "&" {
+				if name := writeRootName(n.ChildByFieldName("operand", lang), lang, text); name != "" {
+					writes[name]++
+				}
+			}
+		case "range_clause":
+			// `for n = range xs` assigns n on each pass. `:=` declares new
+			// names and is not a write to an outer binding.
+			if left := n.ChildByFieldName("left", lang); left != nil && !rangeClauseDeclares(n, lang) {
 				collectLHSNames(left, lang, src, writes, text)
 			}
 		}
@@ -578,6 +604,35 @@ func countIdentifierWrites(root *gotreesitter.Node, lang *gotreesitter.Language,
 	}
 	walk(root)
 	return writes
+}
+
+// writeRootName returns the variable that a write to n changes: n itself for
+// a name, and the base name for a field, an element or a parenthesized form
+// of one (v.f, v[i], (v)). It returns "" for anything else.
+func writeRootName(n *gotreesitter.Node, lang *gotreesitter.Language, text func(*gotreesitter.Node) string) string {
+	for n != nil {
+		switch n.Type(lang) {
+		case "identifier":
+			return text(n)
+		case "selector_expression", "index_expression":
+			n = n.ChildByFieldName("operand", lang)
+		case "parenthesized_expression":
+			n = n.NamedChild(0)
+		default:
+			return ""
+		}
+	}
+	return ""
+}
+
+// rangeClauseDeclares reports whether a range clause uses `:=`.
+func rangeClauseDeclares(n *gotreesitter.Node, lang *gotreesitter.Language) bool {
+	for i := 0; i < n.ChildCount(); i++ {
+		if child := n.Child(i); child != nil && child.Type(lang) == ":=" {
+			return true
+		}
+	}
+	return false
 }
 
 // markLHSIdents marks all identifier nodes within an expression list as writes.

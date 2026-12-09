@@ -25,6 +25,7 @@ type parseErrorLocation struct {
 	Col     int // 1-indexed
 	Message string
 	Excerpt string // source line + caret, already formatted for printing
+	Hint    string // optional advice, printed under the excerpt
 }
 
 func (p parseErrorLocation) format(sourceFile string) string {
@@ -32,10 +33,14 @@ func (p parseErrorLocation) format(sourceFile string) string {
 	if sourceFile != "" {
 		loc = sourceFile + ":" + loc
 	}
-	if p.Excerpt == "" {
-		return fmt.Sprintf("%s: %s", loc, p.Message)
+	out := fmt.Sprintf("%s: %s", loc, p.Message)
+	if p.Excerpt != "" {
+		out += "\n" + p.Excerpt
 	}
-	return fmt.Sprintf("%s: %s\n%s", loc, p.Message, p.Excerpt)
+	if p.Hint != "" {
+		out += "\n    hint: " + p.Hint
+	}
+	return out
 }
 
 // newParseErrorLocation builds a diagnosed location from a tree-sitter
@@ -104,6 +109,12 @@ func collectParseErrorLocations(root *gotreesitter.Node, lang *gotreesitter.Lang
 	var out []parseErrorLocation
 	type span struct{ start, end uint32 }
 	seen := make(map[span]bool)
+	hints := newKeywordHinter(lang, src)
+	add := func(n *gotreesitter.Node, msg string) {
+		loc := newParseErrorLocation(src, n.StartPoint(), msg)
+		loc.Hint = hints.forNode(n)
+		out = append(out, loc)
+	}
 
 	// walk reports whether it (or a descendant) already added a location
 	// for n's subtree. ERROR nodes prefer to descend first: if a nested
@@ -127,7 +138,7 @@ func collectParseErrorLocations(root *gotreesitter.Node, lang *gotreesitter.Lang
 						msg = fmt.Sprintf("missing %q", t)
 					}
 				}
-				out = append(out, newParseErrorLocation(src, n.StartPoint(), msg))
+				add(n, msg)
 			}
 			return true
 		}
@@ -153,7 +164,7 @@ func collectParseErrorLocations(root *gotreesitter.Node, lang *gotreesitter.Lang
 					}
 					msg = fmt.Sprintf("unexpected syntax near %q", text)
 				}
-				out = append(out, newParseErrorLocation(src, n.StartPoint(), msg))
+				add(n, msg)
 			}
 			return true
 		}
@@ -179,7 +190,7 @@ func newParseErrorsError(root *gotreesitter.Node, lang *gotreesitter.Language, s
 		// Should be rare (HasError() was true but we found no ERROR/MISSING
 		// node — e.g. an unexpected tree shape); fall back to the old
 		// generic message rather than claiming false precision.
-		return errors.New("parse errors in ferrous-wheel source")
+		return &ParseError{message: "parse errors in ferrous-wheel source"}
 	}
 	var b strings.Builder
 	b.WriteString("parse errors in ferrous-wheel source:\n")
@@ -189,7 +200,7 @@ func newParseErrorsError(root *gotreesitter.Node, lang *gotreesitter.Language, s
 			b.WriteString("\n")
 		}
 	}
-	return errors.New(b.String())
+	return &ParseError{message: b.String()}
 }
 
 // validateNoIllegalControlBytes rejects raw C0 control bytes that are never

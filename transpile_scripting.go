@@ -934,6 +934,14 @@ func (t *fwTranspiler) emitSourceFile(n *gotreesitter.Node) string {
 						if code == "" {
 							continue
 						}
+						// Without a directive per statement, the Go compiler
+						// and panic traces count lines from the last
+						// declaration above the script body, which names a
+						// line that has nothing to do with the statement.
+						// The directive must start in column 1.
+						if t.nodeType(sn) != "comment" {
+							body.WriteString(t.emitLineDirective(sn))
+						}
 						for _, line := range strings.Split(code, "\n") {
 							body.WriteByte('\t')
 							body.WriteString(line)
@@ -957,7 +965,7 @@ func (t *fwTranspiler) emitSourceFile(n *gotreesitter.Node) string {
 			bodyText := emitBody(true)
 			t.needsFmt = true
 			t.needsOS = true
-			out.WriteString("func _fwScript() (err error) {\n")
+			out.WriteString("func _fwScript() (" + scriptErrName + " error) {\n")
 			out.WriteString(bodyText)
 			out.WriteString("\treturn nil\n}\n\n")
 			out.WriteString("func main() {\n\tif err := _fwScript(); err != nil {\n\t\tfmt.Fprintf(os.Stderr, \"%v\\n\", err)\n\t\tos.Exit(1)\n\t}\n}\n")

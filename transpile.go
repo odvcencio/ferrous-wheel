@@ -905,6 +905,7 @@ type fwTranspiler struct {
 	needsStrings         bool
 	needsSlices          bool
 	needsContainsHelper  bool
+	needsTryErrHelper    bool
 	needsSlog            bool // log/slog import
 	needsContext         bool // context import (for slog.Log with trace level)
 	needsLogHelper       bool // pretty-print handler + init (defines _fwLevelTrace const)
@@ -2275,6 +2276,17 @@ func (t *fwTranspiler) emitPostfixTry(n *gotreesitter.Node) string {
 		return b.String()
 	}
 
+	if exprType == nil {
+		// The type environment could not resolve the callee: a function or
+		// method of a local .fw package, a closure, or a method on a value
+		// whose type is unknown. The number of results is not known here, so
+		// _fwLastErr takes them all and returns the last one as the error.
+		t.needsTryErrHelper = true
+		t.needsFmt = true
+		fmt.Fprintf(&b, "if %s := _fwLastErr(%s); %s != nil {\n\t%s\n}", errName, callText, errName, t.tryReturnStatement(errName))
+		return b.String()
+	}
+
 	fmt.Fprintf(&b, "_, %s := %s\n", errName, callText)
 	fmt.Fprintf(&b, "if %s != nil {\n\t%s\n}", errName, t.tryReturnStatement(errName))
 	return b.String()
@@ -3149,7 +3161,31 @@ func (t *fwTranspiler) emitDeferError(n *gotreesitter.Node) string {
 		return t.text(n)
 	}
 	e := t.emit(expr)
-	return fmt.Sprintf("defer func() {\n\tif _cerr := %s; _cerr != nil && err == nil {\n\t\terr = _cerr\n\t}\n}()", e)
+	// In a function the author names the result `err`. At the top level of
+	// a script the result belongs to the generated wrapper, which uses a
+	// name that a script variable called `err` cannot collide with.
+	errName := "err"
+	if t.atScriptTopLevel(n) {
+		errName = scriptErrName
+	}
+	return fmt.Sprintf("defer func() {\n\tif _cerr := %s; _cerr != nil && %s == nil {\n\t\t%s = _cerr\n\t}\n}()", e, errName, errName)
+}
+
+// scriptErrName is the named result of the function that wraps the top-level
+// statements of a script. It is not `err`, so that a script can declare its
+// own `err`, as in `_, err := os.Stat(path)`.
+const scriptErrName = "_fwScriptErr"
+
+// atScriptTopLevel reports whether n is outside every function of the source
+// file, which puts it in the generated script wrapper.
+func (t *fwTranspiler) atScriptTopLevel(n *gotreesitter.Node) bool {
+	for cur := n.Parent(); cur != nil; cur = cur.Parent() {
+		switch t.nodeType(cur) {
+		case "fn_declaration", "function_declaration", "method_declaration", "func_literal", "lambda_expression":
+			return false
+		}
+	}
+	return true
 }
 
 // impl Type { func methods... } emits each declaration with a receiver.
