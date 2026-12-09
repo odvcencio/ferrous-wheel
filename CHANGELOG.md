@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.9.1 — 2026-12-08
+
 ### Script ergonomics fixes
 
 - **`?` on any call that returns an error**: `call()?` as a statement now works for a function or method of a local `.fw` package and for a closure. These are callees whose result types the compiler does not resolve, and it used to emit `_, err := call()`, which the Go compiler rejects when the call returns only an error. Resolved callees keep the direct lowering and its compile-time checks. An unresolved callee whose last result is not an error stops the script with a message that names the type.

@@ -33,11 +33,11 @@ Or use Ferrous Wheel as a full Go superset for libraries and binaries (`enum`, `
 ## Install
 
 Use Go 1.25.0 or newer. The Go module path is `m31labs.dev/ferrous-wheel`.
-Pin the Ferrous Wheel release in build scripts. This example uses v0.9.0:
+Pin the Ferrous Wheel release in build scripts. This example uses v0.9.1:
 
 ```bash
 mkdir -p .bin
-GOBIN="$PWD/.bin" GOWORK=off go install m31labs.dev/ferrous-wheel/cmd/ferrous-wheel@v0.9.0
+GOBIN="$PWD/.bin" GOWORK=off go install m31labs.dev/ferrous-wheel/cmd/ferrous-wheel@v0.9.1
 ```
 
 The pinned compiler can build or run a script:
