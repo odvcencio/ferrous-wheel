@@ -204,8 +204,8 @@ func TestPackageRecordsModuleHashAndCleansFailedBuild(t *testing.T) {
 		t.Fatalf("failed build left output directory: %v", err)
 	}
 	stageRoot := filepath.Join(root, ".ferrous-wheel-build")
-	if entries, err := os.ReadDir(stageRoot); err != nil || len(entries) != 0 {
-		t.Fatalf("failed build left Go staging files: entries=%v err=%v", entries, err)
+	if _, err := os.Stat(stageRoot); !os.IsNotExist(err) {
+		t.Fatalf("expected NO .ferrous-wheel-build in module root, stat err=%v", err)
 	}
 }
 

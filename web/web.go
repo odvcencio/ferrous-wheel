@@ -540,6 +540,23 @@ func (c *Context) HTML(body string, status ...int) error {
 	return err
 }
 
+// Component renders a component or GoSX node (implementing io.WriterTo) as an HTML response.
+func (c *Context) Component(node interface {
+	WriteTo(io.Writer) (int64, error)
+}, status ...int) error {
+	code := http.StatusOK
+	if len(status) > 0 && status[0] > 0 {
+		code = status[0]
+	}
+	c.Writer.Header().Set("Content-Type", "text/html; charset=utf-8")
+	c.Writer.WriteHeader(code)
+	if node == nil {
+		return nil
+	}
+	_, err := node.WriteTo(c.Writer)
+	return err
+}
+
 // BadRequest returns a 400 *HTTPError.
 func (c *Context) BadRequest(msg string) error {
 	return Err(http.StatusBadRequest, msg)

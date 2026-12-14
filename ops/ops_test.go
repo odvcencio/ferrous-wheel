@@ -358,6 +358,44 @@ func TestJSONPointerAndTypedDecode(t *testing.T) {
 	}
 }
 
+func TestDigNestedJSONHelpers(t *testing.T) {
+	raw := []byte(`{
+		"metadata": {
+			"labels": {"app.kubernetes.io/name": "api-gw"},
+			"generation": 4
+		},
+		"items": [
+			{"name": "first", "ready": true, "extra": {"k": "v"}},
+			{"name": "second", "ready": false}
+		]
+	}`)
+
+	if got := DigString(raw, "metadata", "labels", "app.kubernetes.io/name"); got != "api-gw" {
+		t.Fatalf("DigString dotted key = %q, want api-gw", got)
+	}
+	if got, ok := DigInt(raw, "metadata", "generation"); !ok || got != 4 {
+		t.Fatalf("DigInt = (%d, %v), want (4, true)", got, ok)
+	}
+	if got, ok := DigBool(raw, "items", 0, "ready"); !ok || !got {
+		t.Fatalf("DigBool(0) = (%v, %v), want (true, true)", got, ok)
+	}
+	if got := DigString(raw, "items", 1, "name"); got != "second" {
+		t.Fatalf("DigString item[1] = %q, want second", got)
+	}
+	if sl, ok := DigSlice(raw, "items"); !ok || len(sl) != 2 {
+		t.Fatalf("DigSlice = (%v, %v), want len 2", sl, ok)
+	}
+	if mp, ok := DigMap(raw, "items", 0, "extra"); !ok || mp["k"] != "v" {
+		t.Fatalf("DigMap = (%v, %v), want map{k:v}", mp, ok)
+	}
+	if _, ok := Dig(raw, "items", 99, "name"); ok {
+		t.Fatal("expected out-of-range slice index to fail")
+	}
+	if _, ok := DigInt(raw, "items", 0, "ready"); ok {
+		t.Fatal("expected non-int DigInt to fail")
+	}
+}
+
 func TestAppendFileReportsWriteFailure(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "events.log")
 	if err := AppendFile(path, []byte("first\n"), 0600); err != nil {

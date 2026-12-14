@@ -301,3 +301,190 @@ fn main() {
 		t.Fatalf("expected duplicate @group/@binding error, got err=%v", err)
 	}
 }
+
+func TestEmbeddedPolyglotUpgradesSQLBindingsGoSXSpreadsSelenaExtendsAndElioGLSL(t *testing.T) {
+	// 1. SQL local-binding simulator hover populates matching sample rows + FormatSchemaHover + Explain
+	sqlSrc := `package main
+
+import "fmt"
+
+schema! {
+	table users {
+		id: int, pk
+		name: text
+		role: text
+		age: int
+	}
+	table orders {
+		id: int, pk
+		user_id: int, fk: "users.id"
+		amount: float
+	}
+}
+
+fn main() {
+	let role = "admin"
+	let minAge = 21
+	let q = sql` + "`SELECT u.id, u.name, COUNT(o.id) AS orders FROM users u LEFT JOIN orders o ON u.id = o.user_id WHERE u.role = {role} AND u.age >= {minAge} GROUP BY u.id, u.name ORDER BY orders DESC LIMIT 5`" + `
+	fmt.Println("explain:", q.Explain())
+}
+`
+	lang, err := getFWLanguage()
+	if err != nil {
+		t.Fatalf("getFWLanguage: %v", err)
+	}
+	tree, err := gotreesitter.NewParser(lang).Parse([]byte(sqlSrc))
+	if err != nil {
+		t.Fatalf("parse sqlSrc: %v", err)
+	}
+	defer tree.Release()
+
+	sqlNode := findFirstChildType(tree.RootNode(), lang, "sql_query")
+	hoverMD := PreviewSQLAtNode(tree.RootNode(), sqlNode, lang, []byte(sqlSrc), nil)
+	if !strings.Contains(hoverMD, `role="admin"`) || !strings.Contains(hoverMD, "minAge=21") || !strings.Contains(hoverMD, "| 1 | alice |") {
+		t.Fatalf("expected local binding sample rows in SQL hover, got:\n%s", hoverMD)
+	}
+	schemaNode := findFirstChildType(tree.RootNode(), lang, "schema_block")
+	schemaHover := FormatSchemaHover(schemaNode, lang, []byte(sqlSrc))
+	if !strings.Contains(schemaHover, "PRIMARY KEY") || !strings.Contains(schemaHover, "FK → `users.id`") {
+		t.Fatalf("unexpected FormatSchemaHover output:\n%s", schemaHover)
+	}
+	out, stderr := compileAndRunFW(t, sqlSrc)
+	if !strings.Contains(out, "explain: SELECT u.id") || !strings.Contains(out, "args=[admin 21]") {
+		t.Fatalf("unexpected Explain output stdout=%q stderr=%q", out, stderr)
+	}
+
+	// 2. GoSX {...spread}, {cond && <span/>}, TypeEnv component+polyglot resolution, & TranspileToGSX let rewrite
+	gsxFW := `package main
+
+import "fmt"
+
+component Card(title: string, isAdmin: bool) {
+	let attrs = map[string]string{"id": "card-1", "data-role": "panel"}
+	return gsx` + "`<section class=\"box\" {...attrs}><h1>{title}</h1>{isAdmin && <span class=\"admin\">ADMIN</span>}</section>`" + `
+}
+
+fn main() {
+	c := Card(CardProps{Title: "Hi", IsAdmin: true})
+	fmt.Println(c.Render())
+}
+`
+	gsxOut, gsxErr := compileAndRunFW(t, gsxFW)
+	if !strings.Contains(gsxOut, `id="card-1"`) || !strings.Contains(gsxOut, `data-role="panel"`) || !strings.Contains(gsxOut, `<span class="admin">ADMIN</span>`) {
+		t.Fatalf("unexpected GoSX spread/conditional render stdout=%q stderr=%q", gsxOut, gsxErr)
+	}
+	// Verify TypeEnv resolves CardProps & component fn + TranspileToGSX rewrites `let`
+	simpleComp := `package main
+
+component CounterCard(initial: int) => gsx` + "`<div class=\"c\">{initial}</div>`" + `
+island Greeting(name: string) {
+	let prefix = "Hello"
+	return gsx` + "`<p>{prefix}, {name}</p>`" + `
+}
+`
+	nativeGSX, err := TranspileToGSX([]byte(simpleComp))
+	if err != nil {
+		t.Fatalf("TranspileToGSX(simpleComp): %v", err)
+	}
+	if !strings.Contains(nativeGSX, `{"Hello"}`) {
+		t.Fatalf("expected pure let inlined into GSX expression:\n%s", nativeGSX)
+	}
+	if _, statErr := os.Stat("/home/draco/go/bin/gosx"); statErr == nil {
+		tmpDir := t.TempDir()
+		_ = os.WriteFile(filepath.Join(tmpDir, "go.mod"), []byte("module gsxcheck\n\ngo 1.24\n"), 0o644)
+		gsxFile := filepath.Join(tmpDir, "comp.gsx")
+		_ = os.WriteFile(gsxFile, []byte(nativeGSX), 0o644)
+		cmd := exec.Command("/home/draco/go/bin/gosx", "compile", gsxFile)
+		cmd.Dir = tmpDir
+		cmd.Env = append(os.Environ(), "GOWORK=off")
+		if cOut, cErr := cmd.CombinedOutput(); cErr != nil {
+			t.Fatalf("gosx compile failed on component with local let: %v\n%s\n%s", cErr, string(cOut), nativeGSX)
+		}
+	}
+
+	// 3. Selena inheritance + super.surface + default prefill + mat3/mat4 packing + ExtractSelenaTarget
+	selenaFW := `package main
+
+import (
+	"fmt"
+	"strings"
+)
+
+fn main() {
+	sh := selena` + "`" + `
+material Base {
+	param speed : float = 3.5
+	param xform : mat3
+	param tint  : color = color(1.0, 0.5, 0.25, 1.0)
+
+	surface(geo) -> color {
+		return tint * speed
+	}
+}
+
+material Tinted extends Base {
+	param boost : float = 2.0
+
+	surface(g) -> color {
+		return super.surface(g) * boost
+	}
+}
+` + "`" + `
+	// Pass only xform; speed and tint should be pre-filled from declared defaults!
+	let (packed, err) = sh.Pack(map[string]any{
+		"xform": [9]float32{1, 0, 0, 0, 1, 0, 0, 0, 1},
+	})
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("name=%s size=%d wgsl_has_tint=%v\n", sh.Name, len(packed), strings.Contains(sh.WGSL, "u.tint"))
+}
+`
+	selOut, selErr := compileAndRunFW(t, selenaFW)
+	if !strings.Contains(selOut, "name=Tinted") || !strings.Contains(selOut, "wgsl_has_tint=true") {
+		t.Fatalf("unexpected Selena extends/defaults output stdout=%q stderr=%q", selOut, selErr)
+	}
+	if _, _, badErr := TranspileWithOptions([]byte("package main\nfn main() { _ = selena`material C extends Missing { param a: float }` }\n"), TranspileOptions{}); badErr == nil {
+		t.Fatal("expected error for extending unknown base material")
+	}
+	if wgsl, err := ExtractSelenaTarget([]byte(selenaFW), "wgsl"); err != nil || !strings.Contains(wgsl, "@fragment") {
+		t.Fatalf("ExtractSelenaTarget failed: err=%v wgsl=%s", err, wgsl)
+	}
+
+	// 4. Elio typed GLSL (zero `auto`) + ValidateDispatch + ExtractElioTarget
+	elioSrc := `package main
+
+import (
+	"fmt"
+	"strings"
+)
+
+fn main() {
+	k := elio` + "`" + `
+@group(0) @binding(0) uniform count: u32;
+@group(0) @binding(1) storage read src: []f32;
+@group(0) @binding(2) storage read_write dst: []f32;
+
+@workgroup(64) kernel scale(gid: global_invocation_id) {
+	let i = gid.x;
+	if i >= count { return; }
+	let v = src[i];
+	dst[i] = v * 2.0;
+}
+` + "`" + `
+	fmt.Printf("has_auto=%v val0=%v val1=%v\n",
+		strings.Contains(k.GLSL, "auto "),
+		k.ValidateDispatch(0, 0, 0) != nil,
+		k.ValidateDispatch(128, 1, 1) == nil,
+	)
+}
+`
+	elioOut, elioErr := compileAndRunFW(t, elioSrc)
+	if !strings.Contains(elioOut, "has_auto=false val0=true val1=true") {
+		t.Fatalf("unexpected Elio typed GLSL / ValidateDispatch output stdout=%q stderr=%q", elioOut, elioErr)
+	}
+	elioTargetSrc := "package main\nfn main() {\n _ = elio`@group(0) @binding(0) storage read_write dst: []f32;\n@workgroup(8) kernel k(gid: global_invocation_id) { let idx = gid.x; dst[idx] = 1.0; }`\n}\n"
+	if glsl, err := ExtractElioTarget([]byte(elioTargetSrc), "glsl"); err != nil || strings.Contains(glsl, "auto ") || !strings.Contains(glsl, "uint idx = gid.x") {
+		t.Fatalf("unexpected ExtractElioTarget glsl: err=%v\n%s", err, glsl)
+	}
+}

@@ -386,6 +386,9 @@ func rewriteEmbeddedJSXInFWExpr(expr string) string {
 	var out strings.Builder
 	i := 0
 	inStr := byte(0)
+	depth := 0
+	condSplit := -1
+	jsxEndAfterAnd := -1
 	for i < len(expr) {
 		ch := expr[i]
 		if inStr != 0 {
@@ -405,6 +408,21 @@ func rewriteEmbeddedJSXInFWExpr(expr string) string {
 			i++
 			continue
 		}
+		switch ch {
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			if depth > 0 {
+				depth--
+			}
+		case '&':
+			if depth == 0 && i+1 < len(expr) && expr[i+1] == '&' {
+				rest := strings.TrimSpace(expr[i+2:])
+				if strings.HasPrefix(rest, "<") {
+					condSplit = out.Len()
+				}
+			}
+		}
 		if ch == '<' && startsLikelyJSX(expr, i) {
 			p := &gsxParser{s: expr, pos: i}
 			if _, err := p.parseElement(); err == nil && p.pos > i {
@@ -413,6 +431,9 @@ func rewriteEmbeddedJSXInFWExpr(expr string) string {
 					out.WriteString("gsx`")
 					out.WriteString(jsx)
 					out.WriteByte('`')
+					if condSplit >= 0 && strings.TrimSpace(expr[p.pos:]) == "" {
+						jsxEndAfterAnd = out.Len()
+					}
 					i = p.pos
 					continue
 				}
@@ -421,7 +442,15 @@ func rewriteEmbeddedJSXInFWExpr(expr string) string {
 		out.WriteByte(ch)
 		i++
 	}
-	return out.String()
+	res := out.String()
+	if condSplit >= 0 && jsxEndAfterAnd == len(res) {
+		lhs := strings.TrimSpace(res[:condSplit])
+		rhs := strings.TrimSpace(res[condSplit+2:])
+		if lhs != "" && rhs != "" {
+			return fmt.Sprintf("func() *_fwGSXNode { if %s { return %s }; return nil }()", lhs, rhs)
+		}
+	}
+	return res
 }
 
 func startsLikelyJSX(s string, pos int) bool {
@@ -507,11 +536,11 @@ func (t *fwTranspiler) emitGSXNodeExpr(n *gsxASTNode) string {
 		return t.emitGSXComponentCall(n)
 	case gsxNodeElement:
 		var attrPairs []string
+		var spreads []string
 		for _, a := range n.attrs {
 			switch {
 			case a.spread:
-				// map[string]any or attribute pairs spread not needed inside static slice; skip or emit runtime merge if needed
-				continue
+				spreads = append(spreads, t.emitGSXExprHole(a.value))
 			case a.isBool:
 				attrPairs = append(attrPairs, fmt.Sprintf("[2]string{%s, \"true\"}", strconv.Quote(a.name)))
 			case a.isExpr:
@@ -524,6 +553,9 @@ func (t *fwTranspiler) emitGSXNodeExpr(n *gsxASTNode) string {
 		attrsLiteral := "nil"
 		if len(attrPairs) > 0 {
 			attrsLiteral = "[][2]string{" + strings.Join(attrPairs, ", ") + "}"
+		}
+		if len(spreads) > 0 {
+			attrsLiteral = fmt.Sprintf("_fwGSXMergeAttrs(%s, %s)", attrsLiteral, strings.Join(spreads, ", "))
 		}
 		var childArgs []string
 		for _, ch := range n.children {
@@ -810,6 +842,37 @@ func convertBodyToNativeGSX(t *fwTranspiler, bodyNode *gotreesitter.Node, params
 		raw = "return " + raw
 	}
 
+	// Extract pure local let bindings outside gsx`...` and inline them into GSX
+	// expressions (strict .gsx components only permit signal/computed/handler decls).
+	// Also map `let` -> `:=` for signal/computed/handler declarations.
+	rawLines := strings.Split(raw, "\n")
+	var keptRaw []string
+	inRawBT := false
+	for _, ln := range rawLines {
+		trimmed := strings.TrimSpace(ln)
+		if !inRawBT {
+			if name, rhs, ok := parseFWLetBindingLine(trimmed); ok {
+				rewrittenRHS := rewriteIdentTokens(rhs, paramRewrites)
+				if strings.HasPrefix(rewrittenRHS, "signal.") || strings.Contains(rewrittenRHS, "computed") || strings.HasPrefix(rewrittenRHS, "func(") {
+					keptRaw = append(keptRaw, name+" := "+rewrittenRHS)
+					continue
+				}
+				if strings.ContainsAny(rewrittenRHS, " +-*/%&|^<>=!:") && !strings.HasPrefix(rewrittenRHS, "\"") {
+					rewrittenRHS = "(" + rewrittenRHS + ")"
+				}
+				paramRewrites[name] = rewrittenRHS
+				continue
+			}
+		}
+		keptRaw = append(keptRaw, ln)
+		for k := 0; k < len(ln); k++ {
+			if ln[k] == '`' {
+				inRawBT = !inRawBT
+			}
+		}
+	}
+	raw = strings.Join(keptRaw, "\n")
+
 	// Replace every gsx`...` with its unwrapped inner markup
 	var replaced strings.Builder
 	i := 0
@@ -831,15 +894,50 @@ func convertBodyToNativeGSX(t *fwTranspiler, bodyNode *gotreesitter.Node, params
 	lines := strings.Split(replaced.String(), "\n")
 	var final strings.Builder
 	for _, line := range lines {
-		trimmed := strings.TrimRight(line, " \t")
-		if strings.TrimSpace(trimmed) == "" {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
 			continue
 		}
 		final.WriteByte('\t')
-		final.WriteString(strings.TrimLeft(trimmed, " \t"))
+		final.WriteString(trimmed)
 		final.WriteByte('\n')
 	}
 	return final.String()
+}
+
+func parseFWLetBindingLine(line string) (name, rhs string, ok bool) {
+	rest := line
+	switch {
+	case strings.HasPrefix(line, "let mut "):
+		rest = strings.TrimSpace(strings.TrimPrefix(line, "let mut "))
+	case strings.HasPrefix(line, "let "):
+		rest = strings.TrimSpace(strings.TrimPrefix(line, "let "))
+	default:
+		return "", "", false
+	}
+	if eq := strings.IndexByte(rest, '='); eq > 0 && !strings.HasPrefix(rest[eq:], "==") {
+		lhs := strings.TrimSpace(rest[:eq])
+		val := strings.TrimSpace(rest[eq+1:])
+		if isValidGSXIdent(lhs) && val != "" {
+			return lhs, val, true
+		}
+	}
+	return "", "", false
+}
+
+func isValidGSXIdent(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i, r := range s {
+		if i == 0 && !unicode.IsLetter(r) && r != '_' {
+			return false
+		}
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' {
+			return false
+		}
+	}
+	return true
 }
 
 func rewriteMarkupBracesForGSX(markup string, rewrites map[string]string) string {

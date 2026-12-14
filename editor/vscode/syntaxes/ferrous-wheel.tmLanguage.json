@@ -7,11 +7,13 @@
     { "include": "#shebang" },
     { "include": "#comments" },
     { "include": "#shell-commands" },
+    { "include": "#embedded-dsls" },
     { "include": "#fstrings" },
     { "include": "#strings" },
     { "include": "#fw-macro-operators" },
     { "include": "#fw-color-calls" },
     { "include": "#fw-control-keywords" },
+    { "include": "#fw-proof-keywords" },
     { "include": "#fw-other-keywords" },
     { "include": "#fw-concurrency-keywords" },
     { "include": "#fw-memory-keywords" },
@@ -174,16 +176,111 @@
       ]
     },
 
+    "embedded-dsls": {
+      "patterns": [
+        {
+          "name": "meta.embedded.sql.raw.fw",
+          "begin": "\\bsql(`)",
+          "beginCaptures": {
+            "0": { "name": "keyword.other.sql.fw" },
+            "1": { "name": "punctuation.definition.string.begin.fw" }
+          },
+          "end": "`",
+          "endCaptures": {
+            "0": { "name": "punctuation.definition.string.end.fw" }
+          },
+          "patterns": [
+            { "include": "#template-braces" },
+            { "name": "keyword.other.sql.fw", "match": "(?i)\\b(SELECT|FROM|WHERE|JOIN|LEFT|RIGHT|INNER|OUTER|ON|GROUP|BY|HAVING|ORDER|ASC|DESC|LIMIT|OFFSET|DISTINCT|AS|AND|OR|NOT|IS|NULL|IN|LIKE|INSERT|INTO|VALUES|UPDATE|SET|DELETE|COUNT|SUM|AVG|MIN|MAX)\\b" },
+            { "name": "string.quoted.single.sql.fw", "match": "'[^']*'" }
+          ]
+        },
+        {
+          "name": "meta.embedded.sql.fw",
+          "begin": "\\bsql(\")",
+          "beginCaptures": {
+            "0": { "name": "keyword.other.sql.fw" },
+            "1": { "name": "punctuation.definition.string.begin.fw" }
+          },
+          "end": "\"",
+          "endCaptures": {
+            "0": { "name": "punctuation.definition.string.end.fw" }
+          },
+          "patterns": [
+            { "include": "#template-braces" },
+            { "name": "constant.character.escape.fw", "match": "\\\\." }
+          ]
+        },
+        {
+          "name": "meta.embedded.gsx.fw",
+          "begin": "\\bgsx(`)",
+          "beginCaptures": {
+            "0": { "name": "keyword.other.gsx.fw" },
+            "1": { "name": "punctuation.definition.string.begin.fw" }
+          },
+          "end": "`",
+          "endCaptures": {
+            "0": { "name": "punctuation.definition.string.end.fw" }
+          },
+          "patterns": [
+            { "include": "#template-braces" },
+            { "name": "entity.name.tag.gsx.fw", "match": "</?([A-Za-z][A-Za-z0-9_.:-]*)" }
+          ]
+        },
+        {
+          "name": "meta.embedded.selena.fw",
+          "begin": "\\bselena(`)",
+          "beginCaptures": {
+            "0": { "name": "keyword.other.selena.fw" },
+            "1": { "name": "punctuation.definition.string.begin.fw" }
+          },
+          "end": "`",
+          "endCaptures": {
+            "0": { "name": "punctuation.definition.string.end.fw" }
+          },
+          "patterns": [
+            { "name": "keyword.other.selena.fw", "match": "\\b(material|extends|param|surface|vertex|fn|let|return|super)\\b" }
+          ]
+        },
+        {
+          "name": "meta.embedded.elio.fw",
+          "begin": "\\belio(`)",
+          "beginCaptures": {
+            "0": { "name": "keyword.other.elio.fw" },
+            "1": { "name": "punctuation.definition.string.begin.fw" }
+          },
+          "end": "`",
+          "endCaptures": {
+            "0": { "name": "punctuation.definition.string.end.fw" }
+          },
+          "patterns": [
+            { "name": "keyword.other.elio.fw", "match": "\\b(kernel|struct|const|uniform|storage|read|read_write|shared|let|var|if|for|return|barrier)\\b" },
+            { "name": "entity.other.attribute-name.elio.fw", "match": "@(group|binding|workgroup|workgroup_size)" }
+          ]
+        },
+        {
+          "name": "string.regexp.raw.fw",
+          "begin": "\\br(`)",
+          "end": "`"
+        }
+      ]
+    },
+
     "fw-control-keywords": {
       "name": "keyword.control.fw",
       "match": "\\b(let|mut|match|guard|unless|until|repeat|swap|fn|try|in|or)\\b"
+    },
+
+    "fw-proof-keywords": {
+      "name": "keyword.control.proof.fw",
+      "match": "\\b(theorem|proves|requires|ensures|invariant|where|by)\\b"
     },
 
     "fw-other-keywords": {
       "patterns": [
         {
           "name": "keyword.other.fw",
-          "match": "\\b(enum|derive|impl|locked)\\b"
+          "match": "\\b(enum|derive|impl|locked|component|island|memo|cached|table|pk|fk)\\b"
         },
         {
           "name": "variable.language.self.fw",
@@ -194,7 +291,7 @@
 
     "fw-concurrency-keywords": {
       "name": "keyword.control.concurrency.fw",
-      "match": "\\b(fan|concurrent|throttle|retry|breaker)\\b"
+      "match": "\\b(fan|concurrent|parallel|throttle|retry|breaker)\\b"
     },
 
     "fw-memory-keywords": {
@@ -206,7 +303,7 @@
       "patterns": [
         {
           "name": "keyword.operator.macro.fw",
-          "match": "\\b(defer!|select!|flags!|log\\.config!)"
+          "match": "\\b(defer!|select!|flags!|schema!|log\\.config!)"
         }
       ]
     },
@@ -263,6 +360,8 @@
 
     "numbers": {
       "patterns": [
+        { "name": "constant.numeric.duration.fw", "match": "\\b[0-9][0-9_]*(\\.[0-9_]+)?(ns|us|µs|ms|s|m|h|d)\\b" },
+        { "name": "constant.numeric.size.fw", "match": "\\b([1-9][0-9_]*(\\.[0-9_]+)?|0\\.[0-9_]+)(KiB|MiB|GiB|TiB|KB|MB|GB|TB|B)\\b" },
         { "name": "constant.numeric.hex.fw", "match": "\\b0[xX][0-9a-fA-F_]+\\b" },
         { "name": "constant.numeric.octal.fw", "match": "\\b0[oO][0-7_]+\\b" },
         { "name": "constant.numeric.binary.fw", "match": "\\b0[bB][01_]+\\b" },

@@ -19,31 +19,69 @@ import (
 	ferrouswheel "m31labs.dev/ferrous-wheel"
 )
 
-const usageTest = "Usage: ferrous-wheel test [dir|file_test.fw] [go test flags...]\n"
+const usageTest = "Usage: ferrous-wheel test [go test flags...] [dir|file_test.fw] [-- go test flags...]\n"
 
-func parseTestArgs(args []string) (target string, goTestFlags []string) {
+var goTestValueFlags = map[string]bool{
+	"-run": true, "-skip": true, "-bench": true, "-benchtime": true,
+	"-count": true, "-cpu": true, "-fuzz": true, "-fuzztime": true,
+	"-fuzzminimizetime": true, "-list": true, "-parallel": true,
+	"-timeout": true, "-shuffle": true, "-outputdir": true,
+	"-covermode": true, "-coverpkg": true, "-coverprofile": true,
+	"-cpuprofile": true, "-memprofile": true, "-blockprofile": true,
+	"-mutexprofile": true, "-trace": true, "-tags": true,
+	"-ldflags": true, "-gcflags": true, "-asmflags": true,
+	"-mod": true, "-p": true, "-exec": true, "-vet": true,
+	"-o": true, "-C": true,
+}
+
+func goTestFlagTakesValue(flag string) bool {
+	if strings.HasPrefix(flag, "--") {
+		flag = flag[1:]
+	}
+	return goTestValueFlags[flag]
+}
+
+func parseTestArgs(args []string) (target string, goTestFlags []string, showHelp bool) {
 	target = "."
+	targetSet := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--" {
 			goTestFlags = append(goTestFlags, args[i+1:]...)
 			break
 		}
-		if i == 0 && !strings.HasPrefix(arg, "-") {
+		if isHelpFlag(arg) {
+			return "", nil, true
+		}
+		if strings.HasPrefix(arg, "-") {
+			goTestFlags = append(goTestFlags, arg)
+			if !strings.Contains(arg, "=") && goTestFlagTakesValue(arg) && i+1 < len(args) {
+				i++
+				goTestFlags = append(goTestFlags, args[i])
+			}
+			continue
+		}
+		if !targetSet {
 			target = arg
+			targetSet = true
 			continue
 		}
 		goTestFlags = append(goTestFlags, arg)
 	}
-	return target, goTestFlags
+	return target, goTestFlags, false
 }
 
-// runTestCLI implements `ferrous-wheel test [dir|file_test.fw] [go test flags...]`.
+// runTestCLI implements `ferrous-wheel test [go test flags...] [dir|file_test.fw] [-- go test flags...]`.
 // It transpiles both `.fw` and `*_test.fw` files into an out-of-tree Go overlay
 // (mapping `foo_test.fw` -> `foo_fw_test.go` so `go test` recognizes test files)
 // and invokes `go test` with exact exit-code passthrough.
 func runTestCLI(args []string, stderr io.Writer) int {
-	target, goTestFlags := parseTestArgs(args)
+	target, goTestFlags, showHelp := parseTestArgs(args)
+	if showHelp {
+		msg, _ := helpForCommand("test")
+		fmt.Fprint(os.Stdout, msg)
+		return 0
+	}
 	if err := runFWTest(target, goTestFlags); err != nil {
 		var status *exitStatusError
 		if errors.As(err, &status) {
@@ -131,15 +169,12 @@ func runFWTest(target string, goTestFlags []string) error {
 	}
 	sort.Slice(fwFiles, func(i, j int) bool { return fwFiles[i].path < fwFiles[j].path })
 
-	stageRoot := ""
-	stagePrefix := "fwtest-*"
-	if modulePath != "" {
-		stageRoot = moduleRoot
-		stagePrefix = ".ferrous-wheel-test-*"
-	}
-	stageDir, err := os.MkdirTemp(stageRoot, stagePrefix)
+	stageDir, err := os.MkdirTemp("", "ferrous-wheel-test-*")
 	if err != nil {
 		return fmt.Errorf("create test staging directory: %w", err)
+	}
+	if realStage, err := filepath.EvalSymlinks(stageDir); err == nil {
+		stageDir = realStage
 	}
 	defer os.RemoveAll(stageDir)
 

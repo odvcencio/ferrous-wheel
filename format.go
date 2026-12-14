@@ -90,6 +90,18 @@ func (f *formatter) formatNode(n *gotreesitter.Node, depth int) {
 	case "struct_field_decl":
 		f.formatStructFieldDecl(n, depth)
 		return
+	case "struct_invariant", "requires_clause", "ensures_clause":
+		f.formatKeywordExpr(n, depth)
+		return
+	case "schema_column", "schema_col_opt":
+		f.formatSchemaColumn(n, depth)
+		return
+	case "component_declaration":
+		f.formatComponentDecl(n, depth)
+		return
+	case "theorem_declaration":
+		f.formatTheoremDecl(n, depth)
+		return
 	case "named_argument":
 		f.formatNamedArg(n, depth)
 		return
@@ -825,6 +837,9 @@ func (f *formatter) formatStructFieldDecl(n *gotreesitter.Node, depth int) {
 		case ":":
 			f.out.WriteString(": ")
 			f.pos = child.EndByte()
+		case "where":
+			f.out.WriteString(" where ")
+			f.pos = child.EndByte()
 		default:
 			if i > 0 && (f.nodeType(child) == "interpreted_string_literal" || f.nodeType(child) == "raw_string_literal") {
 				f.out.WriteByte(' ')
@@ -848,5 +863,153 @@ func (f *formatter) formatFlagShortOpt(n *gotreesitter.Node, depth int) {
 			continue
 		}
 		f.emitChild(child, depth)
+	}
+}
+
+func (f *formatter) formatKeywordExpr(n *gotreesitter.Node, depth int) {
+	f.emitGap(n.StartByte())
+	for i := 0; i < n.ChildCount(); i++ {
+		child := n.Child(i)
+		if child == nil {
+			continue
+		}
+		if i == 0 {
+			f.pos = child.StartByte()
+			f.emitToken(child)
+			continue
+		}
+		f.pos = child.StartByte()
+		f.out.WriteByte(' ')
+		f.emitChild(child, depth)
+	}
+}
+
+func (f *formatter) formatSchemaColumn(n *gotreesitter.Node, depth int) {
+	f.emitGap(n.StartByte())
+	for i := 0; i < n.ChildCount(); i++ {
+		child := n.Child(i)
+		if child == nil {
+			continue
+		}
+		f.pos = child.StartByte()
+		switch f.nodeType(child) {
+		case ":":
+			f.out.WriteString(": ")
+			f.pos = child.EndByte()
+		case ",":
+			f.out.WriteString(", ")
+			f.pos = child.EndByte()
+		default:
+			f.emitChild(child, depth)
+		}
+	}
+}
+
+func (f *formatter) formatComponentDecl(n *gotreesitter.Node, depth int) {
+	f.emitGap(n.StartByte())
+	for i := 0; i < n.ChildCount(); i++ {
+		child := n.Child(i)
+		if child == nil {
+			continue
+		}
+		ctype := f.nodeType(child)
+		switch ctype {
+		case "component", "island":
+			f.pos = child.StartByte()
+			f.emitToken(child)
+		case "identifier":
+			f.pos = child.StartByte()
+			if i > 0 {
+				prev := f.nodeType(n.Child(i - 1))
+				if prev == "component" || prev == "island" {
+					f.out.WriteByte(' ')
+				}
+			}
+			f.emitToken(child)
+		case "fn_parameter_list":
+			f.pos = child.StartByte()
+			if f.isSingleLine(child) {
+				f.formatFnParamList(child, depth)
+			} else {
+				f.emitChild(child, depth)
+			}
+		case "=>":
+			f.pos = child.StartByte()
+			f.out.WriteString(" => ")
+			f.pos = child.EndByte()
+		case "block":
+			gap := f.src[f.pos:child.StartByte()]
+			if bytes.Contains(gap, []byte("//")) || bytes.Contains(gap, []byte("/*")) {
+				f.emitGap(child.StartByte())
+			} else {
+				f.pos = child.StartByte()
+				prev := ""
+				if i > 0 {
+					prev = f.nodeType(n.Child(i - 1))
+				}
+				if prev != "=>" {
+					f.out.WriteByte(' ')
+				}
+			}
+			f.formatNode(child, depth)
+		default:
+			f.pos = child.StartByte()
+			f.emitChild(child, depth)
+		}
+	}
+}
+
+func (f *formatter) formatTheoremDecl(n *gotreesitter.Node, depth int) {
+	f.emitGap(n.StartByte())
+	for i := 0; i < n.ChildCount(); i++ {
+		child := n.Child(i)
+		if child == nil {
+			continue
+		}
+		ctype := f.nodeType(child)
+		switch ctype {
+		case "theorem":
+			f.pos = child.StartByte()
+			f.emitToken(child)
+		case "identifier":
+			f.pos = child.StartByte()
+			if i > 0 {
+				f.out.WriteByte(' ')
+			}
+			f.emitToken(child)
+		case "fn_parameter_list":
+			f.pos = child.StartByte()
+			if f.isSingleLine(child) {
+				f.formatFnParamList(child, depth)
+			} else {
+				f.emitChild(child, depth)
+			}
+		case "requires_clause":
+			gap := f.src[f.pos:child.StartByte()]
+			if bytes.Contains(gap, []byte("\n")) {
+				f.emitGap(child.StartByte())
+			} else {
+				f.pos = child.StartByte()
+				f.out.WriteByte(' ')
+			}
+			f.emitChild(child, depth)
+		case "proves":
+			gap := f.src[f.pos:child.StartByte()]
+			if bytes.Contains(gap, []byte("\n")) {
+				f.emitGap(child.StartByte())
+			} else {
+				f.pos = child.StartByte()
+				f.out.WriteByte(' ')
+			}
+			f.emitToken(child)
+		case "by":
+			f.pos = child.StartByte()
+			f.out.WriteString(" by")
+			f.pos = child.EndByte()
+		default:
+			f.pos = child.StartByte()
+			f.out.WriteByte(' ')
+			f.emitChild(child, depth)
+		}
 	}
 }

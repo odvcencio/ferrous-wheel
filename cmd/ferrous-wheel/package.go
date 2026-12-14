@@ -178,8 +178,18 @@ func validatePackageHash(flagName, value string) error {
 	return nil
 }
 
+const helpPackageSuffix = "\nBuilds CGO-disabled reproducible target binaries and writes manifest.json.\n"
+
+func helpPackageText() string {
+	return usagePackage + helpPackageSuffix
+}
+
 func runPackageCLI(args []string, stderr io.Writer) int {
 	options, err := parsePackageArgs(args)
+	if errors.Is(err, flag.ErrHelp) {
+		fmt.Fprint(os.Stdout, helpPackageText())
+		return 0
+	}
 	if err == nil {
 		options.Policy, err = loadCLIPolicy(options.PolicyPath)
 	}
@@ -354,6 +364,9 @@ func packageSource(options packageOptions) (returnErr error) {
 			if staged.modulePath == "" {
 				buildArgs = buildArgs[:len(buildArgs)-1]
 			}
+			buildArgs = append(buildArgs, "-overlay="+staged.overlayPath)
+		} else if staged.overlayPath != "" {
+			buildInput = staged.targetBuildInput()
 			buildArgs = append(buildArgs, "-overlay="+staged.overlayPath)
 		}
 		buildArgs = append(buildArgs, "-ldflags=-buildid=", "-o", binaryPath, buildInput)

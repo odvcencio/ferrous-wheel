@@ -286,6 +286,8 @@ func (c *collector) visitNode(n *gotreesitter.Node) {
 		c.collectImport(n)
 	case "impl_block":
 		c.collectImpl(n)
+	case "component_declaration":
+		c.collectComponent(n)
 	default:
 		// Recurse into blocks, source_file, etc. to find nested declarations
 		c.walkChildren(n)
@@ -381,6 +383,39 @@ func (c *collector) collectFn(n *gotreesitter.Node) {
 	c.registerFunc(name, SymFunc, &FuncType{
 		Params:  params,
 		Results: results,
+	}, nameNode)
+}
+
+func (c *collector) collectComponent(n *gotreesitter.Node) {
+	nameNode := c.childByField(n, "name")
+	if nameNode == nil {
+		return
+	}
+	name := c.text(nameNode)
+	helperT := &fwTranspiler{src: c.src, lang: c.lang}
+	params := helperT.extractComponentParams(c.childByField(n, "parameters"))
+	if len(params) > 0 {
+		fields := make(map[string]Type, len(params))
+		for _, p := range params {
+			if pt := parseTypeString(p.goType); pt != nil {
+				fields[p.exportName] = pt
+			}
+		}
+		propsName := name + "Props"
+		propsType := &StructType{
+			Name:       propsName,
+			Fields:     fields,
+			Comparable: true,
+		}
+		c.registerStruct(propsName, propsType, nameNode)
+		c.registerFunc(name, SymFunc, &FuncType{
+			Params:  []Type{propsType},
+			Results: []Type{fwGSXNodePointerType()},
+		}, nameNode)
+		return
+	}
+	c.registerFunc(name, SymFunc, &FuncType{
+		Results: []Type{fwGSXNodePointerType()},
 	}, nameNode)
 }
 

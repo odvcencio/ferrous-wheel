@@ -598,6 +598,9 @@ func (e *TypeEnv) Resolve(n *gotreesitter.Node, lang *gotreesitter.Language, src
 		if methodType, ok := resolveFWCmdMethod(objType, text(sel)); ok {
 			return methodType, nil
 		}
+		if polyType, ok := resolveFWPolyglotMember(objType, text(sel)); ok {
+			return polyType, nil
+		}
 		return e.ResolveFieldAccess(objType, text(sel))
 
 	// --- Try / postfix ? (error propagation) ---

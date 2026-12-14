@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -115,14 +116,22 @@ func TestWriteTempProjectCreatesGoModuleAndMain(t *testing.T) {
 }
 
 // TestWriteTempProjectInheritsParentGoMod verifies that when the .fw source
-// lives inside a Go module, the temp project is staged under
-// `<module>/.ferrous-wheel-build/fwrun-*/` and does NOT write a fresh
-// go.mod. This is what lets .fw scripts depend on third-party packages that
-// are already in the host project's go.mod.
+// lives inside a Go module, staging stays out-of-tree under os.TempDir() and
+// uses a Go build -overlay virtual package so NO .ferrous-wheel-build directory
+// is created inside the module while still inheriting the parent's go.mod.
 func TestWriteTempProjectInheritsParentGoMod(t *testing.T) {
 	parent := t.TempDir()
+	if realParent, err := filepath.EvalSymlinks(parent); err == nil {
+		parent = realParent
+	}
 	if err := os.WriteFile(filepath.Join(parent, "go.mod"), []byte("module example.com/host\n\ngo 1.24.0\n"), 0644); err != nil {
 		t.Fatalf("seed parent go.mod: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(parent, "helper"), 0755); err != nil {
+		t.Fatalf("mkdir helper: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(parent, "helper", "helper.go"), []byte("package helper\nfunc Msg() string { return \"inherited\" }\n"), 0644); err != nil {
+		t.Fatalf("seed helper.go: %v", err)
 	}
 	scriptDir := filepath.Join(parent, "scripts")
 	if err := os.MkdirAll(scriptDir, 0755); err != nil {
@@ -133,24 +142,38 @@ func TestWriteTempProjectInheritsParentGoMod(t *testing.T) {
 		t.Fatalf("seed script: %v", err)
 	}
 
-	tmpDir, cleanup, err := writeTempProject(generatedHeader+"package main\n\nfunc main() {}\n", scriptPath)
+	proj, err := stageTempProject(generatedHeader+"package main\n\nimport \"example.com/host/helper\"\n\nfunc main() { _ = helper.Msg() }\n", scriptPath)
 	if err != nil {
-		t.Fatalf("writeTempProject: %v", err)
+		t.Fatalf("stageTempProject: %v", err)
 	}
-	defer cleanup()
+	defer proj.cleanup()
 
-	if !strings.HasPrefix(tmpDir, filepath.Join(parent, ".ferrous-wheel-build")) {
-		t.Fatalf("expected staged dir under parent's .ferrous-wheel-build/, got: %s", tmpDir)
+	if _, err := os.Stat(filepath.Join(parent, ".ferrous-wheel-build")); !os.IsNotExist(err) {
+		t.Fatalf("expected NO .ferrous-wheel-build inside module root %s, stat=%v", parent, err)
 	}
-	if _, err := os.Stat(filepath.Join(tmpDir, "go.mod")); !os.IsNotExist(err) {
-		t.Fatalf("expected NO go.mod in inherited staging dir, stat=%v", err)
+	if strings.HasPrefix(proj.stageDir, parent+string(filepath.Separator)) {
+		t.Fatalf("expected out-of-tree stageDir outside %s, got: %s", parent, proj.stageDir)
 	}
-	mainGo, err := os.ReadFile(filepath.Join(tmpDir, "main.go"))
+	if proj.buildDir != parent || proj.buildInput != "./.ferrous-wheel-stage" || proj.overlayPath == "" {
+		t.Fatalf("unexpected stagedTempProject: %+v", proj)
+	}
+	if _, err := os.Stat(filepath.Join(proj.stageDir, "go.mod")); !os.IsNotExist(err) {
+		t.Fatalf("expected NO go.mod in out-of-tree staging dir, stat=%v", err)
+	}
+	mainGo, err := os.ReadFile(filepath.Join(proj.stageDir, "main.go"))
 	if err != nil {
 		t.Fatalf("read main.go: %v", err)
 	}
-	if !strings.Contains(string(mainGo), "func main() {}") {
+	if !strings.Contains(string(mainGo), "helper.Msg()") {
 		t.Fatalf("expected main.go contents, got:\n%s", mainGo)
+	}
+	// Verify go build actually succeeds with the overlay while inheriting parent go.mod.
+	binPath := filepath.Join(t.TempDir(), "outbin")
+	cmd := exec.Command("go", "build", "-buildvcs=false", "-overlay="+proj.overlayPath, "-o", binPath, proj.buildInput)
+	cmd.Dir = proj.buildDir
+	cmd.Env = append(os.Environ(), "GOWORK=off")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("go build with out-of-tree overlay failed: %v\n%s", err, string(out))
 	}
 }
 
@@ -406,13 +429,13 @@ func TestRunCLIErrors(t *testing.T) {
 			name:       "missing run file",
 			args:       []string{"ferrous-wheel", "run"},
 			wantCode:   1,
-			wantStderr: "Usage: ferrous-wheel run [--cwd DIR] [--policy FILE] <file.fw|dir> [-- <args>...]",
+			wantStderr: "Usage: ferrous-wheel run [--cwd DIR] [--policy FILE] [--watch] <file.fw|dir> [--] [args...]",
 		},
 		{
-			name:       "extra run arg",
-			args:       []string{"ferrous-wheel", "run", "main.fw", "extra"},
+			name:       "unknown run flag",
+			args:       []string{"ferrous-wheel", "run", "--unknown", "main.fw"},
 			wantCode:   1,
-			wantStderr: "Usage: ferrous-wheel run [--cwd DIR] [--policy FILE] <file.fw|dir> [-- <args>...]",
+			wantStderr: "unknown run flag: --unknown",
 		},
 		{
 			name:       "missing build file",
@@ -595,5 +618,203 @@ island Badge(label: string) => gsx`+"`<span>{label}</span>`"+`
 	gsx := outBuf.String()
 	if !strings.Contains(gsx, "type BadgeProps struct") || !strings.Contains(gsx, "//gosx:island") || !strings.Contains(gsx, "component Badge(props: BadgeProps)") {
 		t.Fatalf("emit --gsx missing expected output:\n%s", gsx)
+	}
+}
+
+func TestCLIHelpFlags(t *testing.T) {
+	cases := [][]string{
+		{"ferrous-wheel", "--help"},
+		{"ferrous-wheel", "-h"},
+		{"ferrous-wheel", "help"},
+		{"ferrous-wheel", "help", "run"},
+		{"ferrous-wheel", "help", "test"},
+		{"ferrous-wheel", "run", "-h"},
+		{"ferrous-wheel", "run", "--help"},
+		{"ferrous-wheel", "eval", "--help"},
+		{"ferrous-wheel", "-e", "-h"},
+		{"ferrous-wheel", "test", "-h"},
+		{"ferrous-wheel", "test", "--help"},
+		{"ferrous-wheel", "build", "--help"},
+		{"ferrous-wheel", "package", "-h"},
+		{"ferrous-wheel", "emit", "--help"},
+		{"ferrous-wheel", "verify", "-h"},
+		{"ferrous-wheel", "fmt", "--help"},
+		{"ferrous-wheel", "lint", "-h"},
+		{"ferrous-wheel", "cache", "--help"},
+		{"ferrous-wheel", "lsp", "-h"},
+	}
+	for _, argv := range cases {
+		var stderr bytes.Buffer
+		var code int
+		stdout, _, err := captureOutput(t, func() error {
+			code = runCLI(argv, &stderr)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("captureOutput(%v): %v", argv, err)
+		}
+		if code != 0 {
+			t.Fatalf("%v exited %d, want 0 (stderr=%q)", argv, code, stderr.String())
+		}
+		if !strings.Contains(stdout, "Usage:") {
+			t.Fatalf("%v stdout missing Usage:, got:\n%s", argv, stdout)
+		}
+		if stderr.Len() != 0 {
+			t.Fatalf("%v wrote unexpected stderr: %q", argv, stderr.String())
+		}
+	}
+
+	var stderr bytes.Buffer
+	if code := runCLI([]string{"ferrous-wheel", "help", "nonexistent"}, &stderr); code != 1 {
+		t.Fatalf("help nonexistent exited %d, want 1", code)
+	}
+}
+
+func TestRunForwardsScriptArgsWithoutDoubleDash(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte("module example.com/cleanrepo\n\ngo 1.24.0\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	scripts := filepath.Join(root, "scripts")
+	if err := os.MkdirAll(scripts, 0755); err != nil {
+		t.Fatal(err)
+	}
+	deployFW := writeFWFile(t, scripts, "deploy.fw", fmt.Sprintf(`package main
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+)
+fn main() {
+	if _, err := os.Stat(filepath.Join(%q, ".ferrous-wheel-build")); !os.IsNotExist(err) {
+		fmt.Println("DIRTY_BUILD_STAGE")
+		os.Exit(2)
+	}
+	fmt.Println("args=" + strings.Join(os.Args[1:], "|"))
+}
+`, root))
+
+	var stderr bytes.Buffer
+	var code int
+	stdout, _, err := captureOutput(t, func() error {
+		code = runCLI([]string{"ferrous-wheel", "run", deployFW, "rollback", "--dry-run", "-h"}, &stderr)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("captureOutput: %v", err)
+	}
+	if code != 0 {
+		t.Fatalf("run without -- failed: code=%d stdout=%q stderr=%q", code, stdout, stderr.String())
+	}
+	if strings.TrimSpace(stdout) != "args=rollback|--dry-run|-h" {
+		t.Fatalf("unexpected forwarded args output: %q", stdout)
+	}
+	if _, err := os.Stat(filepath.Join(root, ".ferrous-wheel-build")); !os.IsNotExist(err) {
+		t.Fatalf("expected NO .ferrous-wheel-build after run, stat=%v", err)
+	}
+}
+
+func TestParseTestArgsFlagOrder(t *testing.T) {
+	cases := []struct {
+		args      []string
+		wantDir   string
+		wantFlags []string
+		wantHelp  bool
+	}{
+		{args: []string{"-v", "scripts"}, wantDir: "scripts", wantFlags: []string{"-v"}},
+		{args: []string{"-race", "-run", "TestDeploy", "scripts"}, wantDir: "scripts", wantFlags: []string{"-race", "-run", "TestDeploy"}},
+		{args: []string{"scripts", "-v"}, wantDir: "scripts", wantFlags: []string{"-v"}},
+		{args: []string{"scripts", "--", "-v", "-h"}, wantDir: "scripts", wantFlags: []string{"-v", "-h"}},
+		{args: []string{"-h"}, wantHelp: true},
+	}
+	for _, tc := range cases {
+		dir, flags, help := parseTestArgs(tc.args)
+		if help != tc.wantHelp || dir != tc.wantDir || strings.Join(flags, " ") != strings.Join(tc.wantFlags, " ") {
+			t.Fatalf("parseTestArgs(%q) = (%q, %q, %v), want (%q, %q, %v)",
+				tc.args, dir, flags, help, tc.wantDir, tc.wantFlags, tc.wantHelp)
+		}
+	}
+
+	// End-to-end `ferrous-wheel test -v scripts` with zero in-repo staging artifacts
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte("module example.com/testorder\n\ngo 1.24.0\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	scripts := filepath.Join(root, "scripts")
+	if err := os.MkdirAll(scripts, 0755); err != nil {
+		t.Fatal(err)
+	}
+	writeFWFile(t, scripts, "deploy.fw", `package main
+fn Add(a: int, b: int) -> int => a + b
+`)
+	writeFWFile(t, scripts, "deploy_test.fw", fmt.Sprintf(`package main
+import (
+	"path/filepath"
+	"testing"
+)
+fn TestAddAndCleanRoot(t *testing.T) {
+	if got := Add(2, 3); got != 5 {
+		t.Fatalf("got %%d, want 5", got)
+	}
+	matches, _ := filepath.Glob(filepath.Join(%q, ".ferrous-wheel-*"))
+	if len(matches) != 0 {
+		t.Fatalf("repo root polluted by staging dirs: %%v", matches)
+	}
+}
+`, root))
+
+	var stderr bytes.Buffer
+	if code := runCLI([]string{"ferrous-wheel", "test", "-v", scripts}, &stderr); code != 0 {
+		t.Fatalf("test -v scripts failed with exit %d: %s", code, stderr.String())
+	}
+	if matches, _ := filepath.Glob(filepath.Join(root, ".ferrous-wheel-*")); len(matches) != 0 {
+		t.Fatalf("repo root had leftover staging dirs: %v", matches)
+	}
+}
+
+func TestVerifyJSONExportAndMultiTargetEmitCLI(t *testing.T) {
+	dir := t.TempDir()
+	fwFile := writeFWFile(t, dir, "all.fw", `package main
+
+theorem comm(a: int, b: int) proves a + b == b + a by algebra
+
+fn main() {
+	let sh = selena`+"`material M { param s : float = 1.0\nsurface(g) -> color { return vec4(s, s, s, 1.0) } }`"+`
+	let k = elio`+"`@group(0) @binding(0) storage read_write dst: []f32;\n@workgroup(16) kernel k(gid: global_invocation_id) { let i = gid.x; dst[i] = 1.0; }`"+`
+	_, _ = sh, k
+}
+`)
+
+	// 1. verify --json --export-lean --export-smt on directory
+	leanDir := filepath.Join(dir, "lean")
+	smtDir := filepath.Join(dir, "smt")
+	var outBuf, errBuf bytes.Buffer
+	code := runVerifyCLI([]string{"--strict", "--json", "--export-lean", leanDir, "--export-smt", smtDir, dir}, &outBuf, &errBuf)
+	if code != 0 {
+		t.Fatalf("verify --strict --json failed: code=%d err=%s out=%s", code, errBuf.String(), outBuf.String())
+	}
+	if !strings.Contains(outBuf.String(), `"status": "proved"`) || !strings.Contains(outBuf.String(), `"name": "comm"`) {
+		t.Fatalf("unexpected verify json:\n%s", outBuf.String())
+	}
+	if _, err := os.Stat(filepath.Join(leanDir, "comm.lean")); err != nil {
+		t.Fatalf("expected exported Lean file: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(smtDir, "comm.smt2")); err != nil {
+		t.Fatalf("expected exported SMT-LIB2 file: %v", err)
+	}
+
+	// 2. emit --selena=wgsl
+	outBuf.Reset()
+	errBuf.Reset()
+	if code := runEmitCLI([]string{"--selena=wgsl", fwFile}, &outBuf, &errBuf); code != 0 || !strings.Contains(outBuf.String(), "@fragment") {
+		t.Fatalf("emit --selena=wgsl failed: code=%d err=%s out=%s", code, errBuf.String(), outBuf.String())
+	}
+
+	// 3. emit --elio=glsl
+	outBuf.Reset()
+	errBuf.Reset()
+	if code := runEmitCLI([]string{"--elio=glsl", fwFile}, &outBuf, &errBuf); code != 0 || !strings.Contains(outBuf.String(), "uint i = gid.x") {
+		t.Fatalf("emit --elio=glsl failed: code=%d err=%s out=%s", code, errBuf.String(), outBuf.String())
 	}
 }

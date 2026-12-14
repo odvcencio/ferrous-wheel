@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -268,5 +269,31 @@ func TestContextBindInvokesValidate(t *testing.T) {
 	app.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"name":"Grace"`) {
 		t.Fatalf("valid signup = (%d, %q), want 200 OK", rec.Code, rec.Body.String())
+	}
+}
+
+type mockWriterComponent string
+
+func (m mockWriterComponent) WriteTo(w io.Writer) (int64, error) {
+	n, err := io.WriteString(w, string(m))
+	return int64(n), err
+}
+
+func TestContextComponentStreaming(t *testing.T) {
+	app := New(WithoutLogging())
+	app.Get("/page", func(c *Context) error {
+		return c.Component(mockWriterComponent("<h1>Hello</h1>"), http.StatusCreated)
+	})
+	req := httptest.NewRequest(http.MethodGet, "/page", nil)
+	rec := httptest.NewRecorder()
+	app.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+		t.Fatalf("content-type = %q, want text/html", ct)
+	}
+	if rec.Body.String() != "<h1>Hello</h1>" {
+		t.Fatalf("body = %q, want <h1>Hello</h1>", rec.Body.String())
 	}
 }

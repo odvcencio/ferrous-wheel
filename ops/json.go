@@ -107,3 +107,123 @@ func unescapePointerToken(token string) (string, error) {
 	}
 	return result.String(), nil
 }
+
+// Dig traverses nested map[string]any and []any structures by string keys and
+// integer indices. When v is []byte or json.RawMessage, it is unmarshaled first.
+func Dig(v any, path ...any) (any, bool) {
+	switch raw := v.(type) {
+	case []byte:
+		var decoded any
+		if err := json.Unmarshal(raw, &decoded); err != nil {
+			return nil, false
+		}
+		v = decoded
+	case json.RawMessage:
+		var decoded any
+		if err := json.Unmarshal(raw, &decoded); err != nil {
+			return nil, false
+		}
+		v = decoded
+	}
+
+	cur := v
+	for _, seg := range path {
+		switch node := cur.(type) {
+		case map[string]any:
+			key, ok := seg.(string)
+			if !ok {
+				return nil, false
+			}
+			next, exists := node[key]
+			if !exists {
+				return nil, false
+			}
+			cur = next
+		case []any:
+			idx, ok := digSliceIndex(seg)
+			if !ok || idx < 0 || idx >= len(node) {
+				return nil, false
+			}
+			cur = node[idx]
+		default:
+			return nil, false
+		}
+	}
+	return cur, true
+}
+
+func digSliceIndex(seg any) (int, bool) {
+	switch v := seg.(type) {
+	case int:
+		return v, true
+	case int64:
+		return int(v), true
+	case uint:
+		return int(v), true
+	default:
+		return 0, false
+	}
+}
+
+// DigString extracts a string value at path, or "" if missing or not a string.
+func DigString(v any, path ...any) string {
+	val, ok := Dig(v, path...)
+	if !ok {
+		return ""
+	}
+	s, _ := val.(string)
+	return s
+}
+
+// DigInt extracts an integer at path (handling JSON float64, int, int64, uint).
+func DigInt(v any, path ...any) (int, bool) {
+	val, ok := Dig(v, path...)
+	if !ok {
+		return 0, false
+	}
+	switch n := val.(type) {
+	case float64:
+		if float64(int(n)) != n {
+			return 0, false
+		}
+		return int(n), true
+	case int:
+		return n, true
+	case int64:
+		return int(n), true
+	case uint:
+		return int(n), true
+	default:
+		return 0, false
+	}
+}
+
+// DigBool extracts a boolean at path.
+func DigBool(v any, path ...any) (bool, bool) {
+	val, ok := Dig(v, path...)
+	if !ok {
+		return false, false
+	}
+	b, ok := val.(bool)
+	return b, ok
+}
+
+// DigSlice extracts a []any slice at path.
+func DigSlice(v any, path ...any) ([]any, bool) {
+	val, ok := Dig(v, path...)
+	if !ok {
+		return nil, false
+	}
+	s, ok := val.([]any)
+	return s, ok
+}
+
+// DigMap extracts a map[string]any object at path.
+func DigMap(v any, path ...any) (map[string]any, bool) {
+	val, ok := Dig(v, path...)
+	if !ok {
+		return nil, false
+	}
+	m, ok := val.(map[string]any)
+	return m, ok
+}

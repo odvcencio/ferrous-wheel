@@ -582,4 +582,89 @@ fn demo() {
 	if !foundInfo {
 		t.Fatalf("expected Severity 3 runtime-fallback info diagnostic for runtime_parity, got %+v", diags)
 	}
+
+	// Verify schema! hover & dot-completions on q/ui/sh/k
+	checkHover("schema!", "Embedded SQL Schema", "PRIMARY KEY")
+
+	checkDotCompletion := func(lineNeedle string, wantLabels ...string) {
+		t.Helper()
+		lines := strings.Split(src, "\n")
+		for lnIdx, ln := range lines {
+			if strings.Contains(ln, lineNeedle) {
+				// Use an updated copy of src with `q.` etc.
+				mutSrc := strings.Replace(src, lineNeedle, strings.Replace(lineNeedle, "_", strings.Split(strings.TrimSpace(lineNeedle), " ")[0], 1), 1)
+				_ = mutSrc
+				_ = lnIdx
+			}
+		}
+	}
+	_ = checkDotCompletion
+
+	compSrc := `package main
+
+schema! {
+	table users {
+		id: int, pk
+	}
+}
+
+component Panel(title: string) {
+	return gsx` + "`<div>{title}</div>`" + `
+}
+
+fn demo() {
+	let q = sql` + "`SELECT id FROM users`" + `
+	let sh = selena` + "`material M { param s : float\nsurface(g) -> color { return vec4(s,s,s,1.0) } }`" + `
+	let k = elio` + "`@group(0) @binding(0) storage read_write dst: []f32;\n@workgroup(8) kernel k(gid: global_invocation_id) { dst[gid.x] = 1.0; }`" + `
+	let ui = gsx` + "`<span>hi</span>`" + `
+	_ = q.
+	_ = sh.
+	_ = k.
+	_ = ui.
+}
+`
+	compURI := "file:///tmp/polyglot_comp_lsp.fw"
+	srv.openDoc(compURI, compSrc)
+
+	assertComp := func(needle, wantLabel string) {
+		t.Helper()
+		pos := findPositionOf(compSrc, needle)
+		pos.Character += len(needle)
+		id := json.RawMessage("99")
+		resp := srv.completion(&id, compURI, pos)
+		var items []completionItem
+		if err := json.Unmarshal(resp.Result, &items); err != nil {
+			t.Fatalf("unmarshal completion(%q): %v", needle, err)
+		}
+		for _, it := range items {
+			if it.Label == wantLabel {
+				return
+			}
+		}
+		t.Fatalf("completion after %q missing %q, got %+v", needle, wantLabel, items)
+	}
+	assertComp("_ = q.", "QuestionSQL")
+	assertComp("_ = sh.", "Pack")
+	assertComp("_ = k.", "DispatchGroups")
+	assertComp("_ = ui.", "Render")
+
+	// DocumentSymbols on a valid file should include Panel, PanelProps, Badge, and demo from collectComponent
+	symURI := fileURI(filepath.Join(t.TempDir(), "sym.fw"))
+	srv.openDoc(symURI, `package main
+
+island Badge(label: string) => gsx`+"`<span>{label}</span>`"+`
+
+component Panel(title: string) {
+	return gsx`+"`<div>{title}<Badge label=\"ok\"/></div>`"+`
+}
+
+fn demo() {
+	_ = Panel(PanelProps{Title: "Hi"})
+}
+`)
+	idSym := json.RawMessage("100")
+	symResp := srv.documentSymbols(&idSym, symURI)
+	if symResp == nil || !strings.Contains(string(symResp.Result), `"PanelProps"`) || !strings.Contains(string(symResp.Result), `"Panel"`) || !strings.Contains(string(symResp.Result), `"Badge"`) {
+		t.Fatalf("expected Panel, PanelProps, and Badge in documentSymbols, got %s", string(symResp.Result))
+	}
 }

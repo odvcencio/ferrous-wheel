@@ -242,6 +242,13 @@ func commitCachedBinary(srcBin, cacheBin string) {
 }
 
 func runCacheCLI(args []string, stdout, stderr io.Writer) int {
+	for _, a := range args {
+		if isHelpFlag(a) {
+			msg, _ := helpForCommand("cache")
+			fmt.Fprint(os.Stdout, msg)
+			return 0
+		}
+	}
 	if len(args) == 0 {
 		fmt.Fprint(stderr, usageCache)
 		return 1

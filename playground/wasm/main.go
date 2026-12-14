@@ -33,6 +33,21 @@ func transpile(this js.Value, args []js.Value) interface{} {
 	return toJSON(result)
 }
 
+func verify(this js.Value, args []js.Value) interface{} {
+	if len(args) < 1 {
+		return toJSON(map[string]any{"error": "no source provided"})
+	}
+	source := []byte(args[0].String())
+	report, err := ferrouswheel.VerifySource(source, ferrouswheel.VerifyOptions{})
+	if err != nil {
+		return toJSON(map[string]any{"error": err.Error()})
+	}
+	return toJSON(map[string]any{
+		"report":  report,
+		"summary": report.FormatSummary(),
+	})
+}
+
 func toJSON(v interface{}) string {
 	b, _ := json.Marshal(v)
 	return string(b)
@@ -40,5 +55,6 @@ func toJSON(v interface{}) string {
 
 func main() {
 	js.Global().Set("fwTranspile", js.FuncOf(transpile))
+	js.Global().Set("fwVerify", js.FuncOf(verify))
 	select {}
 }

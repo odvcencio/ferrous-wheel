@@ -3,6 +3,7 @@ package ferrouswheel
 import (
 	"fmt"
 	"sort"
+	"strings"
 
 	gotreesitter "github.com/odvcencio/gotreesitter"
 )
@@ -474,10 +475,13 @@ func countIdentifierReads(root *gotreesitter.Node, lang *gotreesitter.Language, 
 		if n.Type(lang) == "identifier" && !writeLHS[n] {
 			reads[text(n)]++
 		}
-		// f-strings and command templates: identifiers inside {expr} are reads
-		// but not separate CST nodes. Parse the raw token text to extract them.
-		if n.Type(lang) == "fstring" || n.Type(lang) == "shell_command" {
+		// f-strings, command templates, and embedded sql/gsx templates:
+		// identifiers inside {expr} are reads but not separate CST nodes.
+		switch n.Type(lang) {
+		case "fstring", "shell_command":
 			countFStringReads(text(n), reads)
+		case "sql_query", "gsx_template":
+			countEmbeddedTemplateReads(n.Type(lang), text(n), reads)
 		}
 		for i := 0; i < int(n.NamedChildCount()); i++ {
 			countReads(n.NamedChild(i))
@@ -512,6 +516,54 @@ func countFStringReads(raw string, reads map[string]int) {
 				break
 			}
 			exprPart, _ := splitFStringFormatSpec(inner[i+1 : end])
+			extractIdentReads(exprPart, reads)
+			i = end + 1
+			continue
+		}
+		i++
+	}
+}
+
+func countEmbeddedTemplateReads(kind, raw string, reads map[string]int) {
+	var inner string
+	rawMode := true
+	switch kind {
+	case "sql_query":
+		if strings.HasPrefix(raw, "sql`") && strings.HasSuffix(raw, "`") && len(raw) >= 5 {
+			inner = raw[4 : len(raw)-1]
+		} else if strings.HasPrefix(raw, `sql"`) && strings.HasSuffix(raw, `"`) && len(raw) >= 5 {
+			inner = raw[4 : len(raw)-1]
+			rawMode = false
+		} else {
+			return
+		}
+	case "gsx_template":
+		if strings.HasPrefix(raw, "gsx`") && strings.HasSuffix(raw, "`") && len(raw) >= 5 {
+			inner = raw[4 : len(raw)-1]
+		} else {
+			return
+		}
+	default:
+		return
+	}
+	for i := 0; i < len(inner); {
+		if !rawMode && inner[i] == '\\' && i+1 < len(inner) {
+			i += 2
+			continue
+		}
+		if inner[i] == '{' {
+			if i+1 < len(inner) && inner[i+1] == '{' {
+				i += 2
+				continue
+			}
+			end := scanInterpolationEnd(inner, i+1)
+			if end < 0 {
+				break
+			}
+			exprPart := strings.TrimSpace(inner[i+1 : end])
+			if kind == "gsx_template" {
+				exprPart = strings.TrimPrefix(exprPart, "...")
+			}
 			extractIdentReads(exprPart, reads)
 			i = end + 1
 			continue

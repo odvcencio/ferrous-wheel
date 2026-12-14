@@ -553,6 +553,12 @@ func (s *lspServer) hover(id *json.RawMessage, p hoverParams) *jsonrpcMessage {
 						Contents: markupContent{Kind: "markdown", Value: preview},
 					})
 				}
+			case "schema_block", "schema_table":
+				if preview := ferrouswheel.FormatSchemaHover(cur, doc.lang, doc.src); preview != "" {
+					return s.respond(id, hoverResult{
+						Contents: markupContent{Kind: "markdown", Value: preview},
+					})
+				}
 			case "selena_shader":
 				if preview := ferrouswheel.FormatSelenaHover(cur, doc.lang, doc.src); preview != "" {
 					return s.respond(id, hoverResult{
@@ -673,6 +679,9 @@ func (s *lspServer) completion(id *json.RawMessage, uri string, pos position) *j
 					if typ, err := doc.env.ResolveAt(doc.tree.RootNode(), prevNode, doc.lang, doc.src); err == nil && typ != nil {
 						if isFWCmdType(typ) {
 							return s.respond(id, fwCmdCompletionItems())
+						}
+						if polyItems := fwPolyglotCompletionItems(typ); len(polyItems) > 0 {
+							return s.respond(id, polyItems)
 						}
 						items = appendStructFieldCompletions(items, doc.env, typ)
 					}
@@ -1008,6 +1017,13 @@ func fwCmdCompletionItems() []completionItem {
 		{"Output", "func() (_fwCmdResult, error) — stdout, stderr, exit code"},
 		{"Decode", "func(dst any) error — unmarshal JSON stdout"},
 		{"Run", "func() error — stream to terminal"},
+		{"Stream", "func() error — stream stdout and stderr live"},
+		{"Tee", "func() (_fwCmdResult, error) — stream live and capture output"},
+		{"Combined", "func() (string, error) — capture trimmed stdout and stderr"},
+		{"JSON", "func() (map[string]any, error) — decode JSON stdout object"},
+		{"Dig", "func(path ...any) (any, error) — traverse JSON stdout path"},
+		{"DigString", "func(path ...any) (string, error) — extract string at JSON path"},
+		{"DigInt", "func(path ...any) (int, error) — extract integer at JSON path"},
 		{"Quiet", "func() error — discard output"},
 		{"Ok", "func() bool — true iff exit code 0"},
 		{"Cwd", "func(dir string) *_fwCmd — set working directory"},
@@ -1022,6 +1038,79 @@ func fwCmdCompletionItems() []completionItem {
 		items = append(items, completionItem{Label: m.name, Kind: 2, Detail: m.detail})
 	}
 	return items
+}
+
+func fwPolyglotCompletionItems(typ ferrouswheel.Type) []completionItem {
+	if ptr, ok := typ.(*ferrouswheel.PointerType); ok {
+		typ = ptr.Elem
+	}
+	named, ok := typ.(*ferrouswheel.NamedType)
+	if !ok || named.Pkg != "" {
+		return nil
+	}
+	type entry struct {
+		label, detail string
+	}
+	var entries []entry
+	switch named.Name {
+	case "_fwSQLQuery":
+		entries = []entry{
+			{"SQL", "string — parameterized SQL ($1, $2, ...)"},
+			{"Args", "[]any — bound parameter slice"},
+			{"QuestionSQL", "func() string — convert $1..$N to ?"},
+			{"Explain", "func() string — query + args summary"},
+			{"Query", "func(db *sql.DB) (*sql.Rows, error)"},
+			{"QueryContext", "func(ctx context.Context, db *sql.DB) (*sql.Rows, error)"},
+			{"QueryRow", "func(db *sql.DB) *sql.Row"},
+			{"QueryRowContext", "func(ctx context.Context, db *sql.DB) *sql.Row"},
+			{"Exec", "func(db *sql.DB) (sql.Result, error)"},
+			{"ExecContext", "func(ctx context.Context, db *sql.DB) (sql.Result, error)"},
+		}
+	case "_fwGSXNode":
+		entries = []entry{
+			{"Tag", "string — element tag name"},
+			{"Attrs", "[][2]string — element attributes"},
+			{"Children", "[]*_fwGSXNode — child nodes"},
+			{"Render", "func() string — render escaped HTML"},
+			{"WriteTo", "func(w io.Writer) (int64, error) — stream HTML"},
+			{"String", "func() string — alias for Render"},
+		}
+	case "_fwSelenaShader":
+		entries = []entry{
+			{"Name", "string — material name"},
+			{"WGSL", "string — compiled WGSL shader"},
+			{"GLSL", "string — compiled GLSL 450 shader"},
+			{"Metal", "string — compiled Metal MSL shader"},
+			{"GLES", "string — compiled GLES 300 es shader"},
+			{"UniformSize", "int — std140 uniform buffer size in bytes"},
+			{"Params", "[]_fwSelenaParam — std140 uniform layout metadata"},
+			{"Pack", "func(values map[string]any) ([]byte, error) — pack std140 uniform bytes"},
+		}
+	case "_fwElioKernel":
+		entries = []entry{
+			{"Name", "string — compute kernel name"},
+			{"Workgroup", "[3]uint32 — workgroup dimensions"},
+			{"Bindings", "[]_fwElioBinding — resource bindings"},
+			{"GatherEligible", "bool — WebGL2 gather fallback eligibility"},
+			{"GatherReasons", "[]string — gather analysis reasons"},
+			{"WGSL", "string — compiled WGSL compute kernel"},
+			{"GLSL", "string — compiled GLSL 450 compute shader"},
+			{"Metal", "string — compiled Metal compute kernel"},
+			{"DispatchGroups", "func(x, y, z uint32) [3]uint32 — ceil-divided group counts"},
+			{"ValidateDispatch", "func(x, y, z uint32) error — check workgroup & grid bounds"},
+		}
+	default:
+		return nil
+	}
+	out := make([]completionItem, 0, len(entries))
+	for _, e := range entries {
+		k := 5
+		if strings.HasPrefix(e.detail, "func(") {
+			k = 2
+		}
+		out = append(out, completionItem{Label: e.label, Kind: k, Detail: e.detail})
+	}
+	return out
 }
 
 func fwColorCompletionItems() []completionItem {

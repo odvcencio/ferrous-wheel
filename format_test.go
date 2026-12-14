@@ -338,3 +338,48 @@ let  out  =  greet( host ,  times:   2 )
 		t.Errorf("not idempotent:\nfirst:\n%s\nsecond:\n%s", first, second)
 	}
 }
+
+func TestFormatWave2Constructs(t *testing.T) {
+	input := `package main
+
+theorem  comm ( a : int , b : int )   proves   a + b == b + a   by   algebra
+
+struct Account {
+	age:int   where   age >= 0
+	invariant   age >= 0
+}
+
+schema! {
+	table users {
+		id:int,pk
+		org_id:int,fk:"orgs.id"
+	}
+}
+
+island  Badge ( label : string , count : int )=>gsx` + "`<span>{label}:{count}</span>`" + `
+`
+	first, err := Format([]byte(input))
+	if err != nil {
+		t.Fatalf("format: %v", err)
+	}
+	res := string(first)
+	for _, want := range []string{
+		"theorem comm(a: int, b: int) proves a + b == b + a by algebra",
+		"age: int where age >= 0",
+		"invariant age >= 0",
+		"id: int, pk",
+		`org_id: int, fk: "orgs.id"`,
+		`island Badge(label: string, count: int) => gsx` + "`<span>{label}:{count}</span>`",
+	} {
+		if !strings.Contains(res, want) {
+			t.Errorf("expected %q in formatted output, got:\n%s", want, res)
+		}
+	}
+	second, err := Format(first)
+	if err != nil {
+		t.Fatalf("second format: %v", err)
+	}
+	if string(first) != string(second) {
+		t.Errorf("not idempotent:\nfirst:\n%s\nsecond:\n%s", first, second)
+	}
+}

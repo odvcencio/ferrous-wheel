@@ -24,19 +24,19 @@ const (
 )
 
 type ProofItem struct {
-	Kind           string
-	Name           string
-	Line           int
-	Col            int
-	Goal           string
-	Status         ProofStatus
-	Tactic         string
-	Detail         string
-	Counterexample string
+	Kind           string      `json:"kind"`
+	Name           string      `json:"name"`
+	Line           int         `json:"line"`
+	Col            int         `json:"col"`
+	Goal           string      `json:"goal,omitempty"`
+	Status         ProofStatus `json:"status"`
+	Tactic         string      `json:"tactic,omitempty"`
+	Detail         string      `json:"detail,omitempty"`
+	Counterexample string      `json:"counterexample,omitempty"`
 }
 
 type ProofReport struct {
-	Items []ProofItem
+	Items []ProofItem `json:"items"`
 }
 
 type VerifyOptions struct {
@@ -2882,6 +2882,47 @@ func ExportTheoremArtifacts(source []byte, name string) (lean4, smt2 string, fou
 	}
 	walk(root)
 	return lean4, smt2, found, nil
+}
+
+// TheoremArtifact holds exported Lean 4 and SMT-LIB2 obligations for a theorem.
+type TheoremArtifact struct {
+	Name  string
+	Lean4 string
+	SMT2  string
+}
+
+// ExportAllTheoremArtifacts extracts Lean 4 and SMT-LIB2 artifacts for all theorems in source.
+func ExportAllTheoremArtifacts(source []byte) ([]TheoremArtifact, error) {
+	lang, err := getFWLanguage()
+	if err != nil {
+		return nil, err
+	}
+	tree, err := gotreesitter.NewParser(lang).Parse(source)
+	if err != nil {
+		return nil, err
+	}
+	defer tree.Release()
+	var out []TheoremArtifact
+	var walk func(n *gotreesitter.Node)
+	walk = func(n *gotreesitter.Node) {
+		if n == nil {
+			return
+		}
+		if n.Type(lang) == "theorem_declaration" {
+			th := parseTheoremSpec(n, lang, source)
+			out = append(out, TheoremArtifact{
+				Name:  th.name,
+				Lean4: ExportLean4(th, source),
+				SMT2:  ExportSMTLIB2(th, lang, source),
+			})
+			return
+		}
+		for i := 0; i < int(n.NamedChildCount()); i++ {
+			walk(n.NamedChild(i))
+		}
+	}
+	walk(tree.RootNode())
+	return out, nil
 }
 
 func extractFirstReturnName(fnNode *gotreesitter.Node, lang *gotreesitter.Language, src []byte) string {

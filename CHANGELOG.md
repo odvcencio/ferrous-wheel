@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### CLI Ergonomics, Out-of-Tree Staging, & Ops Helpers
+
+- **`--help` / `-h` / `help` support across the CLI**: `ferrous-wheel --help`, `-h`, `help [command]`, and `-h`/`--help` on every subcommand (`run`, `eval`, `test`, `build`, `package`, `emit`, `verify`, `fmt`, `lint`, `cache`, `lsp`) now print help to stdout and exit `0` (`run` still forwards `-h`/`--help` to scripts when placed after `<file.fw|dir>`).
+- **Direct script arg forwarding in `run` (no mandatory `--`)**: `ferrous-wheel run scripts/deploy.fw rollback --dry-run` forwards `rollback --dry-run` directly to the script (`--` remains optional). Unknown runner flags before the script path fail with an explicit flag error.
+- **Flexible `ferrous-wheel test` flag ordering**: Go test flags can appear before the target (`ferrous-wheel test -v scripts`), after the target, or after `--`, with automatic handling for two-token flags like `-run`, `-skip`, `-timeout`, `-count`, and `-tags`.
+- **Zero in-repo staging directories**: Single-file script runs/builds (`stageTempProject`), directory builds (`stageFWPackageWithPolicy`), and tests (`runFWTest`) stage strictly under `$TMPDIR` using Go `-overlay` virtual paths (`./.ferrous-wheel-stage`), inheriting parent `go.mod` dependencies without creating `.ferrous-wheel-build*` or `.ferrous-wheel-test-*` directories inside the repository.
+- **Ops JSON & process helpers**: Added `.Stream()`, `.Tee()`, `.Combined()`, `.JSON()`, `.Dig(path...)`, `.DigString(path...)`, and `.DigInt(path...)` on ``$`...` `` commands (with LSP completions and `TypeEnv` resolution), plus `ops.Dig`, `ops.DigString`, `ops.DigInt`, `ops.DigBool`, `ops.DigSlice`, and `ops.DigMap` for clean nested JSON traversal without pointer-escaping boilerplate.
+
 ## v0.9.1 — 2026-12-08
 
 ### Script ergonomics fixes
@@ -22,7 +30,7 @@
   - **Embedded SQL + Live Hover Result Simulator**: Added `schema! { table ... { col: type, pk, fk: "..." } }` declarations and `sql`...`` / `sql"..."` parameterized queries (`_fwSQLQuery` with `$1..$N`, `.QuestionSQL()`, `.Query`, `.QueryRow`, `.Exec`), compile-time schema/struct column validation, and an LSP hover simulator rendering Markdown query plans and sample result tables.
   - **Embedded GoSX (`component` / `island` / `gsx`...``)**: Pure-Go GSX parser and HTML-escaped `_fwGSXNode` compiler supporting synthesized `*Props` structs, `//gosx:island`, `{...}` FW expression & list-comprehension holes, LSP skeleton previews, and `ferrous-wheel emit --gsx` native `.gsx` output.
   - **Embedded Selena (`selena`...``) & Elio (`elio`...``)**: Pure-Go Selena material parser with exact std140 uniform packing (`Pack()`), WGSL/GLSL/Metal/GLES emitters, and LSP layout previews; pure-Go Elio compute kernel parser with duplicate-slot validation, WebGL2 Gather-eligibility analysis, `DispatchGroups`, WGSL/GLSL/Metal compute emitters, and LSP hover cards.
-  - **CLI & LSP Integration**: Added `ferrous-wheel verify [--strict] <file.fw>`, `ferrous-wheel emit --gsx <file.fw>`, rich Markdown LSP hovers across all embedded DSLs and theorems/contracts, and LSP proof diagnostics.
+  - **CLI & LSP Integration**: Added `ferrous-wheel verify [--strict] [--json] [--export-lean DIR] [--export-smt DIR] <file.fw|dir>...`, `ferrous-wheel emit [--gsx|--selena[=target]|--elio[=target]] <file.fw>`, rich Markdown LSP hovers across `schema!`, `sql` (with local binding resolution), `selena`, `elio`, `gsx`, `component`, and `theorem`/`requires`/`ensures`, polyglot dot-completions + `TypeEnv` member/component resolution, `web.Context.Component(...)`, `lint` tracking of `sql`/`gsx` `{...}` reads, and LSP proof diagnostics.
 
 ### Webserver, systems, & concurrency ergonomics
 

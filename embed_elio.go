@@ -698,15 +698,21 @@ func emitElioGLSL(s *elioKernelSpec) string {
 		}
 	}
 	b.WriteString("\nvoid main() {\n")
+	gidParam := "gid"
 	for _, p := range s.params {
 		switch p.typ {
 		case "global_invocation_id":
+			gidParam = p.name
 			fmt.Fprintf(&b, "\tuvec3 %s = gl_GlobalInvocationID;\n", p.name)
 		case "local_invocation_id":
 			fmt.Fprintf(&b, "\tuvec3 %s = gl_LocalInvocationID;\n", p.name)
 		case "workgroup_id":
 			fmt.Fprintf(&b, "\tuvec3 %s = gl_WorkGroupID;\n", p.name)
 		}
+	}
+	varTypes := make(map[string]string)
+	for _, bi := range s.bindings {
+		varTypes[bi.name] = elioTypeToGLSL(bi.typ)
 	}
 	for _, ln := range strings.Split(s.body, "\n") {
 		l := strings.TrimSpace(ln)
@@ -716,12 +722,155 @@ func emitElioGLSL(s *elioKernelSpec) string {
 		if l == "barrier;" || l == "barrier" {
 			l = "barrier();"
 		}
-		l = strings.ReplaceAll(l, "let ", "auto ")
-		l = strings.ReplaceAll(l, "var ", "auto ")
+		l = rewriteElioLineForGLSL(l, gidParam, varTypes)
 		fmt.Fprintf(&b, "\t%s\n", l)
 	}
 	b.WriteString("}\n")
 	return b.String()
+}
+
+func rewriteElioLineForGLSL(line, gidParam string, varTypes map[string]string) string {
+	// Handle for (var p: i32 = 0; ...)
+	if strings.HasPrefix(line, "for") {
+		for _, kw := range []string{"var ", "let "} {
+			if idx := strings.Index(line, kw); idx >= 0 {
+				after := line[idx+len(kw):]
+				if colon := strings.IndexByte(after, ':'); colon > 0 {
+					eq := strings.IndexByte(after, '=')
+					if eq > colon {
+						name := strings.TrimSpace(after[:colon])
+						typStr := elioTypeToGLSL(strings.TrimSpace(after[colon+1 : eq]))
+						return line[:idx] + typStr + " " + name + " " + after[eq:]
+					}
+				}
+			}
+		}
+		return line
+	}
+	isLet := strings.HasPrefix(line, "let ")
+	isVar := strings.HasPrefix(line, "var ")
+	if !isLet && !isVar {
+		return line
+	}
+	rest := strings.TrimSpace(line[4:])
+	eq := strings.IndexByte(rest, '=')
+	if eq <= 0 {
+		return line
+	}
+	lhs := strings.TrimSpace(rest[:eq])
+	rhs := strings.TrimSpace(rest[eq+1:])
+	glslType := ""
+	name := lhs
+	if colon := strings.IndexByte(lhs, ':'); colon > 0 {
+		name = strings.TrimSpace(lhs[:colon])
+		glslType = elioTypeToGLSL(strings.TrimSpace(lhs[colon+1:]))
+	} else {
+		glslType = inferElioGLSLType(rhs, gidParam, varTypes)
+	}
+	varTypes[name] = glslType
+	return glslType + " " + name + " = " + rhs
+}
+
+func inferElioGLSLType(rhs, gidParam string, varTypes map[string]string) string {
+	clean := strings.TrimSuffix(strings.TrimSpace(rhs), ";")
+	switch {
+	case strings.HasPrefix(clean, "vec2("):
+		return "vec2"
+	case strings.HasPrefix(clean, "vec3("):
+		return "vec3"
+	case strings.HasPrefix(clean, "vec4("):
+		return "vec4"
+	case strings.HasPrefix(clean, "mat3("):
+		return "mat3"
+	case strings.HasPrefix(clean, "mat4("):
+		return "mat4"
+	case clean == "true" || clean == "false":
+		return "bool"
+	case strings.HasSuffix(clean, ".xyz"):
+		return "vec3"
+	case strings.HasSuffix(clean, ".xy"):
+		return "vec2"
+	case strings.HasSuffix(clean, ".xyzw"):
+		return "vec4"
+	case strings.Contains(clean, gidParam+".") || clean == gidParam || strings.Contains(clean, "arrayLength(") || strings.Contains(clean, "atomicAdd("):
+		return "uint"
+	}
+	// Check typed variable/buffer subscript lookups: src[i] -> base element type
+	if lb := strings.IndexByte(clean, '['); lb > 0 {
+		base := strings.TrimSpace(clean[:lb])
+		if bt, ok := varTypes[base]; ok && strings.HasSuffix(bt, "[]") {
+			return strings.TrimSuffix(bt, "[]")
+		}
+	}
+	for _, op := range []string{"u ", "u;", "u)"} {
+		if strings.Contains(clean, op) || strings.HasSuffix(clean, "u") {
+			return "uint"
+		}
+	}
+	if _, err := strconv.Atoi(clean); err == nil {
+		return "int"
+	}
+	return "float"
+}
+
+// ExtractElioTarget compiles every elio`...` kernel in source to the given
+// target language ("wgsl", "glsl", or "metal").
+func ExtractElioTarget(source []byte, target string) (string, error) {
+	lang, err := getFWLanguage()
+	if err != nil {
+		return "", err
+	}
+	parser := gotreesitter.NewParser(lang)
+	tree, err := parser.Parse(source)
+	if err != nil {
+		return "", err
+	}
+	defer tree.Release()
+	root := tree.RootNode()
+	var kernels []*gotreesitter.Node
+	var collect func(n *gotreesitter.Node)
+	collect = func(n *gotreesitter.Node) {
+		if n == nil {
+			return
+		}
+		if n.Type(lang) == "elio_kernel" {
+			kernels = append(kernels, n)
+			return
+		}
+		for i := 0; i < int(n.NamedChildCount()); i++ {
+			collect(n.NamedChild(i))
+		}
+	}
+	collect(root)
+	if len(kernels) == 0 {
+		return "", fmt.Errorf("no elio`...` kernels found")
+	}
+	t := strings.ToLower(strings.TrimSpace(target))
+	if t == "" {
+		t = "wgsl"
+	}
+	var out []string
+	for _, kn := range kernels {
+		inner, err := extractElioBody(string(source[kn.StartByte():kn.EndByte()]))
+		if err != nil {
+			return "", err
+		}
+		spec, err := parseElioSource(inner)
+		if err != nil {
+			return "", err
+		}
+		switch t {
+		case "wgsl":
+			out = append(out, emitElioWGSL(spec))
+		case "glsl":
+			out = append(out, emitElioGLSL(spec))
+		case "metal":
+			out = append(out, emitElioMetal(spec))
+		default:
+			return "", fmt.Errorf("unknown elio target %q (expected wgsl, glsl, or metal)", target)
+		}
+	}
+	return strings.Join(out, "\n"), nil
 }
 
 func emitElioMetal(s *elioKernelSpec) string {

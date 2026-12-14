@@ -26,6 +26,7 @@ type SQLTableSchema struct {
 type SQLSimulationResult struct {
 	ParameterizedSQL string
 	Args             []string
+	BoundParams      []string
 	Plan             []string
 	Columns          []string
 	Rows             [][]string
@@ -41,7 +42,9 @@ func (r *SQLSimulationResult) FormatHoverMarkdown() string {
 	b.WriteString("### SQL Query Preview\n```sql\n")
 	b.WriteString(r.ParameterizedSQL)
 	b.WriteString("\n```\n")
-	if len(r.Args) > 0 {
+	if len(r.BoundParams) > 0 {
+		fmt.Fprintf(&b, "- **Params**: `%s`\n", strings.Join(r.BoundParams, "`, `"))
+	} else if len(r.Args) > 0 {
 		fmt.Fprintf(&b, "- **Params**: `%s`\n", strings.Join(r.Args, "`, `"))
 	}
 	if r.Err != nil {
@@ -82,10 +85,14 @@ func fwSQLQueryPointerType() Type {
 			},
 		},
 		Methods: map[string]*FuncType{
-			"QuestionSQL": {Results: []Type{Primitive("string")}},
-			"Query":       {Params: []Type{&PointerType{Elem: &NamedType{Pkg: "sql", Name: "DB"}}}, Results: []Type{&PointerType{Elem: &NamedType{Pkg: "sql", Name: "Rows"}}, Primitive("error")}},
-			"QueryRow":    {Params: []Type{&PointerType{Elem: &NamedType{Pkg: "sql", Name: "DB"}}}, Results: []Type{&PointerType{Elem: &NamedType{Pkg: "sql", Name: "Row"}}}},
-			"Exec":        {Params: []Type{&PointerType{Elem: &NamedType{Pkg: "sql", Name: "DB"}}}, Results: []Type{&NamedType{Pkg: "sql", Name: "Result"}, Primitive("error")}},
+			"QuestionSQL":     {Results: []Type{Primitive("string")}},
+			"Explain":         {Results: []Type{Primitive("string")}},
+			"Query":           {Params: []Type{&PointerType{Elem: &NamedType{Pkg: "sql", Name: "DB"}}}, Results: []Type{&PointerType{Elem: &NamedType{Pkg: "sql", Name: "Rows"}}, Primitive("error")}},
+			"QueryContext":    {Params: []Type{&NamedType{Pkg: "context", Name: "Context"}, &PointerType{Elem: &NamedType{Pkg: "sql", Name: "DB"}}}, Results: []Type{&PointerType{Elem: &NamedType{Pkg: "sql", Name: "Rows"}}, Primitive("error")}},
+			"QueryRow":        {Params: []Type{&PointerType{Elem: &NamedType{Pkg: "sql", Name: "DB"}}}, Results: []Type{&PointerType{Elem: &NamedType{Pkg: "sql", Name: "Row"}}}},
+			"QueryRowContext": {Params: []Type{&NamedType{Pkg: "context", Name: "Context"}, &PointerType{Elem: &NamedType{Pkg: "sql", Name: "DB"}}}, Results: []Type{&PointerType{Elem: &NamedType{Pkg: "sql", Name: "Row"}}}},
+			"Exec":            {Params: []Type{&PointerType{Elem: &NamedType{Pkg: "sql", Name: "DB"}}}, Results: []Type{&NamedType{Pkg: "sql", Name: "Result"}, Primitive("error")}},
+			"ExecContext":     {Params: []Type{&NamedType{Pkg: "context", Name: "Context"}, &PointerType{Elem: &NamedType{Pkg: "sql", Name: "DB"}}}, Results: []Type{&NamedType{Pkg: "sql", Name: "Result"}, Primitive("error")}},
 		},
 	}
 	return &PointerType{Elem: t}
@@ -1265,6 +1272,9 @@ func sampleCellValue(cName, colType string, rowIdx, _ int, names, statuses, titl
 		return simVal{isBool: true, b: rowIdx%2 == 0}
 	case strings.Contains(colType, "int") || strings.Contains(colType, "float") ||
 		low == "amount" || low == "total" || low == "price" || low == "count" || low == "age" || low == "port":
+		if low == "age" {
+			return simVal{isNum: true, num: float64(22 + rowIdx*7)}
+		}
 		if strings.Contains(colType, "float") || low == "amount" || low == "total" || low == "price" {
 			return simVal{isNum: true, num: float64((rowIdx + 1) * 25)}
 		}
@@ -1273,7 +1283,10 @@ func sampleCellValue(cName, colType string, rowIdx, _ int, names, statuses, titl
 		return simVal{str: names[rowIdx%len(names)]}
 	case low == "email":
 		return simVal{str: names[rowIdx%len(names)] + "@m31.dev"}
-	case low == "status" || low == "role":
+	case low == "role":
+		roles := []string{"admin", "member", "admin", "viewer"}
+		return simVal{str: roles[rowIdx%len(roles)]}
+	case low == "status":
 		return simVal{str: statuses[rowIdx%len(statuses)]}
 	case low == "title":
 		return simVal{str: titles[rowIdx%len(titles)]}
@@ -1283,10 +1296,26 @@ func sampleCellValue(cName, colType string, rowIdx, _ int, names, statuses, titl
 }
 
 func inferSampleParamValues(args []string) map[string]simVal {
+	out, _ := inferSampleParamValuesWithBindings(args, nil)
+	return out
+}
+
+func inferSampleParamValuesWithBindings(args []string, bindings map[string]simVal) (map[string]simVal, []string) {
 	out := make(map[string]simVal, len(args))
+	bound := make([]string, 0, len(args))
 	for i, arg := range args {
 		pname := fmt.Sprintf("$%d", i+1)
 		trim := strings.TrimSpace(arg)
+		if bv, ok := bindings[trim]; ok {
+			out[pname] = bv
+			if bv.isNum || bv.isBool {
+				bound = append(bound, fmt.Sprintf("%s=%s", trim, bv.display()))
+			} else {
+				bound = append(bound, fmt.Sprintf("%s=%q", trim, bv.str))
+			}
+			continue
+		}
+		bound = append(bound, trim)
 		if v, err := strconv.ParseFloat(trim, 64); err == nil {
 			out[pname] = simVal{isNum: true, num: v}
 			continue
@@ -1303,6 +1332,8 @@ func inferSampleParamValues(args []string) map[string]simVal {
 		switch {
 		case strings.Contains(low, "id") || strings.Contains(low, "limit") || strings.Contains(low, "min") || strings.Contains(low, "max") || strings.Contains(low, "count") || strings.Contains(low, "age"):
 			out[pname] = simVal{isNum: true, num: 1}
+		case strings.Contains(low, "role"):
+			out[pname] = simVal{str: "admin"}
 		case strings.Contains(low, "status"):
 			out[pname] = simVal{str: "active"}
 		case strings.Contains(low, "name"):
@@ -1311,10 +1342,92 @@ func inferSampleParamValues(args []string) map[string]simVal {
 			out[pname] = simVal{str: "active", isNum: true, num: 1}
 		}
 	}
-	return out
+	return out, bound
+}
+
+func parseLiteralSimVal(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte) (simVal, bool) {
+	if n == nil || lang == nil {
+		return simVal{}, false
+	}
+	txt := strings.TrimSpace(string(src[n.StartByte():n.EndByte()]))
+	switch n.Type(lang) {
+	case "interpreted_string_literal", "raw_string_literal":
+		if u, err := strconv.Unquote(txt); err == nil {
+			return simVal{str: u}, true
+		}
+	case "int_literal", "float_literal":
+		if f, err := strconv.ParseFloat(strings.ReplaceAll(txt, "_", ""), 64); err == nil {
+			return simVal{isNum: true, num: f}, true
+		}
+	case "unary_expression":
+		if strings.HasPrefix(txt, "-") {
+			if f, err := strconv.ParseFloat(strings.TrimSpace(txt), 64); err == nil {
+				return simVal{isNum: true, num: f}, true
+			}
+		}
+	case "true":
+		return simVal{isBool: true, b: true}, true
+	case "false":
+		return simVal{isBool: true, b: false}, true
+	}
+	return simVal{}, false
+}
+
+func collectLocalSQLBindings(root, sqlNode *gotreesitter.Node, lang *gotreesitter.Language, src []byte) map[string]simVal {
+	if root == nil || sqlNode == nil || lang == nil {
+		return nil
+	}
+	cutoff := sqlNode.StartByte()
+	bindings := make(map[string]simVal)
+	var walk func(n *gotreesitter.Node)
+	walk = func(n *gotreesitter.Node) {
+		if n == nil || n.StartByte() >= cutoff {
+			return
+		}
+		switch n.Type(lang) {
+		case "let_declaration":
+			nameN := n.ChildByFieldName("name", lang)
+			valN := n.ChildByFieldName("value", lang)
+			if nameN != nil && valN != nil {
+				if sv, ok := parseLiteralSimVal(valN, lang, src); ok {
+					bindings[strings.TrimSpace(string(src[nameN.StartByte():nameN.EndByte()]))] = sv
+				}
+			}
+		case "short_var_declaration", "var_spec", "const_spec":
+			left := n.ChildByFieldName("left", lang)
+			right := n.ChildByFieldName("right", lang)
+			if left == nil {
+				left = n.ChildByFieldName("name", lang)
+			}
+			if right == nil {
+				right = n.ChildByFieldName("value", lang)
+			}
+			if left != nil && right != nil {
+				lv := right
+				if lv.Type(lang) == "expression_list" && lv.NamedChildCount() == 1 {
+					lv = lv.NamedChild(0)
+				}
+				if sv, ok := parseLiteralSimVal(lv, lang, src); ok {
+					lname := strings.TrimSpace(string(src[left.StartByte():left.EndByte()]))
+					if isSimpleIdent(lname) {
+						bindings[lname] = sv
+					}
+				}
+			}
+		}
+		for i := 0; i < int(n.NamedChildCount()); i++ {
+			walk(n.NamedChild(i))
+		}
+	}
+	walk(root)
+	return bindings
 }
 
 func SimulateSQLQuery(rawSQLToken string, schemas map[string]*SQLTableSchema) *SQLSimulationResult {
+	return SimulateSQLQueryWithBindings(rawSQLToken, schemas, nil)
+}
+
+func SimulateSQLQueryWithBindings(rawSQLToken string, schemas map[string]*SQLTableSchema, bindings map[string]simVal) *SQLSimulationResult {
 	paramSQL, args, err := extractSQLTemplateParams(rawSQLToken)
 	res := &SQLSimulationResult{ParameterizedSQL: paramSQL, Args: args}
 	if err != nil {
@@ -1330,7 +1443,8 @@ func SimulateSQLQuery(rawSQLToken string, schemas map[string]*SQLTableSchema) *S
 		res.Err = err
 		return res
 	}
-	paramVals := inferSampleParamValues(args)
+	paramVals, boundParams := inferSampleParamValuesWithBindings(args, bindings)
+	res.BoundParams = boundParams
 
 	if stmt.kind != "SELECT" {
 		cols, rows := buildSampleTable(stmt.fromTable, schemas[stmt.fromTable])
@@ -1801,14 +1915,54 @@ func evalSQLPredicate(e sqlExpr, r simRow, params map[string]simVal) bool {
 	return false
 }
 
-// PreviewSQLAtNode simulates a sql_query node for LSP hover using schemas from the AST.
+// PreviewSQLAtNode simulates a sql_query node for LSP hover using schemas and
+// nearby literal bindings from the AST.
 func PreviewSQLAtNode(root, sqlNode *gotreesitter.Node, lang *gotreesitter.Language, src []byte, _ *TypeEnv) string {
 	if sqlNode == nil || lang == nil {
 		return ""
 	}
 	schemas := CollectSQLSchemas(root, lang, src)
-	sim := SimulateSQLQuery(string(src[sqlNode.StartByte():sqlNode.EndByte()]), schemas)
+	bindings := collectLocalSQLBindings(root, sqlNode, lang, src)
+	sim := SimulateSQLQueryWithBindings(string(src[sqlNode.StartByte():sqlNode.EndByte()]), schemas, bindings)
 	return sim.FormatHoverMarkdown()
+}
+
+// FormatSchemaHover renders Markdown column/key documentation for a schema! block or table.
+func FormatSchemaHover(node *gotreesitter.Node, lang *gotreesitter.Language, src []byte) string {
+	if node == nil || lang == nil {
+		return ""
+	}
+	schemas := CollectSQLSchemas(node, lang, src)
+	if len(schemas) == 0 {
+		return ""
+	}
+	names := make([]string, 0, len(schemas))
+	for k := range schemas {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	var b strings.Builder
+	b.WriteString("### Embedded SQL Schema\n\n")
+	for _, name := range names {
+		tbl := schemas[name]
+		fmt.Fprintf(&b, "**Table `%s`**\n\n| Column | Type | Constraint |\n| --- | --- | --- |\n", tbl.Name)
+		for _, c := range tbl.Columns {
+			var cons []string
+			if c.PK {
+				cons = append(cons, "PRIMARY KEY")
+			}
+			if c.FK != "" {
+				cons = append(cons, "FK → `"+c.FK+"`")
+			}
+			cStr := "-"
+			if len(cons) > 0 {
+				cStr = strings.Join(cons, ", ")
+			}
+			fmt.Fprintf(&b, "| `%s` | `%s` | %s |\n", c.Name, c.GoType, cStr)
+		}
+		b.WriteByte('\n')
+	}
+	return b.String()
 }
 
 func (t *fwTranspiler) collectSQLSchemasOnce() map[string]*SQLTableSchema {
@@ -1865,6 +2019,7 @@ func (t *fwTranspiler) emitSQLQuery(n *gotreesitter.Node) string {
 
 	t.needsSQLHelper = true
 	t.needsSQL = true
+	t.needsContext = true
 	t.needsStrings = true
 	t.needsFmt = true
 

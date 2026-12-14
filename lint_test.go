@@ -605,3 +605,16 @@ func TestLintDestructuringAndFStringAndGuardedWildcard(t *testing.T) {
 		}
 	}
 }
+
+func TestLintEmbeddedSQLAndGSXInterpolationsNotUnused(t *testing.T) {
+	source := []byte("package main\n\nschema! {\n\ttable users {\n\t\tid: int, pk\n\t\trole: text\n\t\tage: int\n\t}\n}\n\nfn check(items []string) {\n\tlet role = \"admin\"\n\tlet minAge = 21\n\tlet q = sql`SELECT id FROM users WHERE role = {role} AND age >= {minAge}`\n\t_ = q\n\tlet title = \"Dashboard\"\n\tlet attrs = map[string]string{\"data-mode\": \"live\"}\n\tlet ui = gsx`<section {...attrs}><h1>{title}</h1><ul>{[<li>{it}</li> for it in items]}</ul></section>`\n\t_ = ui\n}\n")
+	diags, err := Lint(source)
+	if err != nil {
+		t.Fatalf("lint: %v", err)
+	}
+	for _, d := range diags {
+		if d.Rule == "unused-let" {
+			t.Errorf("false positive unused-let on embedded sql/gsx interpolation: %+v", d)
+		}
+	}
+}

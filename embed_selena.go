@@ -14,13 +14,14 @@ func fwSelenaShaderPointerType() Type {
 }
 
 type selenaParam struct {
-	name       string
-	typ        string
-	defaultVal string
-	offset     int
-	size       int
-	align      int
-	isSampler  bool
+	name          string
+	typ           string
+	defaultVal    string
+	defaultFloats []float32
+	offset        int
+	size          int
+	align         int
+	isSampler     bool
 }
 
 type selenaFn struct {
@@ -112,28 +113,46 @@ func parseSelenaSource(src string) (*selenaUnit, error) {
 			}
 			// Inherit parent params/methods when extends is specified
 			if mat.extends != "" {
-				if base, ok := matByName[mat.extends]; ok {
-					var merged []selenaParam
-					seen := make(map[string]bool)
-					for _, bp := range base.params {
-						merged = append(merged, bp)
-						seen[bp.name] = true
+				base, ok := matByName[mat.extends]
+				if !ok {
+					return nil, fmt.Errorf("material %s extends unknown material %q", mat.name, mat.extends)
+				}
+				var merged []selenaParam
+				seen := make(map[string]bool)
+				for _, bp := range base.params {
+					merged = append(merged, bp)
+					seen[bp.name] = true
+				}
+				for _, cp := range mat.params {
+					if !seen[cp.name] {
+						merged = append(merged, cp)
+						seen[cp.name] = true
 					}
-					for _, cp := range mat.params {
-						if !seen[cp.name] {
-							merged = append(merged, cp)
-							seen[cp.name] = true
+				}
+				mat.params = merged
+				// Inherit base helper functions not redefined on child
+				if len(base.funcs) > 0 {
+					childFns := make(map[string]bool, len(mat.funcs))
+					for _, fn := range mat.funcs {
+						childFns[fn.name] = true
+					}
+					var mergedFns []selenaFn
+					for _, bfn := range base.funcs {
+						if !childFns[bfn.name] {
+							mergedFns = append(mergedFns, bfn)
 						}
 					}
-					mat.params = merged
-					if mat.surfaceBody == "" && base.surfaceBody != "" {
-						mat.surfaceArg = base.surfaceArg
-						mat.surfaceBody = base.surfaceBody
-					}
-					if mat.vertexBody == "" && base.vertexBody != "" {
-						mat.vertexArg = base.vertexArg
-						mat.vertexBody = base.vertexBody
-					}
+					mat.funcs = append(mergedFns, mat.funcs...)
+				}
+				if mat.surfaceBody == "" && base.surfaceBody != "" {
+					mat.surfaceArg = base.surfaceArg
+					mat.surfaceBody = base.surfaceBody
+				} else if base.surfaceBody != "" && strings.Contains(mat.surfaceBody, "super.surface(") {
+					applySelenaSuperSurface(&mat, base)
+				}
+				if mat.vertexBody == "" && base.vertexBody != "" {
+					mat.vertexArg = base.vertexArg
+					mat.vertexBody = base.vertexBody
 				}
 			}
 			computeSelenaStd140(&mat)
@@ -352,12 +371,13 @@ func (p *selenaParser) parseMaterial() (selenaMaterial, error) {
 				p.pos++
 			}
 			mat.params = append(mat.params, selenaParam{
-				name:       pname,
-				typ:        ptype,
-				defaultVal: defVal,
-				size:       sz,
-				align:      al,
-				isSampler:  isSamp,
+				name:          pname,
+				typ:           ptype,
+				defaultVal:    defVal,
+				defaultFloats: parseSelenaDefaultFloats(defVal),
+				size:          sz,
+				align:         al,
+				isSampler:     isSamp,
 			})
 		case "fn":
 			p.readIdent()
@@ -691,11 +711,158 @@ func (t *fwTranspiler) emitSelenaShader(n *gotreesitter.Node) string {
 
 	var paramEntries []string
 	for _, p := range m.params {
-		paramEntries = append(paramEntries, fmt.Sprintf("{Name: %s, Type: %s, Offset: %d, Size: %d, Align: %d}",
-			strconv.Quote(p.name), strconv.Quote(p.typ), p.offset, p.size, p.align))
+		var defPart string
+		if len(p.defaultFloats) > 0 {
+			fs := make([]string, len(p.defaultFloats))
+			for i, fv := range p.defaultFloats {
+				fs[i] = strconv.FormatFloat(float64(fv), 'g', -1, 32)
+			}
+			defPart = ", Defaults: []float32{" + strings.Join(fs, ", ") + "}"
+		}
+		paramEntries = append(paramEntries, fmt.Sprintf("{Name: %s, Type: %s, Offset: %d, Size: %d, Align: %d%s}",
+			strconv.Quote(p.name), strconv.Quote(p.typ), p.offset, p.size, p.align, defPart))
 	}
 	return fmt.Sprintf("&_fwSelenaShader{Name: %s, WGSL: %s, GLSL: %s, Metal: %s, GLES: %s, UniformSize: %d, Params: []_fwSelenaParam{%s}}",
 		strconv.Quote(m.name), strconv.Quote(wgsl), strconv.Quote(glsl), strconv.Quote(metal), strconv.Quote(gles), m.uniformSize, strings.Join(paramEntries, ", "))
+}
+
+func parseSelenaDefaultFloats(def string) []float32 {
+	trim := strings.TrimSpace(def)
+	if trim == "" {
+		return nil
+	}
+	if trim == "true" {
+		return []float32{1}
+	}
+	if trim == "false" {
+		return []float32{0}
+	}
+	if f, err := strconv.ParseFloat(trim, 32); err == nil {
+		return []float32{float32(f)}
+	}
+	open := strings.IndexByte(trim, '(')
+	closeIdx := strings.LastIndexByte(trim, ')')
+	if open > 0 && closeIdx > open {
+		inner := trim[open+1 : closeIdx]
+		parts := strings.Split(inner, ",")
+		out := make([]float32, 0, len(parts))
+		for _, pt := range parts {
+			f, err := strconv.ParseFloat(strings.TrimSpace(pt), 32)
+			if err != nil {
+				return nil
+			}
+			out = append(out, float32(f))
+		}
+		return out
+	}
+	return nil
+}
+
+func applySelenaSuperSurface(child *selenaMaterial, base selenaMaterial) {
+	lines := strings.Split(strings.TrimSpace(base.surfaceBody), "\n")
+	var nonEmpty []string
+	for _, l := range lines {
+		if tr := strings.TrimSpace(l); tr != "" {
+			nonEmpty = append(nonEmpty, tr)
+		}
+	}
+	if len(nonEmpty) == 1 && strings.HasPrefix(nonEmpty[0], "return ") {
+		expr := strings.TrimSuffix(strings.TrimSpace(strings.TrimPrefix(nonEmpty[0], "return ")), ";")
+		matBody := child.surfaceBody
+		for {
+			idx := strings.Index(matBody, "super.surface(")
+			if idx < 0 {
+				break
+			}
+			end := strings.IndexByte(matBody[idx:], ')')
+			if end < 0 {
+				break
+			}
+			callArg := strings.TrimSpace(matBody[idx+len("super.surface(") : idx+end])
+			inlined := expr
+			if base.surfaceArg != "" && callArg != "" && base.surfaceArg != callArg {
+				inlined = rewriteIdentTokens(inlined, map[string]string{base.surfaceArg: callArg})
+			}
+			matBody = matBody[:idx] + "(" + inlined + ")" + matBody[idx+end+1:]
+		}
+		child.surfaceBody = matBody
+		return
+	}
+	helperName := "_super_" + base.name + "_surface"
+	argDecl := ""
+	if base.surfaceArg != "" {
+		argDecl = base.surfaceArg + " : vec3<f32>"
+	}
+	child.funcs = append(child.funcs, selenaFn{
+		name:       helperName,
+		params:     argDecl,
+		returnType: "color",
+		body:       base.surfaceBody,
+	})
+	child.surfaceBody = strings.ReplaceAll(child.surfaceBody, "super.surface(", helperName+"(")
+}
+
+// ExtractSelenaTarget compiles every selena`...` shader in source to the given
+// target language ("wgsl", "glsl", "metal", or "gles").
+func ExtractSelenaTarget(source []byte, target string) (string, error) {
+	lang, err := getFWLanguage()
+	if err != nil {
+		return "", err
+	}
+	parser := gotreesitter.NewParser(lang)
+	tree, err := parser.Parse(source)
+	if err != nil {
+		return "", err
+	}
+	defer tree.Release()
+	root := tree.RootNode()
+	var shaders []*gotreesitter.Node
+	var collect func(n *gotreesitter.Node)
+	collect = func(n *gotreesitter.Node) {
+		if n == nil {
+			return
+		}
+		if n.Type(lang) == "selena_shader" {
+			shaders = append(shaders, n)
+			return
+		}
+		for i := 0; i < int(n.NamedChildCount()); i++ {
+			collect(n.NamedChild(i))
+		}
+	}
+	collect(root)
+	if len(shaders) == 0 {
+		return "", fmt.Errorf("no selena`...` shader blocks found")
+	}
+	t := strings.ToLower(strings.TrimSpace(target))
+	if t == "" {
+		t = "wgsl"
+	}
+	var out []string
+	for _, sh := range shaders {
+		inner, err := extractSelenaBody(string(source[sh.StartByte():sh.EndByte()]))
+		if err != nil {
+			return "", err
+		}
+		unit, err := parseSelenaSource(inner)
+		if err != nil {
+			return "", err
+		}
+		m := unit.primary
+		switch t {
+		case "wgsl":
+			out = append(out, emitSelenaWGSL(m))
+		case "glsl":
+			out = append(out, emitSelenaGLSL(m, false))
+		case "gles":
+			out = append(out, emitSelenaGLSL(m, true))
+		case "metal":
+			out = append(out, emitSelenaMetal(m))
+		default:
+			return "", fmt.Errorf("unknown selena target %q (expected wgsl, glsl, metal, or gles)", target)
+		}
+	}
+	return strings.Join(out, "\n"), nil
 }
 
 // --- LSP Hover Preview ---

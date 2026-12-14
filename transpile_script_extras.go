@@ -828,13 +828,107 @@ func resolveFWCmdMethod(objType Type, methodName string) (Type, bool) {
 		return &FuncType{Results: []Type{&NamedType{Name: "_fwCmdResult"}, Primitive("error")}}, true
 	case "Decode":
 		return &FuncType{Params: []Type{Primitive("any")}, Results: []Type{Primitive("error")}}, true
-	case "Run", "Quiet":
+	case "Run", "Quiet", "Stream":
 		return &FuncType{Results: []Type{Primitive("error")}}, true
+	case "Tee":
+		return &FuncType{Results: []Type{&NamedType{Name: "_fwCmdResult"}, Primitive("error")}}, true
+	case "Combined":
+		return &FuncType{Results: []Type{Primitive("string"), Primitive("error")}}, true
+	case "JSON":
+		return &FuncType{Results: []Type{&MapType{Key: Primitive("string"), Value: Primitive("any")}, Primitive("error")}}, true
+	case "Dig":
+		return &FuncType{Params: []Type{Primitive("any")}, Results: []Type{Primitive("any"), Primitive("error")}}, true
+	case "DigString":
+		return &FuncType{Params: []Type{Primitive("any")}, Results: []Type{Primitive("string"), Primitive("error")}}, true
+	case "DigInt":
+		return &FuncType{Params: []Type{Primitive("any")}, Results: []Type{Primitive("int"), Primitive("error")}}, true
 	case "Ok":
 		return &FuncType{Results: []Type{Primitive("bool")}}, true
 	default:
 		return nil, false
 	}
+}
+
+func fwPolyglotTypeName(typ Type) string {
+	if ptr, ok := typ.(*PointerType); ok {
+		typ = ptr.Elem
+	}
+	if named, ok := typ.(*NamedType); ok && named.Pkg == "" {
+		return named.Name
+	}
+	return ""
+}
+
+func resolveFWPolyglotMember(objType Type, memberName string) (Type, bool) {
+	switch fwPolyglotTypeName(objType) {
+	case "_fwSQLQuery":
+		sqlDB := &PointerType{Elem: &NamedType{Pkg: "sql", Name: "DB"}}
+		ctxType := &NamedType{Pkg: "context", Name: "Context"}
+		switch memberName {
+		case "SQL":
+			return Primitive("string"), true
+		case "Args":
+			return &SliceType{Elem: Primitive("any")}, true
+		case "QuestionSQL", "Explain":
+			return &FuncType{Results: []Type{Primitive("string")}}, true
+		case "Query":
+			return &FuncType{Params: []Type{sqlDB}, Results: []Type{&PointerType{Elem: &NamedType{Pkg: "sql", Name: "Rows"}}, Primitive("error")}}, true
+		case "QueryContext":
+			return &FuncType{Params: []Type{ctxType, sqlDB}, Results: []Type{&PointerType{Elem: &NamedType{Pkg: "sql", Name: "Rows"}}, Primitive("error")}}, true
+		case "QueryRow":
+			return &FuncType{Params: []Type{sqlDB}, Results: []Type{&PointerType{Elem: &NamedType{Pkg: "sql", Name: "Row"}}}}, true
+		case "QueryRowContext":
+			return &FuncType{Params: []Type{ctxType, sqlDB}, Results: []Type{&PointerType{Elem: &NamedType{Pkg: "sql", Name: "Row"}}}}, true
+		case "Exec":
+			return &FuncType{Params: []Type{sqlDB}, Results: []Type{&NamedType{Pkg: "sql", Name: "Result"}, Primitive("error")}}, true
+		case "ExecContext":
+			return &FuncType{Params: []Type{ctxType, sqlDB}, Results: []Type{&NamedType{Pkg: "sql", Name: "Result"}, Primitive("error")}}, true
+		}
+	case "_fwGSXNode":
+		switch memberName {
+		case "Tag", "Text":
+			return Primitive("string"), true
+		case "Raw", "IsFragment":
+			return Primitive("bool"), true
+		case "Attrs":
+			return &SliceType{Elem: Primitive("[2]string")}, true
+		case "Children":
+			return &SliceType{Elem: fwGSXNodePointerType()}, true
+		case "Render", "String":
+			return &FuncType{Results: []Type{Primitive("string")}}, true
+		case "WriteTo":
+			return &FuncType{Params: []Type{&NamedType{Pkg: "io", Name: "Writer"}}, Results: []Type{Primitive("int64"), Primitive("error")}}, true
+		}
+	case "_fwSelenaShader":
+		switch memberName {
+		case "Name", "WGSL", "GLSL", "Metal", "GLES":
+			return Primitive("string"), true
+		case "UniformSize":
+			return Primitive("int"), true
+		case "Params":
+			return &SliceType{Elem: &NamedType{Name: "_fwSelenaParam"}}, true
+		case "Pack":
+			return &FuncType{Params: []Type{&MapType{Key: Primitive("string"), Value: Primitive("any")}}, Results: []Type{&SliceType{Elem: Primitive("byte")}, Primitive("error")}}, true
+		}
+	case "_fwElioKernel":
+		switch memberName {
+		case "Name", "WGSL", "GLSL", "Metal":
+			return Primitive("string"), true
+		case "Workgroup":
+			return Primitive("[3]uint32"), true
+		case "Bindings":
+			return &SliceType{Elem: &NamedType{Name: "_fwElioBinding"}}, true
+		case "GatherEligible":
+			return Primitive("bool"), true
+		case "GatherReasons":
+			return &SliceType{Elem: Primitive("string")}, true
+		case "DispatchGroups":
+			return &FuncType{Params: []Type{Primitive("uint32"), Primitive("uint32"), Primitive("uint32")}, Results: []Type{Primitive("[3]uint32")}}, true
+		case "ValidateDispatch":
+			return &FuncType{Params: []Type{Primitive("uint32"), Primitive("uint32"), Primitive("uint32")}, Results: []Type{Primitive("error")}}, true
+		}
+	}
+	return nil, false
 }
 
 // isResultType checks if typ is Result[T] and returns T (may be nil if unknown).

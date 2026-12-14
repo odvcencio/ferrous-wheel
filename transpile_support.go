@@ -993,6 +993,156 @@ func (c *_fwCmd) Quiet() error {
 func (c *_fwCmd) Ok() bool {
 	return c.Quiet() == nil
 }
+
+func (c *_fwCmd) Stream() error {
+	return c.Run()
+}
+
+func (c *_fwCmd) Tee() (_fwCmdResult, error) {
+	if c.prev != nil {
+		var stdout bytes.Buffer
+		stderrStr, code, err := c.runPipeline(io.MultiWriter(os.Stdout, &stdout), true)
+		return _fwCmdResult{
+			Stdout:   stdout.String(),
+			Stderr:   stderrStr,
+			ExitCode: code,
+		}, err
+	}
+	cmd, cancel, err := c.prepare()
+	if err != nil {
+		return _fwCmdResult{ExitCode: -1}, err
+	}
+	defer cancel()
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = io.MultiWriter(os.Stdout, &stdout)
+	cmd.Stderr = io.MultiWriter(os.Stderr, &stderr)
+	if c.stdin == nil {
+		cmd.Stdin = os.Stdin
+	}
+	runErr := cmd.Run()
+	res := _fwCmdResult{
+		Stdout:   stdout.String(),
+		Stderr:   stderr.String(),
+		ExitCode: 0,
+	}
+	if runErr != nil {
+		res.ExitCode = -1
+		if exitErr, ok := runErr.(*exec.ExitError); ok {
+			res.ExitCode = exitErr.ExitCode()
+		}
+		return res, c.formatErr(runErr, res.Stderr)
+	}
+	return res, nil
+}
+
+func (c *_fwCmd) Combined() (string, error) {
+	if c.prev != nil {
+		var stdout bytes.Buffer
+		stderrStr, _, err := c.runPipeline(&stdout, false)
+		return strings.TrimSpace(stdout.String() + stderrStr), err
+	}
+	cmd, cancel, err := c.prepare()
+	if err != nil {
+		return "", err
+	}
+	defer cancel()
+	out, runErr := cmd.CombinedOutput()
+	text := strings.TrimSpace(string(out))
+	if runErr != nil {
+		return text, c.formatErr(runErr, text)
+	}
+	return text, nil
+}
+
+func (c *_fwCmd) JSON() (map[string]any, error) {
+	var out map[string]any
+	if err := c.Decode(&out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func _fwDigValue(cur any, path ...any) (any, error) {
+	for _, seg := range path {
+		switch node := cur.(type) {
+		case map[string]any:
+			key, ok := seg.(string)
+			if !ok {
+				return nil, fmt.Errorf("expected string key for map, got %T", seg)
+			}
+			next, exists := node[key]
+			if !exists {
+				return nil, fmt.Errorf("missing key %q", key)
+			}
+			cur = next
+		case []any:
+			var idx int
+			switch v := seg.(type) {
+			case int:
+				idx = v
+			case int64:
+				idx = int(v)
+			case uint:
+				idx = int(v)
+			default:
+				return nil, fmt.Errorf("expected int index for slice, got %T", seg)
+			}
+			if idx < 0 || idx >= len(node) {
+				return nil, fmt.Errorf("slice index %d out of range [0:%d)", idx, len(node))
+			}
+			cur = node[idx]
+		default:
+			return nil, fmt.Errorf("cannot index %T at %v", cur, seg)
+		}
+	}
+	return cur, nil
+}
+
+func (c *_fwCmd) Dig(path ...any) (any, error) {
+	raw, err := c.Bytes()
+	if err != nil {
+		return nil, err
+	}
+	var root any
+	if err := json.Unmarshal(raw, &root); err != nil {
+		return nil, err
+	}
+	return _fwDigValue(root, path...)
+}
+
+func (c *_fwCmd) DigString(path ...any) (string, error) {
+	v, err := c.Dig(path...)
+	if err != nil {
+		return "", err
+	}
+	s, ok := v.(string)
+	if !ok {
+		return "", fmt.Errorf("expected string at %v, got %T", path, v)
+	}
+	return s, nil
+}
+
+func (c *_fwCmd) DigInt(path ...any) (int, error) {
+	v, err := c.Dig(path...)
+	if err != nil {
+		return 0, err
+	}
+	switch n := v.(type) {
+	case float64:
+		if float64(int(n)) != n {
+			return 0, fmt.Errorf("expected integer at %v, got %v", path, n)
+		}
+		return int(n), nil
+	case int:
+		return n, nil
+	case int64:
+		return int(n), nil
+	case uint:
+		return int(n), nil
+	default:
+		return 0, fmt.Errorf("expected integer at %v, got %T", path, v)
+	}
+}
 `
 
 const fwFlagSliceHelperDef = `
@@ -1237,6 +1387,7 @@ func (t *fwTranspiler) injectImports(code string) string {
 	}
 	if t.needsGSXHelper {
 		addNeeded("io")
+		addNeeded("sort")
 		addNeeded("strings")
 	}
 	if t.needsLogHelper {
@@ -1327,6 +1478,22 @@ func (q *_fwSQLQuery) QueryRow(db *sql.DB) *sql.Row {
 func (q *_fwSQLQuery) Exec(db *sql.DB) (sql.Result, error) {
 	return db.Exec(q.SQL, q.Args...)
 }
+
+func (q *_fwSQLQuery) QueryContext(ctx context.Context, db *sql.DB) (*sql.Rows, error) {
+	return db.QueryContext(ctx, q.SQL, q.Args...)
+}
+
+func (q *_fwSQLQuery) QueryRowContext(ctx context.Context, db *sql.DB) *sql.Row {
+	return db.QueryRowContext(ctx, q.SQL, q.Args...)
+}
+
+func (q *_fwSQLQuery) ExecContext(ctx context.Context, db *sql.DB) (sql.Result, error) {
+	return db.ExecContext(ctx, q.SQL, q.Args...)
+}
+
+func (q *_fwSQLQuery) Explain() string {
+	return fmt.Sprintf("%s args=%v", q.SQL, q.Args)
+}
 `
 
 const fwGSXHelperDef = `
@@ -1347,6 +1514,60 @@ var _fwGSXVoidTags = map[string]bool{
 
 func _fwGSXElem(tag string, attrs [][2]string, children ...*_fwGSXNode) *_fwGSXNode {
 	return &_fwGSXNode{Tag: tag, Attrs: attrs, Children: children}
+}
+
+func _fwGSXMergeAttrs(base [][2]string, spreads ...any) [][2]string {
+	idxByKey := make(map[string]int, len(base))
+	out := make([][2]string, 0, len(base))
+	setAttr := func(k, v string) {
+		if k == "" {
+			return
+		}
+		if idx, exists := idxByKey[k]; exists {
+			out[idx][1] = v
+			return
+		}
+		idxByKey[k] = len(out)
+		out = append(out, [2]string{k, v})
+	}
+	for _, pair := range base {
+		setAttr(pair[0], pair[1])
+	}
+	for _, sp := range spreads {
+		switch m := sp.(type) {
+		case [][2]string:
+			for _, pair := range m {
+				setAttr(pair[0], pair[1])
+			}
+		case map[string]string:
+			keys := make([]string, 0, len(m))
+			for k := range m {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				setAttr(k, m[k])
+			}
+		case map[string]any:
+			keys := make([]string, 0, len(m))
+			for k := range m {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				if b, ok := m[k].(bool); ok {
+					if b {
+						setAttr(k, "true")
+					} else {
+						setAttr(k, "false")
+					}
+					continue
+				}
+				setAttr(k, fmt.Sprint(m[k]))
+			}
+		}
+	}
+	return out
 }
 
 func _fwGSXFragment(children ...*_fwGSXNode) *_fwGSXNode {
@@ -1464,11 +1685,12 @@ func (n *_fwGSXNode) String() string {
 
 const fwSelenaHelperDef = `
 type _fwSelenaParam struct {
-	Name   string
-	Type   string
-	Offset int
-	Size   int
-	Align  int
+	Name     string
+	Type     string
+	Offset   int
+	Size     int
+	Align    int
+	Defaults []float32
 }
 
 type _fwSelenaShader struct {
@@ -1486,6 +1708,9 @@ func (s *_fwSelenaShader) Pack(values map[string]any) ([]byte, error) {
 	for _, p := range s.Params {
 		if p.Size == 0 {
 			continue
+		}
+		if len(p.Defaults) > 0 {
+			_ = _fwWriteStd140Value(buf[p.Offset:p.Offset+p.Size], p.Type, p.Defaults)
 		}
 		val, ok := values[p.Name]
 		if !ok {
@@ -1558,6 +1783,24 @@ func _fwWriteStd140Value(dst []byte, typ string, val any) error {
 		putF32(2, v[2])
 		putF32(3, v[3])
 		return nil
+	case [9]float32:
+		// std140 mat3 packs 3 vec3 columns at 16-byte stride (48 bytes)
+		for col := 0; col < 3; col++ {
+			for row := 0; row < 3; row++ {
+				putF32(col*4+row, v[col*3+row])
+			}
+		}
+		return nil
+	case [12]float32:
+		for i, x := range v {
+			putF32(i, x)
+		}
+		return nil
+	case [16]float32:
+		for i, x := range v {
+			putF32(i, x)
+		}
+		return nil
 	case []float32:
 		for i, x := range v {
 			putF32(i, x)
@@ -1619,6 +1862,16 @@ func (k *_fwElioKernel) DispatchGroups(totalX, totalY, totalZ uint32) [3]uint32 
 		ceilDiv(totalY, k.Workgroup[1]),
 		ceilDiv(totalZ, k.Workgroup[2]),
 	}
+}
+
+func (k *_fwElioKernel) ValidateDispatch(totalX, totalY, totalZ uint32) error {
+	if k.Workgroup[0] == 0 || k.Workgroup[1] == 0 || k.Workgroup[2] == 0 {
+		return fmt.Errorf("elio kernel %s has zero workgroup dimension", k.Name)
+	}
+	if totalX == 0 && totalY == 0 && totalZ == 0 {
+		return fmt.Errorf("elio kernel %s: zero-sized dispatch", k.Name)
+	}
+	return nil
 }
 `
 

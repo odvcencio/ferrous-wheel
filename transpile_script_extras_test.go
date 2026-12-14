@@ -132,6 +132,34 @@ fmt.Println(f"ENV:{len(found)}")
 	}
 }
 
+func TestShellCommandStreamTeeCombinedJSONAndDig(t *testing.T) {
+	fw := `let payload = "{\"meta\":{\"name\":\"pod-7\"},\"items\":[{\"replicas\":3},{\"replicas\":5}]}"
+let obj = $` + "`printf %s {payload}`" + `.JSON()?
+let firstName = $` + "`printf %s {payload}`" + `.DigString("meta", "name")?
+let secondRep = $` + "`printf %s {payload}`" + `.DigInt("items", 1, "replicas")?
+let comb = $` + "`sh -c 'echo out_line; echo err_line >&2'`" + `.Combined()?
+let teeRes = $` + "`printf tee_ok`" + `.Tee()?
+$` + "`printf stream_ok\\\\n`" + `.Stream()?
+fmt.Println("jsonName:", obj["meta"] != nil)
+fmt.Println("dig:", firstName, secondRep)
+fmt.Println("combHasBoth:", strings.Contains(comb, "out_line") && strings.Contains(comb, "err_line"))
+fmt.Println("tee:", teeRes.Stdout)
+`
+	stdout, stderr := compileAndRunFW(t, fw)
+	if !strings.Contains(stdout, "jsonName: true") {
+		t.Fatalf("expected jsonName: true in stdout=%q stderr=%q", stdout, stderr)
+	}
+	if !strings.Contains(stdout, "dig: pod-7 5") {
+		t.Fatalf("expected dig: pod-7 5 in stdout=%q", stdout)
+	}
+	if !strings.Contains(stdout, "combHasBoth: true") {
+		t.Fatalf("expected combHasBoth: true in stdout=%q", stdout)
+	}
+	if !strings.Contains(stdout, "tee: tee_ok") || !strings.Contains(stdout, "tee_ok") || !strings.Contains(stdout, "stream_ok") {
+		t.Fatalf("expected tee/stream output in stdout=%q", stdout)
+	}
+}
+
 func TestFlagsBlockDeclarativeAndLoggingHook(t *testing.T) {
 	fw := `flags! {
 	dry_run: bool = false, short: "n", "preview actions"

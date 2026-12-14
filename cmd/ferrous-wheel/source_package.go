@@ -372,13 +372,22 @@ func hasGoPackageHeader(src []byte) bool {
 
 type stagedFWPackage struct {
 	*fwSourcePackage
-	stageDir    string
-	buildDir    string
-	overlayPath string
-	source      []byte
-	goCode      string
-	sourcePath  string
-	cleanup     func()
+	stageDir            string
+	buildDir            string
+	buildInput          string
+	overlayPath         string
+	overlayReplacements map[string]string
+	source              []byte
+	goCode              string
+	sourcePath          string
+	cleanup             func()
+}
+
+func (s *stagedFWPackage) targetBuildInput() string {
+	if s.buildInput != "" {
+		return s.buildInput
+	}
+	return "."
 }
 
 func stageCLIInput(path string, target gobuild.Context) (*stagedFWPackage, error) {
@@ -431,13 +440,16 @@ func (s *stagedFWPackage) ensureBuildDir() error {
 	if s.buildDir != "" {
 		return nil
 	}
-	tmpDir, cleanup, err := writeTempProject(s.goCode, s.sourcePath)
+	proj, err := stageTempProject(s.goCode, s.sourcePath)
 	if err != nil {
 		return err
 	}
-	s.stageDir = tmpDir
-	s.buildDir = tmpDir
-	s.cleanup = cleanup
+	s.stageDir = proj.stageDir
+	s.buildDir = proj.buildDir
+	s.buildInput = proj.buildInput
+	s.overlayPath = proj.overlayPath
+	s.overlayReplacements = proj.overlayReplacements
+	s.cleanup = proj.cleanup
 	return nil
 }
 
@@ -457,17 +469,14 @@ func stageFWPackageWithPolicy(inputDir string, target gobuild.Context, check *lo
 			return nil, err
 		}
 	}
-	stageRoot := ""
-	stagePrefix := "fwrun-*"
-	if pkg.modulePath != "" {
-		stageRoot = pkg.moduleRoot
-		stagePrefix = ".ferrous-wheel-build-*"
-	}
-	stageDir, err := os.MkdirTemp(stageRoot, stagePrefix)
+	stageDir, err := os.MkdirTemp("", "ferrous-wheel-stage-*")
 	if err != nil {
 		return nil, fmt.Errorf("create stage directory: %w", err)
 	}
-	staged := &stagedFWPackage{fwSourcePackage: pkg, stageDir: stageDir, buildDir: pkg.dir}
+	if realStage, err := filepath.EvalSymlinks(stageDir); err == nil {
+		stageDir = realStage
+	}
+	staged := &stagedFWPackage{fwSourcePackage: pkg, stageDir: stageDir, buildDir: pkg.dir, buildInput: "."}
 	staged.cleanup = func() {
 		if err := os.RemoveAll(stageDir); err != nil {
 			fmt.Fprintf(os.Stderr, "error: remove staging directory: %v\n", err)
@@ -534,11 +543,15 @@ func (s *stagedFWPackage) stageLocalImports(target gobuild.Context, check *loade
 	if err := os.Mkdir(backingDir, 0o700); err != nil {
 		return fmt.Errorf("create generated source directory: %w", err)
 	}
-	replacements := make(map[string]string, len(pkg.files))
+	replacements := make(map[string]string, len(pkg.files)+len(s.overlayReplacements))
+	for k, v := range s.overlayReplacements {
+		replacements[k] = v
+	}
 	virtual := func(file fwPackageFile) string { return file.path + ".go" }
 	if err := writeGeneratedGo(pkg.files, backingDir, virtual, replacements); err != nil {
 		return err
 	}
+	s.overlayReplacements = replacements
 	s.overlayPath, err = writeGoOverlay(backingDir, replacements)
 	if err != nil {
 		return err

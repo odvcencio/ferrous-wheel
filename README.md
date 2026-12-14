@@ -61,14 +61,15 @@ exit code.
 ## Usage
 
 ```bash
+ferrous-wheel --help                                 # top-level help (or `-h` / `help <command>`)
 ferrous-wheel myfile.fw --arg value                # direct script shorthand (shebang-ready)
-ferrous-wheel run   myfile.fw                      # transpile + cached compile + execute
+ferrous-wheel run   myfile.fw arg1 --flag          # transpile + cached compile + execute (`--` optional)
 ferrous-wheel run   --watch myfile.fw              # re-run automatically on .fw changes
 ferrous-wheel run   --cwd ./work myfile.fw -- "two words"
 ferrous-wheel run   - -- arg1 < script.fw          # run a script from stdin
 ferrous-wheel -e    'fmt.Println(2 + 40)'          # inline one-liner (or `eval`)
 ferrous-wheel eval  --cwd ./work 'fmt.Println($`pwd`?)'
-ferrous-wheel test  ./pkg -v                       # run .fw + *_test.fw via go test overlay
+ferrous-wheel test  -v ./pkg                       # run .fw + *_test.fw (flags before or after target, or after `--`)
 ferrous-wheel emit  myfile.fw                      # transpile to Go on stdout (`-` for stdin)
 ferrous-wheel emit  --gsx myfile.fw                # emit native .gsx components and islands
 ferrous-wheel verify [--strict] myfile.fw          # run formal theorems, contracts, and lock analysis
@@ -84,9 +85,9 @@ ferrous-wheel version                              # print the release this bina
 ferrous-wheel lsp                                  # start language server
 ```
 
-`run` (and direct `ferrous-wheel <script.fw> [args]`) starts in the caller's working directory unless `--cwd` is set, forwards arguments, propagates signals to the child process group, and returns the script's exact exit code. Add `--watch` (`-w`) to automatically re-run on `.fw` edits. Single-file and inline runs cache compiled binaries by content, `go.mod`/`go.sum`, local module imports, and Go toolchain hash (override with `FW_CACHE_DIR` or disable with `FW_NO_CACHE=1`), so unchanged scripts start in milliseconds.
+`run` (and direct `ferrous-wheel <script.fw> [args]`) starts in the caller's working directory unless `--cwd` is set, forwards trailing arguments directly (`--` is optional after `<file.fw|dir>`), propagates signals to the child process group, and returns the script's exact exit code. All build/test staging stays out-of-tree under `$TMPDIR`, leaving zero `.ferrous-wheel-build` or `.ferrous-wheel-test-*` directories inside the repository. Add `--watch` (`-w`) to automatically re-run on `.fw` edits. Single-file and inline runs cache compiled binaries by content, `go.mod`/`go.sum`, local module imports, and Go toolchain hash (override with `FW_CACHE_DIR` or disable with `FW_NO_CACHE=1`), so unchanged scripts start in milliseconds.
 
-`test` transpiles `.fw` and `*_test.fw` files into an out-of-tree Go overlay (mapping `foo_test.fw` to `foo_fw_test.go`) and runs `go test` with any trailing flags (`-v`, `-run`, `-race`, etc.). `emit` writes standard Go source to stdout with a generated-file header (accepts `-` for stdin). `build` accepts `-o` for the output path. `fmt` formats `.fw` source files (tabs, operator spacing, match arm alignment, `flags!` fields). `lint` runs 19 built-in rules and reports diagnostics; errors block transpilation while warnings do not.
+`test` transpiles `.fw` and `*_test.fw` files into an out-of-tree Go overlay (mapping `foo_test.fw` to `foo_fw_test.go`) and runs `go test` with Go test flags passed before the target, after the target, or after `--` (`ferrous-wheel test -v ./scripts`). `emit` writes standard Go source to stdout with a generated-file header (accepts `-` for stdin). `build` accepts `-o` for the output path. `fmt` formats `.fw` source files (tabs, operator spacing, match arm alignment, `flags!` fields). `lint` runs 19 built-in rules and reports diagnostics; errors block transpilation while warnings do not.
 
 `package` checks the SHA-256 values of the running compiler and Go executable.
 It also checks the exact Go version. Pass `--go PATH` to select the Go
@@ -226,7 +227,7 @@ Multi-stage pipelines connect natively with `|` (wired directly via `os.Pipe()`,
 let top = ($`git log --format=%an` | $`sort` | $`uniq -c` | $`sort -rn` | $`head -5`)?
 ```
 
-Available execution methods: `.Text()`, `.Raw()`, `.Bytes()`, `.Lines()`, `.Output()`, `.Decode(&dst)`, `.Run()`, `.Quiet()`, `.Ok()`.
+Available execution methods: `.Text()`, `.Raw()`, `.Bytes()`, `.Lines()`, `.Combined()`, `.Output()`, `.Decode(&dst)`, `.JSON()`, `.Dig(path...)`, `.DigString(path...)`, `.DigInt(path...)`, `.Run()`, `.Stream()`, `.Tee()`, `.Quiet()`, `.Ok()`.
 Inside ``$`...` ``, double quotes group spaces while still interpolating `{expr}`, and single quotes preserve literal text.
 
 ### Duration, Byte-Size, and Hoisted Regex Literals
