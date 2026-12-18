@@ -90,7 +90,7 @@ func (f *formatter) formatNode(n *gotreesitter.Node, depth int) {
 	case "struct_field_decl":
 		f.formatStructFieldDecl(n, depth)
 		return
-	case "struct_invariant", "requires_clause", "ensures_clause":
+	case "struct_invariant", "requires_clause", "ensures_clause", "decreases_clause", "loop_invariant_clause", "invariant_statement":
 		f.formatKeywordExpr(n, depth)
 		return
 	case "schema_column", "schema_col_opt":

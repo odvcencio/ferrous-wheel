@@ -34,6 +34,9 @@
 
 (requires_clause "requires" @keyword)
 (ensures_clause "ensures" @keyword)
+(decreases_clause "decreases" @keyword)
+(loop_invariant_clause "invariant" @keyword)
+(invariant_statement "invariant" @keyword)
 
 (theorem_declaration "theorem" @keyword)
 (theorem_declaration name: (identifier) @function)

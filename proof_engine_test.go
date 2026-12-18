@@ -31,11 +31,32 @@ fn main() {
 	if err != nil {
 		t.Fatalf("VerifySource error: %v", err)
 	}
-	if report.HasFailures() || report.HasUnproven() {
-		t.Fatalf("expected all theorems proved, got:\n%s", report.FormatSummary())
+	if report.HasFailures() {
+		t.Fatalf("expected zero disproved theorems, got:\n%s", report.FormatSummary())
+	}
+	// Non-boolean `by decide` is now honestly classified as ProofBounded (not ProofProved).
+	if !report.HasUnproven() {
+		t.Fatalf("expected HasUnproven=true due to bounded-tested non-bool decide, got:\n%s", report.FormatSummary())
+	}
+	sawBounded := false
+	for _, it := range report.Items {
+		if it.Name == "double_even" {
+			if it.Status != ProofBounded {
+				t.Fatalf("expected double_even to be ProofBounded, got %+v", it)
+			}
+			sawBounded = true
+		} else if it.Status != ProofProved {
+			t.Fatalf("expected %s to be ProofProved, got %+v", it.Name, it)
+		}
+	}
+	if !sawBounded {
+		t.Fatalf("missing double_even theorem in report:\n%s", report.FormatSummary())
 	}
 
-	goCode, _, err := TranspileWithOptions([]byte(fw), TranspileOptions{StrictProofs: true})
+	if _, _, err := TranspileWithOptions([]byte(fw), TranspileOptions{StrictProofs: true}); err == nil || !strings.Contains(err.Error(), "bounded") {
+		t.Fatalf("expected StrictProofs to reject bounded decide theorem, got err=%v", err)
+	}
+	goCode, _, err := TranspileWithOptions([]byte(fw), TranspileOptions{StrictProofs: false})
 	if err != nil {
 		t.Fatalf("TranspileWithOptions failed: %v", err)
 	}
@@ -130,8 +151,8 @@ fn main() {
 	if strings.Contains(clampBody, "contract ensures failed") {
 		t.Fatalf("expected statically proved ensures on clamp_pos to be erased, got:\n%s", clampBody)
 	}
-	if !strings.Contains(clampBody, "contract requires failed") {
-		t.Fatalf("expected runtime requires check in clamp_pos, got:\n%s", clampBody)
+	if !strings.Contains(clampBody, "// requires erased: all in-file callers statically proved") {
+		t.Fatalf("expected erased requires comment in unexported clamp_pos with proved caller, got:\n%s", clampBody)
 	}
 	// runtime_checked has modulo postcondition that bounds/algebra leaves for runtime guard
 	if !strings.Contains(goCode[runtimeIdx:], "contract ensures failed") {

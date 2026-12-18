@@ -38,7 +38,7 @@ const (
 	usageEval   = "Usage: ferrous-wheel eval [--cwd DIR] [--policy FILE] <code> [--] [args...]\n"
 	usageBuild  = "Usage: ferrous-wheel build [--policy FILE] <file.fw|dir> [-o output]\n"
 	usageEmit   = "Usage: ferrous-wheel emit <file.fw> (or: ferrous-wheel emit [--gsx|--selena[=target]|--elio[=target]] <file.fw>)\n"
-	usageVerify = "Usage: ferrous-wheel verify [--strict] [--json] [--export-lean DIR] [--export-smt DIR] <file.fw|dir>...\n"
+	usageVerify = "Usage: ferrous-wheel verify [--strict] [--json] [--tcb] [--bv64|--overflow=MODE] [--export-lean DIR] [--export-smt DIR] <file.fw|dir>...\n"
 	usageCache  = "Usage: ferrous-wheel cache <dir|clean>\n"
 	usageFmt    = "Usage: ferrous-wheel fmt [--check|-w] <file.fw>...\n"
 	usageLint   = "Usage: ferrous-wheel lint <file.fw|dir>...\n"
@@ -927,11 +927,14 @@ func runEmitCLI(args []string, stdout, stderr io.Writer) int {
 type verifyJSONFileReport struct {
 	File   string                    `json:"file"`
 	Report *ferrouswheel.ProofReport `json:"report"`
+	TCB    *ferrouswheel.TCBReport   `json:"tcb,omitempty"`
 }
 
 func runVerifyCLI(args []string, stdout, stderr io.Writer) int {
 	strict := false
 	asJSON := false
+	showTCB := false
+	overflowMode := string(ferrouswheel.OverflowUnboundedZ)
 	exportLeanDir := ""
 	exportSMTDir := ""
 	var inputs []string
@@ -946,6 +949,19 @@ func runVerifyCLI(args []string, stdout, stderr io.Writer) int {
 			strict = true
 		case a == "--json":
 			asJSON = true
+		case a == "--tcb":
+			showTCB = true
+		case a == "--bv64":
+			overflowMode = string(ferrouswheel.OverflowBV64)
+		case a == "--overflow":
+			if i+1 >= len(args) || args[i+1] == "" {
+				fmt.Fprint(stderr, usageVerify)
+				return 1
+			}
+			i++
+			overflowMode = args[i]
+		case strings.HasPrefix(a, "--overflow="):
+			overflowMode = strings.TrimPrefix(a, "--overflow=")
 		case a == "--export-lean":
 			if i+1 >= len(args) || args[i+1] == "" {
 				fmt.Fprint(stderr, usageVerify)
@@ -971,6 +987,12 @@ func runVerifyCLI(args []string, stdout, stderr io.Writer) int {
 			inputs = append(inputs, a)
 		}
 	}
+	normMode, mErr := ferrouswheel.NormalizeOverflowMode(overflowMode)
+	if mErr != nil {
+		fmt.Fprintf(stderr, "error: %v\n", mErr)
+		return 1
+	}
+	overflowMode = string(normMode)
 	if len(inputs) == 0 {
 		fmt.Fprint(stderr, usageVerify)
 		return 1
@@ -1021,13 +1043,18 @@ func runVerifyCLI(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "error: %v\n", err)
 			return 1
 		}
-		report, err := ferrouswheel.VerifySource(src, ferrouswheel.VerifyOptions{Strict: strict})
+		report, err := ferrouswheel.VerifySource(src, ferrouswheel.VerifyOptions{
+			Strict:       strict,
+			OverflowMode: overflowMode,
+		})
 		if err != nil {
 			fmt.Fprintf(stderr, "error: %s: %v\n", f, err)
 			return 1
 		}
 		if exportLeanDir != "" || exportSMTDir != "" {
-			arts, artErr := ferrouswheel.ExportAllTheoremArtifacts(src)
+			exportOpts := ferrouswheel.DefaultProofExportOptions()
+			exportOpts.BitVec = normMode == ferrouswheel.OverflowBV64
+			arts, artErr := ferrouswheel.ExportAllProofArtifacts(src, exportOpts)
 			if artErr != nil {
 				fmt.Fprintf(stderr, "error: export proofs from %s: %v\n", f, artErr)
 				return 1
@@ -1040,7 +1067,11 @@ func runVerifyCLI(args []string, stdout, stderr io.Writer) int {
 					}
 				}
 				if exportSMTDir != "" {
-					if wErr := os.WriteFile(filepath.Join(exportSMTDir, art.Name+".smt2"), []byte(art.SMT2), 0644); wErr != nil {
+					smt := art.SMT2
+					if exportOpts.BitVec && art.SMT2BV != "" {
+						smt = art.SMT2BV
+					}
+					if wErr := os.WriteFile(filepath.Join(exportSMTDir, art.Name+".smt2"), []byte(smt), 0644); wErr != nil {
 						fmt.Fprintf(stderr, "error: %v\n", wErr)
 						return 1
 					}
@@ -1048,12 +1079,15 @@ func runVerifyCLI(args []string, stdout, stderr io.Writer) int {
 			}
 		}
 		if asJSON {
-			jsonReports = append(jsonReports, verifyJSONFileReport{File: f, Report: report})
+			jsonReports = append(jsonReports, verifyJSONFileReport{File: f, Report: report, TCB: report.TCB})
 		} else {
 			if len(files) > 1 {
 				fmt.Fprintf(stdout, "==> %s\n", f)
 			}
 			fmt.Fprint(stdout, report.FormatSummary())
+			if showTCB && report.TCB != nil {
+				fmt.Fprint(stdout, report.TCB.FormatText())
+			}
 		}
 		if report.HasFailures() || (strict && report.HasUnproven()) {
 			failed = true

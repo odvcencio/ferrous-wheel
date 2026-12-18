@@ -1227,6 +1227,10 @@
         {
           "name": "theorem_declaration",
           "type": "SYMBOL"
+        },
+        {
+          "name": "invariant_statement",
+          "type": "SYMBOL"
         }
       ],
       "type": "CHOICE"
@@ -2743,6 +2747,23 @@
         {
           "type": "STRING",
           "value": "--"
+        }
+      ],
+      "type": "SEQ"
+    },
+    "decreases_clause": {
+      "members": [
+        {
+          "type": "STRING",
+          "value": "decreases"
+        },
+        {
+          "content": {
+            "name": "_expression",
+            "type": "SYMBOL"
+          },
+          "name": "measure",
+          "type": "FIELD"
         }
       ],
       "type": "SEQ"
@@ -4746,6 +4767,10 @@
           {
             "name": "ensures_clause",
             "type": "SYMBOL"
+          },
+          {
+            "name": "decreases_clause",
+            "type": "SYMBOL"
           }
         ],
         "type": "CHOICE"
@@ -5304,6 +5329,22 @@
           "type": "FIELD"
         },
         {
+          "members": [
+            {
+              "content": {
+                "name": "loop_invariant_clause",
+                "type": "SYMBOL"
+              },
+              "name": "invariant",
+              "type": "FIELD"
+            },
+            {
+              "type": "BLANK"
+            }
+          ],
+          "type": "CHOICE"
+        },
+        {
           "name": "block",
           "type": "SYMBOL"
         }
@@ -5336,6 +5377,22 @@
             },
             "name": "iterable",
             "type": "FIELD"
+          },
+          {
+            "members": [
+              {
+                "content": {
+                  "name": "loop_invariant_clause",
+                  "type": "SYMBOL"
+                },
+                "name": "invariant",
+                "type": "FIELD"
+              },
+              {
+                "type": "BLANK"
+              }
+            ],
+            "type": "CHOICE"
           },
           {
             "name": "block",
@@ -8189,6 +8246,23 @@
       ],
       "type": "SEQ"
     },
+    "invariant_statement": {
+      "members": [
+        {
+          "type": "STRING",
+          "value": "invariant"
+        },
+        {
+          "content": {
+            "name": "_expression",
+            "type": "SYMBOL"
+          },
+          "name": "cond",
+          "type": "FIELD"
+        }
+      ],
+      "type": "SEQ"
+    },
     "iota": {
       "type": "STRING",
       "value": "iota"
@@ -9456,6 +9530,23 @@
         {
           "name": "block",
           "type": "SYMBOL"
+        }
+      ],
+      "type": "SEQ"
+    },
+    "loop_invariant_clause": {
+      "members": [
+        {
+          "type": "STRING",
+          "value": "invariant"
+        },
+        {
+          "content": {
+            "name": "_expression",
+            "type": "SYMBOL"
+          },
+          "name": "cond",
+          "type": "FIELD"
         }
       ],
       "type": "SEQ"

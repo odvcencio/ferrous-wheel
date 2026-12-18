@@ -668,3 +668,38 @@ fn demo() {
 		t.Fatalf("expected Panel, PanelProps, and Badge in documentSymbols, got %s", string(symResp.Result))
 	}
 }
+
+func TestLSPProofBoundedDiagnosticAndHover(t *testing.T) {
+	srv := newTestServer()
+	src := `package main
+
+fn double(x: int) -> int => x + x
+theorem sample_int(x: int) requires x >= 0 proves double(x) >= 0 by decide
+`
+	uri := fileURI(filepath.Join(t.TempDir(), "bounded.fw"))
+	srv.openDoc(uri, src)
+	srv.publishDiagnostics(uri)
+
+	srv.mu.Lock()
+	diags := srv.lastDiags[uri]
+	srv.mu.Unlock()
+	sawWarn := false
+	for _, d := range diags {
+		if d.Severity == 2 && strings.Contains(d.Message, "sample_int") {
+			sawWarn = true
+		}
+	}
+	if !sawWarn {
+		t.Fatalf("expected warning diagnostic (severity=2) for ProofBounded theorem, got %+v", diags)
+	}
+
+	id := json.RawMessage("101")
+	pos := findPositionOf(src, "theorem sample_int")
+	hoverResp := srv.hover(&id, hoverParams{
+		TextDocument: struct{ URI string }{URI: uri},
+		Position:     pos,
+	})
+	if hoverResp == nil || !strings.Contains(string(hoverResp.Result), "bounded-tested") {
+		t.Fatalf("expected bounded-tested hover badge, got %v", hoverResp)
+	}
+}

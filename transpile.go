@@ -1533,6 +1533,8 @@ func (t *fwTranspiler) emit(n *gotreesitter.Node) string {
 		return t.emitFnDecl(n)
 	case "theorem_declaration":
 		return t.emitTheoremDecl(n)
+	case "invariant_statement":
+		return "// invariant erased: " + strings.ReplaceAll(t.text(n), "\n", " ")
 	case "struct_declaration":
 		return t.emitStructDecl(n)
 	case "type_declaration":

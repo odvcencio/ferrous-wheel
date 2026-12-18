@@ -363,9 +363,15 @@ func Grammar() *GrammarType {
 			Field("cond", Sym("_expression")),
 		))
 
+		g.Define("decreases_clause", Seq(
+			Str("decreases"),
+			Field("measure", Sym("_expression")),
+		))
+
 		g.Define("fn_contract", Repeat1(Choice(
 			Sym("requires_clause"),
 			Sym("ensures_clause"),
+			Sym("decreases_clause"),
 		)))
 
 		g.Define("fn_declaration", PrecRight(1, Seq(
@@ -581,6 +587,16 @@ func Grammar() *GrammarType {
 			g.Define("float_literal", fixed)
 		}
 
+		g.Define("loop_invariant_clause", Seq(
+			Str("invariant"),
+			Field("cond", Sym("_expression")),
+		))
+
+		g.Define("invariant_statement", Seq(
+			Str("invariant"),
+			Field("cond", Sym("_expression")),
+		))
+
 		// --- for in statement (single variable) ---
 		// for v in iterable { body }
 		g.Define("for_in_statement", Prec(10, Seq(
@@ -588,6 +604,7 @@ func Grammar() *GrammarType {
 			Field("var", Sym("identifier")),
 			Str("in"),
 			Field("iterable", Sym("_expression")),
+			Optional(Field("invariant", Sym("loop_invariant_clause"))),
 			Sym("block"),
 		)))
 
@@ -600,6 +617,7 @@ func Grammar() *GrammarType {
 			Field("var", Sym("identifier")),
 			Str("in"),
 			Field("iterable", Sym("_expression")),
+			Optional(Field("invariant", Sym("loop_invariant_clause"))),
 			Sym("block"),
 		))
 
@@ -1260,6 +1278,7 @@ func Grammar() *GrammarType {
 			Sym("flags_block"),
 			Sym("schema_block"),
 			Sym("theorem_declaration"),
+			Sym("invariant_statement"),
 		} {
 			AppendChoice(g, "_statement", r)
 		}

@@ -818,3 +818,60 @@ fn main() {
 		t.Fatalf("emit --elio=glsl failed: code=%d err=%s out=%s", code, errBuf.String(), outBuf.String())
 	}
 }
+
+func TestVerifyRattleFlagsTCBBV64AndFullExportCLI(t *testing.T) {
+	dir := t.TempDir()
+	fwFile := writeFWFile(t, dir, "rattle.fw", `package main
+
+theorem t_ok(x: int) requires x > 0 proves x >= 1 by bounds
+fn dbl(x: int) -> int => x + x
+theorem t_bounded(x: int) requires x >= 0 proves dbl(x) >= 0 by decide
+
+fn addPos(x: int8, y: int8) -> int8 requires x > 0 requires y > 0 ensures result > x {
+	return x + y
+}
+
+struct Account {
+	balance: uint16 where balance >= 0
+	limit: uint16
+	invariant balance <= limit
+}
+`)
+
+	// --strict must fail on ProofBounded (decide on non-bool)
+	var outBuf, errBuf bytes.Buffer
+	if code := runVerifyCLI([]string{"--strict", fwFile}, &outBuf, &errBuf); code == 0 {
+		t.Fatalf("expected verify --strict to fail on ProofBounded, got exit 0:\n%s", outBuf.String())
+	}
+
+	// --tcb prints TCB Report headings
+	outBuf.Reset()
+	errBuf.Reset()
+	if code := runVerifyCLI([]string{"--tcb", fwFile}, &outBuf, &errBuf); code != 0 {
+		t.Fatalf("verify --tcb failed: code=%d err=%s out=%s", code, errBuf.String(), outBuf.String())
+	}
+	if !strings.Contains(outBuf.String(), "TCB Report") || !strings.Contains(outBuf.String(), "bounded: 1") {
+		t.Fatalf("unexpected --tcb output:\n%s", outBuf.String())
+	}
+
+	// --json includes tcb object and --bv64 emits overflow items + QF_BV exports
+	leanDir := filepath.Join(dir, "lean")
+	smtDir := filepath.Join(dir, "smt")
+	outBuf.Reset()
+	errBuf.Reset()
+	if code := runVerifyCLI([]string{"--json", "--bv64", "--export-lean", leanDir, "--export-smt", smtDir, fwFile}, &outBuf, &errBuf); code != 0 {
+		t.Fatalf("verify --json --bv64 failed: code=%d err=%s out=%s", code, errBuf.String(), outBuf.String())
+	}
+	if !strings.Contains(outBuf.String(), `"tcb"`) || !strings.Contains(outBuf.String(), `"overflowMode": "bv64"`) {
+		t.Fatalf("expected tcb and bv64 in json:\n%s", outBuf.String())
+	}
+	for _, f := range []string{"t_ok.lean", "fn_addPos.lean", "struct_Account.lean"} {
+		if _, err := os.Stat(filepath.Join(leanDir, f)); err != nil {
+			t.Fatalf("missing exported lean artifact %s: %v", f, err)
+		}
+	}
+	smtBytes, err := os.ReadFile(filepath.Join(smtDir, "fn_addPos.smt2"))
+	if err != nil || !strings.Contains(string(smtBytes), "(_ BitVec 8)") {
+		t.Fatalf("expected QF_BV BitVec 8 in fn_addPos.smt2, err=%v content=%s", err, string(smtBytes))
+	}
+}

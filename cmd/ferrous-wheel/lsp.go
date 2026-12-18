@@ -490,7 +490,7 @@ func (s *lspServer) publishDiagnostics(uri string) {
 		}
 		if report, verr := ferrouswheel.VerifySource([]byte(text), ferrouswheel.VerifyOptions{}); verr == nil && report != nil {
 			for _, it := range report.Items {
-				if it.Status != ferrouswheel.ProofRuntime && it.Status != ferrouswheel.ProofDisproved {
+				if it.Status != ferrouswheel.ProofRuntime && it.Status != ferrouswheel.ProofDisproved && it.Status != ferrouswheel.ProofBounded {
 					continue
 				}
 				line := it.Line - 1
@@ -503,6 +503,9 @@ func (s *lspServer) publishDiagnostics(uri string) {
 				}
 				sev := 3 // Information hint for runtime fallback
 				msg := fmt.Sprintf("[%s] %s: %s (%s)", it.Kind, it.Name, it.Detail, it.Tactic)
+				if it.Status == ferrouswheel.ProofBounded {
+					sev = 2 // Warning for bounded-tested (non-universal) proof
+				}
 				if it.Status == ferrouswheel.ProofDisproved {
 					sev = 1
 					if it.Counterexample != "" {
@@ -585,7 +588,7 @@ func (s *lspServer) hover(id *json.RawMessage, p hoverParams) *jsonrpcMessage {
 						})
 					}
 				}
-			case "theorem_declaration":
+			case "theorem_declaration", "decreases_clause", "loop_invariant_clause", "invariant_statement":
 				if report, verr := ferrouswheel.VerifySource(doc.src, ferrouswheel.VerifyOptions{}); verr == nil && report != nil {
 					if md := report.FormatHoverForLine(int(cur.StartPoint().Row) + 1); md != "" {
 						return s.respond(id, hoverResult{
