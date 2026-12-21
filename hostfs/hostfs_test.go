@@ -703,3 +703,60 @@ func contains(items []string, target string) bool {
 	}
 	return false
 }
+
+func TestWalkSkipDirOnFileSkipsSiblings(t *testing.T) {
+	root, path := openTestRoot(t)
+	if err := os.MkdirAll(filepath.Join(path, "dir1"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"a.txt", "b.txt", "c.txt"} {
+		if err := os.WriteFile(filepath.Join(path, "dir1", f), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(path, "dir2"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(path, "dir2", "keep.txt"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var inDir1 []string
+	sawDir2 := false
+	err := root.Walk(context.Background(), ".", Limits{MaxDepth: 3, MaxEntries: 20}, func(e Entry) error {
+		if filepath.Dir(e.Path) == "dir1" {
+			inDir1 = append(inDir1, e.Path)
+			return filepath.SkipDir
+		}
+		if e.Path == filepath.Join("dir2", "keep.txt") {
+			sawDir2 = true
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(inDir1) != 1 {
+		t.Fatalf("expected SkipDir on file to skip siblings in dir1, got %v", inDir1)
+	}
+	if !sawDir2 {
+		t.Fatal("expected Walk to continue to sibling directory dir2 after SkipDir in dir1")
+	}
+}
+
+func TestGlobCleansPattern(t *testing.T) {
+	root, path := openTestRoot(t)
+	if err := os.MkdirAll(filepath.Join(path, "a", "b"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(path, "a", "b", "x.fw"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	matches, err := root.Glob(context.Background(), "./a/b/*.fw", Limits{MaxDepth: 4, MaxEntries: 20, MaxMatches: 5})
+	if err != nil || len(matches) != 1 || matches[0] != filepath.Join("a", "b", "x.fw") {
+		t.Fatalf("Glob(./a/b/*.fw) = %v, %v", matches, err)
+	}
+	matches, err = root.Glob(context.Background(), "a//b/*.fw", Limits{MaxDepth: 4, MaxEntries: 20, MaxMatches: 5})
+	if err != nil || len(matches) != 1 || matches[0] != filepath.Join("a", "b", "x.fw") {
+		t.Fatalf("Glob(a//b/*.fw) = %v, %v", matches, err)
+	}
+}

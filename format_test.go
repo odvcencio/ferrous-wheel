@@ -383,3 +383,84 @@ island  Badge ( label : string , count : int )=>gsx` + "`<span>{label}:{count}</
 		t.Errorf("not idempotent:\nfirst:\n%s\nsecond:\n%s", first, second)
 	}
 }
+
+func TestFormatHardeningRegressions(t *testing.T) {
+	// 1. fn_contract idempotency without bogus leading " {" or duplicate blank lines.
+	contractInput := `package main
+
+fn add(a: int, b: int) -> int
+requires a >= 0
+ensures result >= b
+{
+	return a + b
+}
+`
+	first, err := Format([]byte(contractInput))
+	if err != nil {
+		t.Fatalf("format contract: %v", err)
+	}
+	if strings.Contains(string(first), "\n {") {
+		t.Errorf("unexpected leading space before '{' after contract:\n%s", first)
+	}
+	second, err := Format(first)
+	if err != nil {
+		t.Fatalf("second format contract: %v", err)
+	}
+	if string(first) != string(second) {
+		t.Errorf("contract formatting not idempotent:\nfirst:\n%q\nsecond:\n%q", string(first), string(second))
+	}
+
+	// 2. Preserves inline comments in lists, maps, args, and let_slice/let_struct.
+	commentInput := `package main
+
+func f() {
+	let nums = [1, /* one */ 2, 3]
+	let m = map{"a": /* val */ 1}
+	let { x, /* y */ y } = p
+	let [h, /* rest */ ...t] = nums
+	_ = m
+	_ = x
+	_ = y
+	_ = h
+	_ = t
+}
+`
+	formatted, err := Format([]byte(commentInput))
+	if err != nil {
+		t.Fatalf("format comments: %v", err)
+	}
+	for _, want := range []string{"/* one */", "/* val */", "/* y */", "/* rest */"} {
+		if !strings.Contains(string(formatted), want) {
+			t.Errorf("lost comment %q in formatted output:\n%s", want, formatted)
+		}
+	}
+
+	// 3. Rune-based match arm alignment with multibyte UTF-8 patterns.
+	utf8Input := `package main
+
+func f(s string) string {
+	return match s {
+		"αβ" => "greek",
+		"ab" => "latin",
+		_ => "other",
+	}
+}
+`
+	utf8Out, err := Format([]byte(utf8Input))
+	if err != nil {
+		t.Fatalf("format utf8 match: %v", err)
+	}
+	lines := strings.Split(string(utf8Out), "\n")
+	var colGreek, colLatin int
+	for _, ln := range lines {
+		if strings.Contains(ln, `"greek"`) {
+			colGreek = len([]rune(ln[:strings.Index(ln, "=>")]))
+		}
+		if strings.Contains(ln, `"latin"`) {
+			colLatin = len([]rune(ln[:strings.Index(ln, "=>")]))
+		}
+	}
+	if colGreek == 0 || colGreek != colLatin {
+		t.Errorf("expected UTF-8 match arms aligned by rune count (greek=%d, latin=%d):\n%s", colGreek, colLatin, utf8Out)
+	}
+}

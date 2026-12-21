@@ -616,7 +616,7 @@ func TestTranspileFanOut(t *testing.T) {
 			assert.True(t, strings.Contains(goCode, ".Wait()"), "danmuji:621: given a fan out block > then generates WaitGroup pattern | expect (expect strings.Contains(goCode, \".Wait()\"))")
 		})
 		t.Run("uses correct worker count", func(t *testing.T) {
-			assert.True(t, strings.Contains(goCode, "_wi < 10"), "danmuji:624: given a fan out block > then uses correct worker count | expect (expect strings.Contains(goCode, \"_wi < 10\"))")
+			assert.True(t, strings.Contains(goCode, "_fanCount := 10") && strings.Contains(goCode, "_wi < _fanCount"), "danmuji:624: given a fan out block > then uses correct worker count | expect (expect strings.Contains(goCode, \"_wi < _fanCount\"))")
 		})
 		t.Run("injects sync import", func(t *testing.T) {
 			assert.True(t, strings.Contains(goCode, "\"sync\""), "danmuji:627: given a fan out block > then injects sync import | expect (expect strings.Contains(goCode, \"\\\"sync\\\"\"))")

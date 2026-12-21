@@ -454,10 +454,23 @@ func sanitizeCacheIdent(parts ...string) string {
 	return b.String()
 }
 
+func isCacheKeyTypeComparable(typeExpr string) bool {
+	s := strings.TrimSpace(typeExpr)
+	if strings.HasPrefix(s, "[]") || strings.HasPrefix(s, "map[") || strings.HasPrefix(s, "func(") || strings.HasPrefix(s, "func ") {
+		return false
+	}
+	return true
+}
+
 func (t *fwTranspiler) wrapFnWithCache(fnNode *gotreesitter.Node, cfg fnCacheConfig, recvBase, recvType, name string, resultNode *gotreesitter.Node, resultText, bodyCode string) (string, string) {
 	if t.childByField(fnNode, "type_parameters") != nil {
 		pos := fnNode.StartPoint()
 		t.transpileErrors = append(t.transpileErrors, fmt.Errorf("line %d:%d: cached/memo functions with type parameters are not supported", pos.Row+1, pos.Column+1))
+		return "", bodyCode
+	}
+	if strings.Contains(recvType, "[") {
+		pos := fnNode.StartPoint()
+		t.transpileErrors = append(t.transpileErrors, fmt.Errorf("line %d:%d: cached/memo methods on generic impl receiver %s are not supported", pos.Row+1, pos.Column+1, recvType))
 		return "", bodyCode
 	}
 	params, hasVariadic := t.extractFnCacheParams(fnNode, recvType)
@@ -465,6 +478,16 @@ func (t *fwTranspiler) wrapFnWithCache(fnNode *gotreesitter.Node, cfg fnCacheCon
 		pos := fnNode.StartPoint()
 		t.transpileErrors = append(t.transpileErrors, fmt.Errorf("line %d:%d: cached/memo functions cannot have variadic parameters", pos.Row+1, pos.Column+1))
 		return "", bodyCode
+	}
+	for _, p := range params {
+		if p.name == "" || p.name == "_" {
+			continue
+		}
+		if !isCacheKeyTypeComparable(p.typeExpr) {
+			pos := fnNode.StartPoint()
+			t.transpileErrors = append(t.transpileErrors, fmt.Errorf("line %d:%d: cached/memo parameter %s of non-comparable type %s is not supported", pos.Row+1, pos.Column+1, p.name, p.typeExpr))
+			return "", bodyCode
+		}
 	}
 	retTypes := t.extractFnReturnTypeTexts(resultNode, resultText, recvType)
 	if len(retTypes) == 0 {
@@ -478,7 +501,12 @@ func (t *fwTranspiler) wrapFnWithCache(fnNode *gotreesitter.Node, cfg fnCacheCon
 		t.needsTime = true
 	}
 
-	cacheID := sanitizeCacheIdent(recvBase, name)
+	var cacheID string
+	if recvBase != "" {
+		cacheID = "m_" + sanitizeCacheIdent(recvBase, name)
+	} else {
+		cacheID = "f_" + sanitizeCacheIdent(name)
+	}
 	keyType := "_fwCacheKey_" + cacheID
 	entryType := "_fwCacheEntry_" + cacheID
 	flightType := "_fwCacheFlight_" + cacheID
@@ -529,7 +557,7 @@ func (t *fwTranspiler) wrapFnWithCache(fnNode *gotreesitter.Node, cfg fnCacheCon
 	decl.WriteString("}\n")
 
 	if cfg.singleflight {
-		fmt.Fprintf(&decl, "type %s struct {\n\tdone chan struct{}\n", flightType)
+		fmt.Fprintf(&decl, "type %s struct {\n\tdone chan struct{}\n\tpanicked bool\n\tpanicVal any\n", flightType)
 		for i, rt := range retTypes {
 			fmt.Fprintf(&decl, "\tr%d %s\n", i, rt)
 		}
@@ -571,10 +599,13 @@ func (t *fwTranspiler) wrapFnWithCache(fnNode *gotreesitter.Node, cfg fnCacheCon
 		return "return " + strings.Join(rets, ", ")
 	}
 
-	writeCacheHitCheck := func(indent string, lockName, unlockName string) {
-		fmt.Fprintf(&body, "%s%s.%s()\n", indent, muVar, lockName)
-		fmt.Fprintf(&body, "%s_entry, _hit := %s[_key]\n", indent, mapVar)
-		fmt.Fprintf(&body, "%s%s.%s()\n", indent, muVar, unlockName)
+	writeCacheHitCheck := func(indent string) {
+		fmt.Fprintf(&body, "%s_entry, _hit := func() (%s, bool) {\n", indent, entryType)
+		fmt.Fprintf(&body, "%s\t%s.RLock()\n", indent, muVar)
+		fmt.Fprintf(&body, "%s\tdefer %s.RUnlock()\n", indent, muVar)
+		fmt.Fprintf(&body, "%s\t_e, _ok := %s[_key]\n", indent, mapVar)
+		fmt.Fprintf(&body, "%s\treturn _e, _ok\n", indent)
+		fmt.Fprintf(&body, "%s}()\n", indent)
 		if cfg.ttlExpr != "" {
 			fmt.Fprintf(&body, "%sif _hit && time.Now().Before(_entry.expiresAt) {\n", indent)
 		} else {
@@ -584,36 +615,48 @@ func (t *fwTranspiler) wrapFnWithCache(fnNode *gotreesitter.Node, cfg fnCacheCon
 		fmt.Fprintf(&body, "%s}\n", indent)
 	}
 
-	writeCacheHitCheck("\t", "RLock", "RUnlock")
+	writeCacheHitCheck("\t")
 
 	if cfg.singleflight {
-		fmt.Fprintf(&body, "\t%s.Lock()\n", muVar)
-		fmt.Fprintf(&body, "\t_entry2, _hit2 := %s[_key]\n", mapVar)
+		fmt.Fprintf(&body, "\t_entry2, _hit2, _inflight, _busy, _flight := func() (%s, bool, *%s, bool, *%s) {\n", entryType, flightType, flightType)
+		fmt.Fprintf(&body, "\t\t%s.Lock()\n", muVar)
+		fmt.Fprintf(&body, "\t\tdefer %s.Unlock()\n", muVar)
+		fmt.Fprintf(&body, "\t\t_e2, _h2 := %s[_key]\n", mapVar)
 		if cfg.ttlExpr != "" {
-			body.WriteString("\tif _hit2 && time.Now().Before(_entry2.expiresAt) {\n")
+			body.WriteString("\t\tif _h2 && time.Now().Before(_e2.expiresAt) {\n")
 		} else {
-			body.WriteString("\tif _hit2 {\n")
+			body.WriteString("\t\tif _h2 {\n")
 		}
-		fmt.Fprintf(&body, "\t\t%s.Unlock()\n", muVar)
+		body.WriteString("\t\t\treturn _e2, true, nil, false, nil\n")
+		body.WriteString("\t\t}\n")
+		fmt.Fprintf(&body, "\t\tif _if, _b := %s[_key]; _b {\n", flightsVar)
+		body.WriteString("\t\t\treturn _e2, false, _if, true, nil\n")
+		body.WriteString("\t\t}\n")
+		fmt.Fprintf(&body, "\t\t_fl := &%s{done: make(chan struct{})}\n", flightType)
+		fmt.Fprintf(&body, "\t\t%s[_key] = _fl\n", flightsVar)
+		body.WriteString("\t\treturn _e2, false, nil, false, _fl\n")
+		body.WriteString("\t}()\n")
+		body.WriteString("\tif _hit2 {\n")
 		fmt.Fprintf(&body, "\t\t%s\n", hitReturnStmt("_entry2"))
 		body.WriteString("\t}\n")
-		fmt.Fprintf(&body, "\tif _inflight, _busy := %s[_key]; _busy {\n", flightsVar)
-		fmt.Fprintf(&body, "\t\t%s.Unlock()\n", muVar)
+		body.WriteString("\tif _busy {\n")
 		body.WriteString("\t\t<-_inflight.done\n")
+		body.WriteString("\t\tif _inflight.panicked {\n\t\t\tpanic(_inflight.panicVal)\n\t\t}\n")
 		var flightRets []string
 		for i := range retTypes {
 			flightRets = append(flightRets, fmt.Sprintf("_inflight.r%d", i))
 		}
 		fmt.Fprintf(&body, "\t\treturn %s\n", strings.Join(flightRets, ", "))
 		body.WriteString("\t}\n")
-		fmt.Fprintf(&body, "\t_flight := &%s{done: make(chan struct{})}\n", flightType)
-		fmt.Fprintf(&body, "\t%s[_key] = _flight\n", flightsVar)
-		fmt.Fprintf(&body, "\t%s.Unlock()\n", muVar)
 		body.WriteString("\t_sfDone := false\n")
 		body.WriteString("\tdefer func() {\n\t\tif !_sfDone {\n")
-		fmt.Fprintf(&body, "\t\t\t%s.Lock()\n", muVar)
-		fmt.Fprintf(&body, "\t\t\tdelete(%s, _key)\n", flightsVar)
-		fmt.Fprintf(&body, "\t\t\t%s.Unlock()\n", muVar)
+		body.WriteString("\t\t\tif _pv := recover(); _pv != nil {\n")
+		body.WriteString("\t\t\t\t_flight.panicked = true\n\t\t\t\t_flight.panicVal = _pv\n")
+		fmt.Fprintf(&body, "\t\t\t\tfunc() {\n\t\t\t\t\t%s.Lock()\n\t\t\t\t\tdefer %s.Unlock()\n\t\t\t\t\tdelete(%s, _key)\n\t\t\t\t}()\n", muVar, muVar, flightsVar)
+		body.WriteString("\t\t\t\tclose(_flight.done)\n")
+		body.WriteString("\t\t\t\tpanic(_pv)\n")
+		body.WriteString("\t\t\t}\n")
+		fmt.Fprintf(&body, "\t\t\tfunc() {\n\t\t\t\t%s.Lock()\n\t\t\t\tdefer %s.Unlock()\n\t\t\t\tdelete(%s, _key)\n\t\t\t}()\n", muVar, muVar, flightsVar)
 		body.WriteString("\t\t\tclose(_flight.done)\n")
 		body.WriteString("\t\t}\n\t}()\n")
 	}
@@ -637,19 +680,27 @@ func (t *fwTranspiler) wrapFnWithCache(fnNode *gotreesitter.Node, cfg fnCacheCon
 	default:
 		body.WriteString("\t_shouldCache := true\n")
 	}
+	if cfg.maxExpr != "" {
+		body.WriteString("\tif _maxCap <= 0 { _shouldCache = false }\n")
+	}
+	if cfg.ttlExpr != "" {
+		body.WriteString("\tif _ttl <= 0 { _shouldCache = false }\n")
+	}
 
 	body.WriteString("\tif _shouldCache {\n")
 	if cfg.ttlExpr != "" {
 		body.WriteString("\t\t_now := time.Now()\n")
 	}
-	fmt.Fprintf(&body, "\t\t%s.Lock()\n", muVar)
+	body.WriteString("\t\tfunc() {\n")
+	fmt.Fprintf(&body, "\t\t\t%s.Lock()\n", muVar)
+	fmt.Fprintf(&body, "\t\t\tdefer %s.Unlock()\n", muVar)
+	if cfg.ttlExpr != "" {
+		fmt.Fprintf(&body, "\t\t\tfor _k, _e := range %s {\n\t\t\t\tif !_now.Before(_e.expiresAt) {\n\t\t\t\t\tdelete(%s, _k)\n\t\t\t\t}\n\t\t\t}\n", mapVar, mapVar)
+	}
 	if cfg.maxExpr != "" {
-		body.WriteString("\t\tif _maxCap > 0 && len(" + mapVar + ") >= _maxCap {\n")
-		if cfg.ttlExpr != "" {
-			fmt.Fprintf(&body, "\t\t\tfor _k, _e := range %s {\n\t\t\t\tif !_now.Before(_e.expiresAt) {\n\t\t\t\t\tdelete(%s, _k)\n\t\t\t\t}\n\t\t\t}\n", mapVar, mapVar)
-		}
-		fmt.Fprintf(&body, "\t\t\tfor _k := range %s {\n\t\t\t\tif len(%s) < _maxCap {\n\t\t\t\t\tbreak\n\t\t\t\t}\n\t\t\t\tdelete(%s, _k)\n\t\t\t}\n", mapVar, mapVar, mapVar)
-		body.WriteString("\t\t}\n")
+		body.WriteString("\t\t\tif len(" + mapVar + ") >= _maxCap {\n")
+		fmt.Fprintf(&body, "\t\t\t\tfor _k := range %s {\n\t\t\t\t\tif len(%s) < _maxCap {\n\t\t\t\t\t\tbreak\n\t\t\t\t\t}\n\t\t\t\t\tdelete(%s, _k)\n\t\t\t\t}\n", mapVar, mapVar, mapVar)
+		body.WriteString("\t\t\t}\n")
 	}
 	var entryParts []string
 	for i := 0; i < entryValCount; i++ {
@@ -658,17 +709,15 @@ func (t *fwTranspiler) wrapFnWithCache(fnNode *gotreesitter.Node, cfg fnCacheCon
 	if cfg.ttlExpr != "" {
 		entryParts = append(entryParts, "expiresAt: _now.Add(_ttl)")
 	}
-	fmt.Fprintf(&body, "\t\t%s[_key] = %s{%s}\n", mapVar, entryType, strings.Join(entryParts, ", "))
-	fmt.Fprintf(&body, "\t\t%s.Unlock()\n", muVar)
+	fmt.Fprintf(&body, "\t\t\t%s[_key] = %s{%s}\n", mapVar, entryType, strings.Join(entryParts, ", "))
+	body.WriteString("\t\t}()\n")
 	body.WriteString("\t}\n")
 
 	if cfg.singleflight {
 		for i := range retTypes {
 			fmt.Fprintf(&body, "\t_flight.r%d = _r%d\n", i, i)
 		}
-		fmt.Fprintf(&body, "\t%s.Lock()\n", muVar)
-		fmt.Fprintf(&body, "\tdelete(%s, _key)\n", flightsVar)
-		fmt.Fprintf(&body, "\t%s.Unlock()\n", muVar)
+		fmt.Fprintf(&body, "\tfunc() {\n\t\t%s.Lock()\n\t\tdefer %s.Unlock()\n\t\tdelete(%s, _key)\n\t}()\n", muVar, muVar, flightsVar)
 		body.WriteString("\t_sfDone = true\n")
 		body.WriteString("\tclose(_flight.done)\n")
 	}
@@ -734,8 +783,12 @@ func (t *fwTranspiler) emitParallelComprehension(n *gotreesitter.Node) string {
 				elemType = it.Elem
 				indexType = Primitive("int")
 			case *MapType:
-				elemType = it.Value
-				indexType = it.Key
+				if indexNode == nil {
+					elemType = it.Key
+				} else {
+					elemType = it.Value
+					indexType = it.Key
+				}
 			case Primitive:
 				if it == Primitive("string") {
 					elemType = Primitive("rune")
@@ -808,11 +861,13 @@ func (t *fwTranspiler) emitParallelComprehension(n *gotreesitter.Node) string {
 	})
 
 	var loopHeader string
+	jobVar := varName
 	if isRange {
 		start := t.childByField(iterable, "start")
 		end := t.childByField(iterable, "end")
 		if start != nil && end != nil {
 			loopVar := loopCounterVarName(varName)
+			jobVar = loopVar
 			op := rangeUpperOp(iterable, t.lang, t.src)
 			if indexName != "" && indexName != "_" {
 				loopHeader = fmt.Sprintf("for %s, %s := 0, %s; %s %s %s; %s, %s = %s+1, %s+1 {",
@@ -824,11 +879,35 @@ func (t *fwTranspiler) emitParallelComprehension(n *gotreesitter.Node) string {
 		}
 	}
 	if loopHeader == "" {
-		lhsIdx := "_"
-		if indexName != "" {
-			lhsIdx = indexName
+		isMapSingle := false
+		if indexName == "" && t.typeEnv != nil {
+			if it, err := t.typeEnv.Resolve(iterable, t.lang, t.src); err == nil {
+				if t.inferCtx != nil {
+					it = t.inferCtx.Apply(it)
+				}
+				if mt, ok := it.(*MapType); ok {
+					isMapSingle = true
+					if mt.Key != nil {
+						elemTypeStr = mt.Key.String()
+					}
+				}
+			}
 		}
-		loopHeader = fmt.Sprintf("for %s, %s := range %s {", lhsIdx, varName, t.emit(iterable))
+		if isMapSingle {
+			if jobVar == "_" {
+				jobVar = "_fwParVal"
+			}
+			loopHeader = fmt.Sprintf("for %s := range %s {", jobVar, t.emit(iterable))
+		} else {
+			lhsIdx := "_"
+			if indexName != "" {
+				lhsIdx = indexName
+			}
+			if jobVar == "_" {
+				jobVar = "_fwParVal"
+			}
+			loopHeader = fmt.Sprintf("for %s, %s := range %s {", lhsIdx, jobVar, t.emit(iterable))
+		}
 	}
 
 	var b strings.Builder
@@ -845,9 +924,9 @@ func (t *fwTranspiler) emitParallelComprehension(n *gotreesitter.Node) string {
 	}
 	b.WriteString("\tvar _jobs []_fwParJob\n")
 	fmt.Fprintf(&b, "\t%s\n", loopHeader)
-	jobLit := fmt.Sprintf("_fwParJob{val: %s}", varName)
+	jobLit := fmt.Sprintf("_fwParJob{val: %s}", jobVar)
 	if hasIndex {
-		jobLit = fmt.Sprintf("_fwParJob{idx: %s, val: %s}", indexName, varName)
+		jobLit = fmt.Sprintf("_fwParJob{idx: %s, val: %s}", indexName, jobVar)
 	}
 	if filter != nil {
 		fmt.Fprintf(&b, "\t\tif %s {\n\t\t\t_jobs = append(_jobs, %s)\n\t\t}\n", filterText, jobLit)
@@ -873,11 +952,21 @@ func (t *fwTranspiler) emitParallelComprehension(n *gotreesitter.Node) string {
 		b.WriteString("\tvar _errMu sync.Mutex\n")
 		b.WriteString("\tvar _firstErr error\n")
 	}
+	b.WriteString("\tvar _panicMu sync.Mutex\n")
+	b.WriteString("\tvar _hasPanic bool\n")
+	b.WriteString("\tvar _panicVal any\n")
 	b.WriteString("\tvar _wg sync.WaitGroup\n")
 	b.WriteString("\t_wg.Add(_workers)\n")
 	b.WriteString("\tfor _w := 0; _w < _workers; _w++ {\n")
 	b.WriteString("\t\tgo func() {\n")
-	b.WriteString("\t\t\tdefer _wg.Done()\n")
+	b.WriteString("\t\t\tdefer func() {\n")
+	b.WriteString("\t\t\t\tif _pv := recover(); _pv != nil {\n")
+	b.WriteString("\t\t\t\t\t_panicMu.Lock()\n")
+	b.WriteString("\t\t\t\t\tif !_hasPanic { _hasPanic = true; _panicVal = _pv }\n")
+	b.WriteString("\t\t\t\t\t_panicMu.Unlock()\n")
+	b.WriteString("\t\t\t\t}\n")
+	b.WriteString("\t\t\t\t_wg.Done()\n")
+	b.WriteString("\t\t\t}()\n")
 	b.WriteString("\t\t\tfor _ji := range _jobCh {\n")
 	if fallible {
 		b.WriteString("\t\t\t\t_errMu.Lock()\n\t\t\t\t_aborted := _firstErr != nil\n\t\t\t\t_errMu.Unlock()\n\t\t\t\tif _aborted { continue }\n")
@@ -909,6 +998,7 @@ func (t *fwTranspiler) emitParallelComprehension(n *gotreesitter.Node) string {
 	b.WriteString("\t\t}()\n")
 	b.WriteString("\t}\n")
 	b.WriteString("\t_wg.Wait()\n")
+	b.WriteString("\tif _hasPanic { panic(_panicVal) }\n")
 	if fallible {
 		b.WriteString("\tif _firstErr != nil { return nil, _firstErr }\n")
 		b.WriteString("\treturn _out, nil\n")
@@ -1008,12 +1098,22 @@ func (t *fwTranspiler) emitConcurrentExpression(n *gotreesitter.Node) string {
 		b.WriteString("\tvar _errMu sync.Mutex\n")
 		b.WriteString("\tvar _firstErr error\n")
 	}
+	b.WriteString("\tvar _panicMu sync.Mutex\n")
+	b.WriteString("\tvar _hasPanic bool\n")
+	b.WriteString("\tvar _panicVal any\n")
 	b.WriteString("\tvar _wg sync.WaitGroup\n")
 	fmt.Fprintf(&b, "\t_wg.Add(%d)\n", len(plans))
 
 	for i, pl := range plans {
 		b.WriteString("\tgo func() {\n")
-		b.WriteString("\t\tdefer _wg.Done()\n")
+		b.WriteString("\t\tdefer func() {\n")
+		b.WriteString("\t\t\tif _pv := recover(); _pv != nil {\n")
+		b.WriteString("\t\t\t\t_panicMu.Lock()\n")
+		b.WriteString("\t\t\t\tif !_hasPanic { _hasPanic = true; _panicVal = _pv }\n")
+		b.WriteString("\t\t\t\t_panicMu.Unlock()\n")
+		b.WriteString("\t\t\t}\n")
+		b.WriteString("\t\t\t_wg.Done()\n")
+		b.WriteString("\t\t}()\n")
 		if pl.fallible {
 			fmt.Fprintf(&b, "\t\t_val, _err := func() (%s, error) {\n", pl.typeStr)
 			for _, h := range pl.hoisted {
@@ -1033,6 +1133,7 @@ func (t *fwTranspiler) emitConcurrentExpression(n *gotreesitter.Node) string {
 		b.WriteString("\t}()\n")
 	}
 	b.WriteString("\t_wg.Wait()\n")
+	b.WriteString("\tif _hasPanic { panic(_panicVal) }\n")
 	fmt.Fprintf(&b, "\treturn %s\n", strings.Join(resNames, ", "))
 	b.WriteString("}()")
 	return b.String()

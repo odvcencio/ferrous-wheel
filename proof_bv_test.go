@@ -138,3 +138,25 @@ func TestBVExprToSMTLIB2SignedAndUnsigned(t *testing.T) {
 		t.Fatalf("unexpected report:\n%s", report)
 	}
 }
+
+func TestBVDivRemSMTLIB2SignedAndUnsigned(t *testing.T) {
+	treeDiv, nDiv, langDiv, srcDiv := parseExprForBVTest(t, "x / y")
+	defer treeDiv.Release()
+	w8s, _ := LookupIntWidth("int8")
+	w8u, _ := LookupIntWidth("uint8")
+	if got := ExprToSMTLIB2BV(nDiv, map[string]IntWidth{"x": w8s, "y": w8s}, 8, langDiv, srcDiv); got != "(bvsdiv x y)" {
+		t.Fatalf("signed div = %q, want (bvsdiv x y)", got)
+	}
+	if got := ExprToSMTLIB2BV(nDiv, map[string]IntWidth{"x": w8u, "y": w8u}, 8, langDiv, srcDiv); got != "(bvudiv x y)" {
+		t.Fatalf("unsigned div = %q, want (bvudiv x y)", got)
+	}
+
+	treeMod, nMod, langMod, srcMod := parseExprForBVTest(t, "x % y")
+	defer treeMod.Release()
+	if got := ExprToSMTLIB2BV(nMod, map[string]IntWidth{"x": w8s, "y": w8s}, 8, langMod, srcMod); got != "(bvsrem x y)" {
+		t.Fatalf("signed rem = %q, want (bvsrem x y)", got)
+	}
+	if got := ExprToSMTLIB2BV(nMod, map[string]IntWidth{"x": w8u, "y": w8u}, 8, langMod, srcMod); got != "(bvurem x y)" {
+		t.Fatalf("unsigned rem = %q, want (bvurem x y)", got)
+	}
+}

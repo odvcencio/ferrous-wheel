@@ -32,11 +32,46 @@ func (s LintSeverity) String() string {
 
 // LintDiagnostic is a single lint finding.
 type LintDiagnostic struct {
-	Rule     string
-	Line     int
-	Col      int
-	Message  string
-	Severity LintSeverity
+	Rule     string       `json:"rule"`
+	Line     int          `json:"line"`
+	Col      int          `json:"col"`
+	Message  string       `json:"message"`
+	Severity LintSeverity `json:"severity"`
+	Fix      *LintFix     `json:"fix,omitempty"`
+}
+
+// LintFix describes a source edit suggested by a lint diagnostic.
+type LintFix struct {
+	Title       string `json:"title"`
+	StartByte   uint32 `json:"startByte"`
+	EndByte     uint32 `json:"endByte"`
+	Replacement string `json:"replacement"`
+}
+
+// ApplyLintFixes applies valid, non-overlapping fixes from right to left.
+func ApplyLintFixes(src []byte, diags []LintDiagnostic) []byte {
+	fixes := make([]LintFix, 0, len(diags))
+	for _, d := range diags {
+		if d.Fix != nil && d.Fix.StartByte <= d.Fix.EndByte && d.Fix.EndByte <= uint32(len(src)) {
+			fixes = append(fixes, *d.Fix)
+		}
+	}
+	sort.SliceStable(fixes, func(i, j int) bool {
+		if fixes[i].StartByte != fixes[j].StartByte {
+			return fixes[i].StartByte > fixes[j].StartByte
+		}
+		return fixes[i].EndByte > fixes[j].EndByte
+	})
+	out := append([]byte(nil), src...)
+	lastStart := uint32(len(src))
+	for _, fix := range fixes {
+		if fix.EndByte > lastStart {
+			continue
+		}
+		out = append(out[:fix.StartByte], append([]byte(fix.Replacement), out[fix.EndByte:]...)...)
+		lastStart = fix.StartByte
+	}
+	return out
 }
 
 // LintContext provides the shared state available to lint rules.
@@ -44,6 +79,7 @@ type LintContext struct {
 	Lang    *gotreesitter.Language
 	Src     []byte
 	TypeEnv *TypeEnv
+	Root    *gotreesitter.Node
 }
 
 // NodeLintRule checks individual AST nodes.
@@ -127,6 +163,7 @@ func Lint(source []byte) ([]LintDiagnostic, error) {
 		Lang:    lang,
 		Src:     source,
 		TypeEnv: env,
+		Root:    root,
 	}
 
 	var diags []LintDiagnostic
@@ -220,20 +257,10 @@ func (r *unusedLetRule) Description() string    { return "let binding never read
 func (r *unusedLetRule) Severity() LintSeverity { return LintWarning }
 
 func (r *unusedLetRule) CheckScope(scope *Scope, root *gotreesitter.Node, ctx *LintContext) []LintDiagnostic {
-	// Collect all let bindings (both let and let mut).
-	var bindings []letBinding
-	collectLetBindings(root, ctx.Lang, ctx.Src, &bindings)
-
-	if len(bindings) == 0 {
-		return nil
-	}
-
-	// Count reads for each binding name.
-	reads := countIdentifierReads(root, ctx.Lang, ctx.Src)
-
+	bindings := analyzeScopedLetBindings(root, ctx.Lang, ctx.Src)
 	var diags []LintDiagnostic
 	for _, b := range bindings {
-		if reads[b.name] == 0 {
+		if b.reads == 0 {
 			diags = append(diags, LintDiagnostic{
 				Rule:     r.Name(),
 				Line:     b.line,
@@ -255,28 +282,51 @@ func (r *unusedMutRule) Description() string    { return "let mut binding never 
 func (r *unusedMutRule) Severity() LintSeverity { return LintWarning }
 
 func (r *unusedMutRule) CheckScope(scope *Scope, root *gotreesitter.Node, ctx *LintContext) []LintDiagnostic {
-	// Collect only let mut bindings.
-	var bindings []letBinding
-	collectMutBindings(root, ctx.Lang, ctx.Src, &bindings)
-
-	if len(bindings) == 0 {
-		return nil
-	}
-
-	// Count writes (reassignments) for each binding name.
-	writes := countIdentifierWrites(root, ctx.Lang, ctx.Src)
-
+	bindings := analyzeScopedLetBindings(root, ctx.Lang, ctx.Src)
 	var diags []LintDiagnostic
 	for _, b := range bindings {
-		if writes[b.name] == 0 {
-			diags = append(diags, LintDiagnostic{
-				Rule:     r.Name(),
-				Line:     b.line,
-				Col:      b.col,
-				Message:  "let mut binding '" + b.name + "' is never reassigned; consider using 'let' instead",
-				Severity: r.Severity(),
-			})
+		if !b.isMut {
+			continue
 		}
+		if b.group != nil {
+			if b.group.reported {
+				continue
+			}
+			anyWritten := false
+			for _, m := range b.group.members {
+				if m.writes > 0 {
+					anyWritten = true
+					break
+				}
+			}
+			if anyWritten {
+				continue
+			}
+			b.group.reported = true
+		} else if b.writes > 0 {
+			continue
+		}
+		var fix *LintFix
+		if b.mutEnd > b.mutStart && b.mutEnd <= uint32(len(ctx.Src)) {
+			end := b.mutEnd
+			for int(end) < len(ctx.Src) && (ctx.Src[end] == ' ' || ctx.Src[end] == '\t') {
+				end++
+			}
+			fix = &LintFix{
+				Title:       "Remove unused mut",
+				StartByte:   b.mutStart,
+				EndByte:     end,
+				Replacement: "",
+			}
+		}
+		diags = append(diags, LintDiagnostic{
+			Rule:     r.Name(),
+			Line:     b.line,
+			Col:      b.col,
+			Message:  "let mut binding '" + b.name + "' is never reassigned; consider using 'let' instead",
+			Severity: r.Severity(),
+			Fix:      fix,
+		})
 	}
 	return diags
 }
@@ -287,6 +337,534 @@ type letBinding struct {
 	name string
 	line int
 	col  int
+}
+
+type letMutGroup struct {
+	mutStart uint32
+	mutEnd   uint32
+	members  []*scopedLetBinding
+	reported bool
+}
+
+type scopedLetBinding struct {
+	name     string
+	line     int
+	col      int
+	isMut    bool
+	mutStart uint32
+	mutEnd   uint32
+	reads    int
+	writes   int
+	group    *letMutGroup
+}
+
+type lintScopeFrame struct {
+	byName map[string]*scopedLetBinding
+}
+
+func isLintScopeNode(nodeType string) bool {
+	switch nodeType {
+	case "block", "function_declaration", "fn_declaration", "method_declaration", "func_literal", "lambda_expression",
+		"for_statement", "for_in_statement", "for_in_index_statement",
+		"if_let_statement", "match_arm", "select_arm",
+		"list_comprehension", "parallel_comprehension", "map_comprehension":
+		return true
+	}
+	return false
+}
+
+func isLetDeclNode(nodeType string) bool {
+	switch nodeType {
+	case "let_declaration", "let_multi_declaration", "let_struct_declaration", "let_slice_declaration", "guard_let_statement":
+		return true
+	}
+	return false
+}
+
+// analyzeScopedLetBindings performs lexical-scope resolution for let/let mut
+// bindings so shadowed or sibling-block bindings do not mask each other.
+func analyzeScopedLetBindings(root *gotreesitter.Node, lang *gotreesitter.Language, src []byte) []*scopedLetBinding {
+	if root == nil || lang == nil {
+		return nil
+	}
+	text := func(n *gotreesitter.Node) string {
+		return string(src[n.StartByte():n.EndByte()])
+	}
+
+	writeLHS := make(map[*gotreesitter.Node]bool)
+	var markWrites func(n *gotreesitter.Node)
+	markWrites = func(n *gotreesitter.Node) {
+		if n == nil {
+			return
+		}
+		markNonReadKeys(n, lang, src, writeLHS)
+		for i := 0; i < int(n.NamedChildCount()); i++ {
+			markWrites(n.NamedChild(i))
+		}
+	}
+	markWrites(root)
+
+	var all []*scopedLetBinding
+	stack := []*lintScopeFrame{{byName: make(map[string]*scopedLetBinding)}}
+
+	lookup := func(name string) *scopedLetBinding {
+		for i := len(stack) - 1; i >= 0; i-- {
+			if b, ok := stack[i].byName[name]; ok {
+				return b
+			}
+		}
+		return nil
+	}
+
+	shadow := func(name string) {
+		if name != "" && name != "_" {
+			stack[len(stack)-1].byName[name] = nil
+		}
+	}
+
+	shadowParams := func(fnNode *gotreesitter.Node) {
+		for _, field := range []string{"receiver", "parameters"} {
+			list := fnNode.ChildByFieldName(field, lang)
+			if list == nil {
+				continue
+			}
+			for i := 0; i < int(list.NamedChildCount()); i++ {
+				p := list.NamedChild(i)
+				if p == nil {
+					continue
+				}
+				switch p.Type(lang) {
+				case "parameter_declaration":
+					for j := 0; j < p.ChildCount(); j++ {
+						if p.FieldNameForChild(j, lang) == "name" {
+							if nameNode := p.Child(j); nameNode != nil {
+								shadow(text(nameNode))
+							}
+						}
+					}
+				case "fn_parameter":
+					for j := 0; j < int(p.NamedChildCount()); j++ {
+						inner := p.NamedChild(j)
+						if inner == nil {
+							continue
+						}
+						switch inner.Type(lang) {
+						case "fn_typed_param", "fn_go_param":
+							if nameNode := inner.ChildByFieldName("name", lang); nameNode != nil {
+								shadow(text(nameNode))
+							}
+							for k := 0; k < inner.ChildCount(); k++ {
+								if inner.FieldNameForChild(k, lang) == "name" {
+									if nc := inner.Child(k); nc != nil {
+										shadow(text(nc))
+									}
+								}
+							}
+						case "fn_mut_self_param":
+							shadow("self")
+						case "identifier":
+							shadow(text(inner))
+						}
+					}
+				case "lambda_typed_param":
+					if nameNode := p.ChildByFieldName("name", lang); nameNode != nil {
+						shadow(text(nameNode))
+					}
+				case "identifier":
+					shadow(text(p))
+				}
+			}
+		}
+		if fnNode.Type(lang) == "lambda_expression" {
+			if paramsNode := fnNode.ChildByFieldName("params", lang); paramsNode != nil {
+				for i := 0; i < int(paramsNode.NamedChildCount()); i++ {
+					c := paramsNode.NamedChild(i)
+					if c == nil {
+						continue
+					}
+					if c.Type(lang) == "lambda_typed_param" {
+						if nameNode := c.ChildByFieldName("name", lang); nameNode != nil {
+							shadow(text(nameNode))
+						}
+					} else if c.Type(lang) == "identifier" {
+						shadow(text(c))
+					}
+				}
+			} else {
+				for i := 0; i < int(fnNode.ChildCount()); i++ {
+					if fnNode.FieldNameForChild(i, lang) == "param" {
+						if c := fnNode.Child(i); c != nil {
+							if c.Type(lang) == "lambda_typed_param" {
+								if nameNode := c.ChildByFieldName("name", lang); nameNode != nil {
+									shadow(text(nameNode))
+								}
+							} else if c.Type(lang) == "identifier" {
+								shadow(text(c))
+							}
+						}
+					}
+				}
+			}
+		}
+		if fnNode.Type(lang) == "fn_declaration" {
+			if p := fnNode.Parent(); p != nil && p.Type(lang) == "block" {
+				if gp := p.Parent(); gp != nil && gp.Type(lang) == "impl_block" {
+					shadow("self")
+				}
+			}
+		}
+	}
+
+	register := func(n *gotreesitter.Node) {
+		var mutStart, mutEnd uint32
+		if mutNode := n.ChildByFieldName("mutable", lang); mutNode != nil {
+			mutStart = mutNode.StartByte()
+			mutEnd = mutNode.EndByte()
+		}
+		var group *letMutGroup
+		nt := n.Type(lang)
+		if nt == "let_multi_declaration" || nt == "let_struct_declaration" || nt == "let_slice_declaration" {
+			group = &letMutGroup{mutStart: mutStart, mutEnd: mutEnd}
+		}
+		forEachLetDeclBinding(n, lang, src, func(nameNode *gotreesitter.Node, name string, isMut bool) {
+			if name == "_" {
+				return
+			}
+			pt := nameNode.StartPoint()
+			b := &scopedLetBinding{
+				name:     name,
+				line:     int(pt.Row) + 1,
+				col:      int(pt.Column) + 1,
+				isMut:    isMut,
+				mutStart: mutStart,
+				mutEnd:   mutEnd,
+			}
+			if isMut && group != nil {
+				b.group = group
+				group.members = append(group.members, b)
+			}
+			all = append(all, b)
+			stack[len(stack)-1].byName[name] = b
+		})
+	}
+
+	var markWriteExpr func(n *gotreesitter.Node)
+	markWriteExpr = func(n *gotreesitter.Node) {
+		if n == nil {
+			return
+		}
+		if n.Type(lang) == "expression_list" {
+			for i := 0; i < int(n.NamedChildCount()); i++ {
+				markWriteExpr(n.NamedChild(i))
+			}
+			return
+		}
+		if id := writeRootIdent(n, lang); id != nil {
+			if b := lookup(text(id)); b != nil {
+				b.writes++
+			}
+		}
+	}
+
+	var shadowPatternBindings func(p *gotreesitter.Node)
+	shadowPatternBindings = func(p *gotreesitter.Node) {
+		if p == nil {
+			return
+		}
+		switch p.Type(lang) {
+		case "identifier":
+			shadow(text(p))
+		case "if_let_variant":
+			for i := 0; i < p.ChildCount(); i++ {
+				if p.FieldNameForChild(i, lang) == "binding" {
+					if c := p.Child(i); c != nil {
+						shadow(text(c))
+					}
+				}
+			}
+		case "call_expression":
+			if args := p.ChildByFieldName("arguments", lang); args != nil {
+				for i := 0; i < int(args.NamedChildCount()); i++ {
+					arg := args.NamedChild(i)
+					if arg != nil && arg.Type(lang) == "identifier" {
+						shadow(text(arg))
+					}
+				}
+			}
+		case "or_pattern":
+			for i := 0; i < int(p.NamedChildCount()); i++ {
+				shadowPatternBindings(p.NamedChild(i))
+			}
+		}
+	}
+
+	var walk func(n *gotreesitter.Node)
+	walk = func(n *gotreesitter.Node) {
+		if n == nil {
+			return
+		}
+		nodeType := n.Type(lang)
+
+		if isLetDeclNode(nodeType) {
+			// Evaluate initializer (and guard else body) before bringing new names into scope.
+			for i := 0; i < int(n.NamedChildCount()); i++ {
+				child := n.NamedChild(i)
+				if child == nil {
+					continue
+				}
+				field := ""
+				for ci := 0; ci < n.ChildCount(); ci++ {
+					if n.Child(ci) == child {
+						field = n.FieldNameForChild(ci, lang)
+						break
+					}
+				}
+				if nodeType == "guard_let_statement" && (field == "value" || field == "body") {
+					walk(child)
+				} else if nodeType != "guard_let_statement" && field == "value" {
+					walk(child)
+				}
+			}
+			register(n)
+			if nodeType == "guard_let_statement" {
+				if whereNode := n.ChildByFieldName("where", lang); whereNode != nil {
+					walk(whereNode)
+				}
+			}
+			return
+		}
+
+		pushed := false
+		if isLintScopeNode(nodeType) {
+			// Walk expressions evaluated in the OUTER scope before pushing/shadowing.
+			switch nodeType {
+			case "for_in_statement", "for_in_index_statement":
+				if iterable := n.ChildByFieldName("iterable", lang); iterable != nil {
+					walk(iterable)
+				}
+				stack = append(stack, &lintScopeFrame{byName: make(map[string]*scopedLetBinding)})
+				if idx := n.ChildByFieldName("index", lang); idx != nil {
+					shadow(text(idx))
+				}
+				if v := n.ChildByFieldName("var", lang); v != nil {
+					shadow(text(v))
+				}
+				for i := 0; i < int(n.NamedChildCount()); i++ {
+					child := n.NamedChild(i)
+					if child != nil && child != n.ChildByFieldName("iterable", lang) && child != n.ChildByFieldName("index", lang) && child != n.ChildByFieldName("var", lang) {
+						walk(child)
+					}
+				}
+				stack = stack[:len(stack)-1]
+				return
+			case "list_comprehension", "parallel_comprehension", "map_comprehension":
+				if iterable := n.ChildByFieldName("iterable", lang); iterable != nil {
+					walk(iterable)
+				}
+				if workers := n.ChildByFieldName("workers", lang); workers != nil {
+					walk(workers)
+				}
+				stack = append(stack, &lintScopeFrame{byName: make(map[string]*scopedLetBinding)})
+				if idx := n.ChildByFieldName("index", lang); idx != nil {
+					shadow(text(idx))
+				}
+				if v := n.ChildByFieldName("var", lang); v != nil {
+					shadow(text(v))
+				}
+				if k := n.ChildByFieldName("key", lang); k != nil {
+					shadow(text(k))
+				}
+				if val := n.ChildByFieldName("val", lang); val != nil {
+					shadow(text(val))
+				}
+				for _, field := range []string{"expr", "expression", "key_expr", "val_expr", "filter"} {
+					if c := n.ChildByFieldName(field, lang); c != nil {
+						walk(c)
+					}
+				}
+				stack = stack[:len(stack)-1]
+				return
+			case "if_let_statement":
+				if val := n.ChildByFieldName("value", lang); val != nil {
+					walk(val)
+				}
+				var blocks []*gotreesitter.Node
+				for i := 0; i < int(n.NamedChildCount()); i++ {
+					c := n.NamedChild(i)
+					if c != nil && c.Type(lang) == "block" {
+						blocks = append(blocks, c)
+					}
+				}
+				if len(blocks) > 0 {
+					stack = append(stack, &lintScopeFrame{byName: make(map[string]*scopedLetBinding)})
+					shadowPatternBindings(n.ChildByFieldName("pattern", lang))
+					walk(blocks[0])
+					stack = stack[:len(stack)-1]
+				}
+				if len(blocks) > 1 {
+					walk(blocks[1])
+				}
+				return
+			case "select_arm":
+				if chanNode := n.ChildByFieldName("chan", lang); chanNode != nil {
+					walk(chanNode)
+				}
+				if durNode := n.ChildByFieldName("duration", lang); durNode != nil {
+					walk(durNode)
+				}
+				stack = append(stack, &lintScopeFrame{byName: make(map[string]*scopedLetBinding)})
+				if v := n.ChildByFieldName("var", lang); v != nil {
+					shadow(text(v))
+				}
+				if body := n.ChildByFieldName("body", lang); body != nil {
+					walk(body)
+				}
+				stack = stack[:len(stack)-1]
+				return
+			case "match_arm":
+				stack = append(stack, &lintScopeFrame{byName: make(map[string]*scopedLetBinding)})
+				shadowPatternBindings(n.ChildByFieldName("pattern", lang))
+				if guard := n.ChildByFieldName("guard", lang); guard != nil {
+					walk(guard)
+				}
+				if body := n.ChildByFieldName("body", lang); body != nil {
+					walk(body)
+				}
+				stack = stack[:len(stack)-1]
+				return
+			}
+			stack = append(stack, &lintScopeFrame{byName: make(map[string]*scopedLetBinding)})
+			pushed = true
+			if nodeType == "function_declaration" || nodeType == "fn_declaration" || nodeType == "method_declaration" || nodeType == "func_literal" || nodeType == "lambda_expression" {
+				shadowParams(n)
+			}
+		}
+
+		switch nodeType {
+		case "identifier":
+			if !writeLHS[n] {
+				if b := lookup(text(n)); b != nil {
+					b.reads++
+				}
+			}
+		case "fstring", "shell_command":
+			tmp := make(map[string]int)
+			countFStringReads(text(n), tmp)
+			for name, cnt := range tmp {
+				if b := lookup(name); b != nil {
+					b.reads += cnt
+				}
+			}
+		case "sql_query", "gsx_template":
+			tmp := make(map[string]int)
+			countEmbeddedTemplateReads(nodeType, text(n), tmp)
+			for name, cnt := range tmp {
+				if b := lookup(name); b != nil {
+					b.reads += cnt
+				}
+			}
+		case "assignment_statement":
+			if left := n.ChildByFieldName("left", lang); left != nil {
+				markWriteExpr(left)
+			}
+		case "short_var_declaration":
+			if right := n.ChildByFieldName("right", lang); right != nil {
+				walk(right)
+			}
+			if left := n.ChildByFieldName("left", lang); left != nil {
+				for i := 0; i < int(left.NamedChildCount()); i++ {
+					if c := left.NamedChild(i); c != nil && c.Type(lang) == "identifier" {
+						shadow(text(c))
+					}
+				}
+				if left.Type(lang) == "identifier" {
+					shadow(text(left))
+				}
+			}
+			if pushed {
+				stack = stack[:len(stack)-1]
+			}
+			return
+		case "inc_statement", "dec_statement":
+			if name := writeRootName(n.NamedChild(0), lang, text); name != "" {
+				if b := lookup(name); b != nil {
+					b.writes++
+				}
+			}
+		case "unary_expression":
+			if op := n.ChildByFieldName("operator", lang); op != nil && text(op) == "&" {
+				if name := writeRootName(n.ChildByFieldName("operand", lang), lang, text); name != "" {
+					if b := lookup(name); b != nil {
+						b.writes++
+					}
+				}
+			}
+		case "range_clause":
+			if right := n.ChildByFieldName("right", lang); right != nil {
+				walk(right)
+			}
+			if left := n.ChildByFieldName("left", lang); left != nil {
+				if rangeClauseDeclares(n, lang) {
+					for i := 0; i < int(left.NamedChildCount()); i++ {
+						if c := left.NamedChild(i); c != nil && c.Type(lang) == "identifier" {
+							shadow(text(c))
+						}
+					}
+					if left.Type(lang) == "identifier" {
+						shadow(text(left))
+					}
+				} else {
+					markWriteExpr(left)
+				}
+			}
+			if pushed {
+				stack = stack[:len(stack)-1]
+			}
+			return
+		}
+
+		for i := 0; i < int(n.NamedChildCount()); i++ {
+			walk(n.NamedChild(i))
+		}
+		if pushed {
+			stack = stack[:len(stack)-1]
+		}
+	}
+	walk(root)
+	return all
+}
+
+func markNonReadKeys(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte, writeLHS map[*gotreesitter.Node]bool) {
+	if n == nil {
+		return
+	}
+	nodeType := n.Type(lang)
+	forEachLetDeclBinding(n, lang, src, func(nameNode *gotreesitter.Node, _ string, _ bool) {
+		writeLHS[nameNode] = true
+	})
+	switch nodeType {
+	case "let_struct_declaration":
+		for i := 0; i < int(n.NamedChildCount()); i++ {
+			c := n.NamedChild(i)
+			if c != nil && c.Type(lang) == "let_struct_field" {
+				if fn := c.ChildByFieldName("field", lang); fn != nil {
+					writeLHS[fn] = true
+				}
+			}
+		}
+	case "named_argument", "struct_field_decl", "flag_field", "fn_typed_param", "lambda_typed_param":
+		if nameNode := n.ChildByFieldName("name", lang); nameNode != nil {
+			writeLHS[nameNode] = true
+		}
+	case "log_attr":
+		if keyNode := n.ChildByFieldName("key", lang); keyNode != nil {
+			writeLHS[keyNode] = true
+		}
+	case "assignment_statement", "short_var_declaration":
+		if left := n.ChildByFieldName("left", lang); left != nil {
+			markLHSIdents(left, lang, writeLHS)
+		}
+	}
 }
 
 // forEachLetDeclBinding visits each bound identifier in let / let-multi / let-struct / let-slice declarations.
@@ -434,32 +1012,7 @@ func countIdentifierReads(root *gotreesitter.Node, lang *gotreesitter.Language, 
 		if n == nil {
 			return
 		}
-		nodeType := n.Type(lang)
-		forEachLetDeclBinding(n, lang, src, func(nameNode *gotreesitter.Node, _ string, _ bool) {
-			writeLHS[nameNode] = true
-		})
-		switch nodeType {
-		case "let_struct_declaration":
-			// `let { fieldName: alias } = s`: `fieldName` is a struct field selector, not a variable read.
-			for i := 0; i < int(n.NamedChildCount()); i++ {
-				c := n.NamedChild(i)
-				if c != nil && c.Type(lang) == "let_struct_field" {
-					if fn := c.ChildByFieldName("field", lang); fn != nil {
-						writeLHS[fn] = true
-					}
-				}
-			}
-		case "assignment_statement":
-			left := n.ChildByFieldName("left", lang)
-			if left != nil {
-				markLHSIdents(left, lang, writeLHS)
-			}
-		case "short_var_declaration":
-			left := n.ChildByFieldName("left", lang)
-			if left != nil {
-				markLHSIdents(left, lang, writeLHS)
-			}
-		}
+		markNonReadKeys(n, lang, src, writeLHS)
 		for i := 0; i < int(n.NamedChildCount()); i++ {
 			markWrites(n.NamedChild(i))
 		}
@@ -687,17 +1240,36 @@ func rangeClauseDeclares(n *gotreesitter.Node, lang *gotreesitter.Language) bool
 	return false
 }
 
-// markLHSIdents marks all identifier nodes within an expression list as writes.
+// writeRootIdent returns the root identifier node for a write target (v, v.f, v[i], (v)).
+func writeRootIdent(n *gotreesitter.Node, lang *gotreesitter.Language) *gotreesitter.Node {
+	for n != nil {
+		switch n.Type(lang) {
+		case "identifier":
+			return n
+		case "selector_expression", "index_expression":
+			n = n.ChildByFieldName("operand", lang)
+		case "parenthesized_expression":
+			n = n.NamedChild(0)
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
+// markLHSIdents marks root target identifier nodes within an expression list as writes.
 func markLHSIdents(n *gotreesitter.Node, lang *gotreesitter.Language, ids map[*gotreesitter.Node]bool) {
 	if n == nil {
 		return
 	}
-	if n.Type(lang) == "identifier" {
-		ids[n] = true
+	if n.Type(lang) == "expression_list" {
+		for i := 0; i < int(n.NamedChildCount()); i++ {
+			markLHSIdents(n.NamedChild(i), lang, ids)
+		}
 		return
 	}
-	for i := 0; i < int(n.NamedChildCount()); i++ {
-		markLHSIdents(n.NamedChild(i), lang, ids)
+	if id := writeRootIdent(n, lang); id != nil {
+		ids[id] = true
 	}
 }
 
@@ -865,7 +1437,13 @@ func (r *redundantTryRule) Check(n *gotreesitter.Node, ctx *LintContext) []LintD
 		return nil
 	}
 	// Try to resolve the operand's type
-	typ, err := ctx.TypeEnv.Resolve(operand, ctx.Lang, ctx.Src)
+	var typ Type
+	var err error
+	if ctx.Root != nil {
+		typ, err = ctx.TypeEnv.ResolveAt(ctx.Root, operand, ctx.Lang, ctx.Src)
+	} else {
+		typ, err = ctx.TypeEnv.Resolve(operand, ctx.Lang, ctx.Src)
+	}
 	if err != nil || typ == nil {
 		return nil
 	}
@@ -882,6 +1460,38 @@ func (r *redundantTryRule) Check(n *gotreesitter.Node, ctx *LintContext) []LintD
 			return nil
 		}
 	}
+	var fix *LintFix
+	if nodeType == "postfix_try" {
+		for i := n.ChildCount() - 1; i >= 0; i-- {
+			c := n.Child(i)
+			if c != nil && !c.IsNamed() && c.Type(ctx.Lang) == "?" {
+				fix = &LintFix{
+					Title:       "Remove redundant '?'",
+					StartByte:   c.StartByte(),
+					EndByte:     c.EndByte(),
+					Replacement: "",
+				}
+				break
+			}
+		}
+	} else if nodeType == "error_propagation" {
+		for i := 0; i < n.ChildCount(); i++ {
+			c := n.Child(i)
+			if c != nil && !c.IsNamed() && c.Type(ctx.Lang) == "try" {
+				end := c.EndByte()
+				for int(end) < len(ctx.Src) && (ctx.Src[end] == ' ' || ctx.Src[end] == '\t') {
+					end++
+				}
+				fix = &LintFix{
+					Title:       "Remove redundant 'try'",
+					StartByte:   c.StartByte(),
+					EndByte:     end,
+					Replacement: "",
+				}
+				break
+			}
+		}
+	}
 	pt := n.StartPoint()
 	return []LintDiagnostic{{
 		Rule:     r.Name(),
@@ -889,6 +1499,7 @@ func (r *redundantTryRule) Check(n *gotreesitter.Node, ctx *LintContext) []LintD
 		Col:      int(pt.Column) + 1,
 		Message:  "try/? requires a value and a trailing error result",
 		Severity: r.Severity(),
+		Fix:      fix,
 	}}
 }
 
@@ -1014,12 +1625,31 @@ func (r *unnecessarySafeNavRule) Check(n *gotreesitter.Node, ctx *LintContext) [
 	if obj == nil {
 		return nil
 	}
-	objType, err := ctx.TypeEnv.Resolve(obj, ctx.Lang, ctx.Src)
+	var objType Type
+	var err error
+	if ctx.Root != nil {
+		objType, err = ctx.TypeEnv.ResolveAt(ctx.Root, obj, ctx.Lang, ctx.Src)
+	} else {
+		objType, err = ctx.TypeEnv.Resolve(obj, ctx.Lang, ctx.Src)
+	}
 	if err != nil || objType == nil {
 		return nil
 	}
-	if _, isPtr := objType.(*PointerType); isPtr {
-		return nil // pointer, safe nav is needed
+	if isSafeNavNilableTypeInEnv(ctx.TypeEnv, objType) {
+		return nil // pointer, interface, or named wrapper; safe nav is meaningful
+	}
+	var fix *LintFix
+	for i := 0; i < n.ChildCount(); i++ {
+		c := n.Child(i)
+		if c != nil && !c.IsNamed() && c.Type(ctx.Lang) == "?." {
+			fix = &LintFix{
+				Title:       "Replace ?. with .",
+				StartByte:   c.StartByte(),
+				EndByte:     c.EndByte(),
+				Replacement: ".",
+			}
+			break
+		}
 	}
 	pt := n.StartPoint()
 	return []LintDiagnostic{{
@@ -1028,6 +1658,7 @@ func (r *unnecessarySafeNavRule) Check(n *gotreesitter.Node, ctx *LintContext) [
 		Col:      int(pt.Column) + 1,
 		Message:  "unnecessary ?. on non-pointer type " + objType.String(),
 		Severity: r.Severity(),
+		Fix:      fix,
 	}}
 }
 

@@ -159,20 +159,36 @@ func digSliceIndex(seg any) (int, bool) {
 	case int64:
 		return int(v), true
 	case uint:
+		if uint(int(v)) != v || int(v) < 0 {
+			return 0, false
+		}
 		return int(v), true
+	case int32:
+		return int(v), true
+	case uint64:
+		if uint64(int(v)) != v || int(v) < 0 {
+			return 0, false
+		}
+		return int(v), true
+	case json.Number:
+		n, err := strconv.Atoi(string(v))
+		return n, err == nil
 	default:
 		return 0, false
 	}
 }
 
 // DigString extracts a string value at path, or "" if missing or not a string.
-func DigString(v any, path ...any) string {
+func DigString(v any, path ...any) string { s, _ := DigStringOK(v, path...); return s }
+
+// DigStringOK extracts a string value and reports whether it was present.
+func DigStringOK(v any, path ...any) (string, bool) {
 	val, ok := Dig(v, path...)
 	if !ok {
-		return ""
+		return "", false
 	}
-	s, _ := val.(string)
-	return s
+	s, ok := val.(string)
+	return s, ok
 }
 
 // DigInt extracts an integer at path (handling JSON float64, int, int64, uint).
@@ -192,7 +208,20 @@ func DigInt(v any, path ...any) (int, bool) {
 	case int64:
 		return int(n), true
 	case uint:
+		if uint(int(n)) != n || int(n) < 0 {
+			return 0, false
+		}
 		return int(n), true
+	case int32:
+		return int(n), true
+	case uint64:
+		if uint64(int(n)) != n || int(n) < 0 {
+			return 0, false
+		}
+		return int(n), true
+	case json.Number:
+		value, err := strconv.Atoi(string(n))
+		return value, err == nil
 	default:
 		return 0, false
 	}

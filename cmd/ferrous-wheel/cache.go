@@ -1,22 +1,78 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"go/parser"
 	"go/token"
 	"io"
+	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"golang.org/x/mod/modfile"
+	fwhostfs "m31labs.dev/ferrous-wheel/hostfs"
+	fwops "m31labs.dev/ferrous-wheel/ops"
 	fwweb "m31labs.dev/ferrous-wheel/web"
 )
+
+var (
+	goVersionOnce   sync.Once
+	cachedGoVersion string
+)
+
+func goToolVersion() string {
+	goVersionOnce.Do(func() {
+		out, err := exec.Command("go", "version").Output()
+		if err == nil {
+			cachedGoVersion = strings.TrimSpace(string(out))
+		}
+	})
+	return cachedGoVersion
+}
+
+func hasGoEmbedDirective(src []byte) bool {
+	for _, line := range bytes.Split(src, []byte("\n")) {
+		trimmed := bytes.TrimRight(line, "\r")
+		if bytes.HasPrefix(trimmed, []byte("//go:embed ")) || bytes.HasPrefix(trimmed, []byte("//go:embed\t")) || bytes.Equal(trimmed, []byte("//go:embed")) {
+			return true
+		}
+	}
+	return false
+}
+
+func hashEmbeddedFS(writePart func(string, []byte), prefix string, fsys fs.FS) bool {
+	var paths []string
+	if err := fs.WalkDir(fsys, ".", func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() || p == "." {
+			return nil
+		}
+		paths = append(paths, p)
+		return nil
+	}); err != nil {
+		return false
+	}
+	sort.Strings(paths)
+	for _, p := range paths {
+		data, err := fs.ReadFile(fsys, p)
+		if err != nil {
+			return false
+		}
+		writePart(prefix+":"+p, data)
+	}
+	return true
+}
 
 func cacheDisabled() bool {
 	v := strings.TrimSpace(strings.ToLower(os.Getenv("FW_NO_CACHE")))
@@ -54,15 +110,33 @@ func singleFileCachePath(goCode, sourcePath string) string {
 		h.Write([]byte{0})
 	}
 
-	writePart("version", []byte("fw-cache-v1"))
+	if hasGoEmbedDirective([]byte(goCode)) {
+		return ""
+	}
+
+	writePart("version", []byte("fw-cache-v2"))
+	writePart("fwversion", []byte(versionLine()))
 	writePart("go", []byte(runtime.Version()))
+	writePart("gotool", []byte(goToolVersion()))
 	writePart("goos", []byte(runtime.GOOS))
 	writePart("goarch", []byte(runtime.GOARCH))
 	writePart("goflags", []byte(os.Getenv("GOFLAGS")))
+	writePart("gowork", []byte(os.Getenv("GOWORK")))
+	writePart("goexperiment", []byte(os.Getenv("GOEXPERIMENT")))
 	writePart("cgo", []byte(os.Getenv("CGO_ENABLED")))
 	writePart("code", []byte(goCode))
 	if strings.Contains(goCode, `"m31labs.dev/ferrous-wheel/web"`) {
 		writePart("fwweb", []byte(fwweb.EmbeddedSource))
+	}
+	if strings.Contains(goCode, `"m31labs.dev/ferrous-wheel/ops"`) {
+		if !hashEmbeddedFS(writePart, "fwops", fwops.EmbeddedFiles) {
+			return ""
+		}
+	}
+	if strings.Contains(goCode, `"m31labs.dev/ferrous-wheel/hostfs"`) {
+		if !hashEmbeddedFS(writePart, "fwhostfs", fwhostfs.EmbeddedFiles) {
+			return ""
+		}
 	}
 
 	parentMod := ""
@@ -115,7 +189,10 @@ func singleFileCachePath(goCode, sourcePath string) string {
 // any local package cannot be safely hashed.
 func hashLocalModuleImports(h interface{ Write([]byte) (int, error) }, goCode, moduleRoot, modulePath string) bool {
 	visited := make(map[string]bool)
-	queue := extractGoImports([]byte(goCode))
+	queue, ok := extractGoImports([]byte(goCode))
+	if !ok {
+		return false
+	}
 	for len(queue) > 0 {
 		imp := queue[0]
 		queue = queue[1:]
@@ -161,7 +238,11 @@ func hashLocalModuleImports(h interface{ Write([]byte) (int, error) }, goCode, m
 			h.Write([]byte{0})
 			h.Write(data)
 			h.Write([]byte{0})
-			for _, sub := range extractGoImports(data) {
+			subs, ok := extractGoImports(data)
+			if !ok {
+				return false
+			}
+			for _, sub := range subs {
 				if !visited[sub] && (sub == modulePath || strings.HasPrefix(sub, modulePath+"/")) {
 					queue = append(queue, sub)
 				}
@@ -171,22 +252,27 @@ func hashLocalModuleImports(h interface{ Write([]byte) (int, error) }, goCode, m
 	return true
 }
 
-func extractGoImports(src []byte) []string {
+func extractGoImports(src []byte) ([]string, bool) {
+	if hasGoEmbedDirective(src) {
+		return nil, false
+	}
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, "file.go", src, parser.ImportsOnly)
 	if err != nil {
-		return nil
+		return nil, false
 	}
 	out := make([]string, 0, len(file.Imports))
 	for _, imp := range file.Imports {
 		if imp.Path == nil {
 			continue
 		}
-		if p, err := strconv.Unquote(imp.Path.Value); err == nil {
-			out = append(out, p)
+		p, err := strconv.Unquote(imp.Path.Value)
+		if err != nil {
+			return nil, false
 		}
+		out = append(out, p)
 	}
-	return out
+	return out, true
 }
 
 func isCachedBinaryReady(path string) bool {

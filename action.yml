@@ -6,7 +6,7 @@ branding:
 
 inputs:
   version:
-    description: Release tag (e.g. v0.9.1) or "latest"
+    description: Release tag (e.g. v0.11.0) or "latest"
     required: false
     default: latest
   from-source:
@@ -23,7 +23,7 @@ runs:
   using: composite
   steps:
     - id: install
-      shell: sh
+      shell: bash
       env:
         FW_VERSION: ${{ inputs.version }}
         FW_FROM_SOURCE: ${{ inputs.from-source }}
@@ -35,5 +35,13 @@ runs:
         else
           FW_INSTALL_DIR="$install_dir" sh "${GITHUB_ACTION_PATH}/scripts/install.sh"
         fi
+        bin="${install_dir}/ferrous-wheel"
+        if [ "${RUNNER_OS:-}" = "Windows" ] || [ -f "${bin}.exe" ]; then
+          bin="${bin}.exe"
+        fi
+        if [ "${RUNNER_OS:-}" = "Windows" ] && command -v cygpath >/dev/null 2>&1; then
+          install_dir="$(cygpath -w "$install_dir")"
+          bin="$(cygpath -w "$bin")"
+        fi
         echo "$install_dir" >> "$GITHUB_PATH"
-        echo "bin=${install_dir}/ferrous-wheel" >> "$GITHUB_OUTPUT"
+        echo "bin=${bin}" >> "$GITHUB_OUTPUT"

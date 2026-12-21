@@ -154,5 +154,126 @@
       "log.config!(level: .${1|info,debug,trace,warn,error|}, format: .${2|pretty,json|}, time: .${3|relative,wall,none|})"
     ],
     "description": "FW structured logger configuration"
+  },
+  "Theorem Declaration": {
+    "prefix": "theorem",
+    "body": [
+      "theorem ${1:name}(${2:x: int}) requires ${3:x >= 0} ensures ${4:x >= 0} by ${5|arith,smt,auto|}"
+    ],
+    "description": "FW statically verified theorem declaration"
+  },
+  "Function With Contracts": {
+    "prefix": "fncontract",
+    "body": [
+      "fn ${1:name}(${2:n: int}) -> ${3:int}",
+      "\trequires ${4:n >= 0}",
+      "\tensures ${5:result >= 0}",
+      "\tdecreases ${6:n}",
+      "{",
+      "\t$0",
+      "}"
+    ],
+    "description": "FW function with requires/ensures/decreases contracts"
+  },
+  "Guard Let": {
+    "prefix": "guardlet",
+    "body": [
+      "guard let ${1:val} = ${2:expr} else {",
+      "\t${3:return}",
+      "}"
+    ],
+    "description": "FW guard-let unwrap or early return"
+  },
+  "Schema Block": {
+    "prefix": "schema",
+    "body": [
+      "schema! {",
+      "\ttable ${1:users} {",
+      "\t\t${2:id}: int pk",
+      "\t\t${3:name}: string",
+      "\t}",
+      "}"
+    ],
+    "description": "FW declarative SQL schema! block"
+  },
+  "SQL Query": {
+    "prefix": "sql",
+    "body": [
+      "let ${1:q} = sql`SELECT ${2:id, name} FROM ${3:users} WHERE ${4:id = {id}}`"
+    ],
+    "description": "FW parameterized embedded SQL query"
+  },
+  "GSX Component": {
+    "prefix": "component",
+    "body": [
+      "component ${1:Card}(${2:title: string}) {",
+      "\tgsx`<section class=\"card\"><h2>{title}</h2>{children}</section>`",
+      "}"
+    ],
+    "description": "FW embedded GoSX component"
+  },
+  "Selena Shader": {
+    "prefix": "selena",
+    "body": [
+      "let ${1:mat} = selena`",
+      "material ${2:Glow} {",
+      "\tparam intensity: f32 = 1.0",
+      "\tsurface {",
+      "\t\treturn vec4<f32>(intensity, intensity, intensity, 1.0)",
+      "\t}",
+      "}`"
+    ],
+    "description": "FW embedded Selena shader material"
+  },
+  "Elio Compute Kernel": {
+    "prefix": "elio",
+    "body": [
+      "let ${1:kern} = elio`",
+      "kernel ${2:scale}(",
+      "\t@group(0) @binding(0) src: storage<read, array<f32>>,",
+      "\t@group(0) @binding(1) dst: storage<read_write, array<f32>>",
+      ") @workgroup_size(64, 1, 1) {",
+      "\tdst[gid.x] = src[gid.x] * 2.0",
+      "}`"
+    ],
+    "description": "FW embedded Elio GPU compute kernel"
+  },
+  "Memoized Function": {
+    "prefix": "memo",
+    "body": [
+      "memo fn ${1:compute}(${2:x: int}) -> ${3:int} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "FW memoized pure function"
+  },
+  "Cached Function": {
+    "prefix": "cached",
+    "body": [
+      "cached(${1:5m}) fn ${2:fetch}(${3:key: string}) -> (${4:string}, error) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "FW singleflight TTL-cached function"
+  },
+  "Web Server": {
+    "prefix": "web",
+    "body": [
+      "let srv = web.New()",
+      "srv.Get(\"${1:/health}\", fn(c: *web.Context) error {",
+      "\treturn c.JSON(200, map[string]any{\"ok\": true})",
+      "})",
+      "srv.Listen(\"${2::8080}\")?"
+    ],
+    "description": "FW embedded web server route"
+  },
+  "Struct Declaration": {
+    "prefix": "struct",
+    "body": [
+      "type ${1:Name} struct {",
+      "\t${2:Field} ${3:string}",
+      "}"
+    ],
+    "description": "Go/FW struct declaration"
   }
 }

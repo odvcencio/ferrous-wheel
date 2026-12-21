@@ -916,6 +916,7 @@ func (t *fwTranspiler) emitSourceFile(n *gotreesitter.Node) string {
 				t.containsNodeType(sn, "error_propagation") ||
 				t.containsNodeType(sn, "defer_error") ||
 				t.containsNodeType(sn, "error_or_expression") ||
+				t.containsInterpolationErrorFlow(sn) ||
 				t.containsTopLevelValueReturn(sn) {
 				usesErrorFlow = true
 				break
@@ -1011,13 +1012,6 @@ func (t *fwTranspiler) emitFnDecl(n *gotreesitter.Node) string {
 	}
 	cacheCfg, cacheValid := t.parseFnCacheConfigNode(cacheNode)
 	isCached := cacheCfg.enabled
-	if cacheInherited && isCached {
-		// Void methods in a `cached impl` block cannot meaningfully cache results.
-		if t.childByField(n, "result") == nil {
-			isCached = false
-			cacheCfg = fnCacheConfig{}
-		}
-	}
 	isLocked := t.childByField(n, "locked") != nil || (t.implLocked && t.implReceiver != "")
 
 	var recvPrefix string
@@ -1266,6 +1260,12 @@ func (t *fwTranspiler) emitFnDecl(n *gotreesitter.Node) string {
 			rest := strings.TrimPrefix(bodyCode[idx+1:], "\n")
 			bodyCode = bodyCode[:idx+1] + "\n" + lockPrefix + rest
 		}
+	}
+
+	if cacheInherited && isCached && strings.TrimSpace(resultText) == "" {
+		// Void methods in a `cached impl` block cannot meaningfully cache results.
+		isCached = false
+		cacheCfg = fnCacheConfig{}
 	}
 
 	if isCached && cacheValid {
@@ -1945,8 +1945,7 @@ func (t *fwTranspiler) emitSafeMethodCall(callNode, safeNav, typeArgsNode *gotre
 			if t.inferCtx != nil {
 				objType = t.inferCtx.Apply(objType)
 			}
-			_, isPtr := objType.(*PointerType)
-			if !isPtr {
+			if !isSafeNavNilableTypeInEnv(t.typeEnv, objType) {
 				return fmt.Sprintf("%s.%s%s%s", t.emit(obj), methodName, typeArgs, argListText)
 			}
 			if methodType, merr := t.typeEnv.ResolveFieldAccess(objType, methodName); merr == nil {
@@ -2719,12 +2718,8 @@ func (t *fwTranspiler) emitFString(n *gotreesitter.Node) string {
 			rawHole := inner[i+1 : end]
 			debugPrefix, holeAfterDebug, isDebug := splitFStringDebugEquals(rawHole)
 			if isDebug {
-				if rawMode {
-					escaped := strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`, "\r", `\r`, "\t", `\t`).Replace(debugPrefix)
-					chunks = append(chunks, chunk{text: escaped})
-				} else {
-					chunks = append(chunks, chunk{text: debugPrefix})
-				}
+				escaped := strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`, "\r", `\r`, "\t", `\t`).Replace(debugPrefix)
+				chunks = append(chunks, chunk{text: escaped})
 			}
 			hole := strings.TrimSpace(holeAfterDebug)
 			exprSrc, spec := splitFStringFormatSpec(hole)
@@ -2793,13 +2788,22 @@ func (t *fwTranspiler) emitFString(n *gotreesitter.Node) string {
 func scanInterpolationEnd(s string, start int) int {
 	depth := 1
 	inDQ := false
+	inDQEscaped := false
 	inSQ := false
 	inBQ := false
 	for i := start; i < len(s); i++ {
 		ch := s[i]
 		switch {
 		case inDQ:
-			if ch == '\\' {
+			if inDQEscaped {
+				if ch == '\\' && i+1 < len(s) && s[i+1] == '"' {
+					inDQ = false
+					inDQEscaped = false
+					i++
+				} else if ch == '\\' {
+					i++
+				}
+			} else if ch == '\\' {
 				i++
 			} else if ch == '"' {
 				inDQ = false
@@ -2816,8 +2820,17 @@ func scanInterpolationEnd(s string, start int) int {
 			}
 		default:
 			switch ch {
+			case '\\':
+				if i+1 < len(s) && s[i+1] == '"' {
+					inDQ = true
+					inDQEscaped = true
+					i++
+				} else if i+1 < len(s) && s[i+1] == '\\' {
+					i++
+				}
 			case '"':
 				inDQ = true
+				inDQEscaped = false
 			case '\'':
 				inSQ = true
 			case '`':
@@ -2840,6 +2853,7 @@ func splitFStringFormatSpec(hole string) (expr, spec string) {
 	inDQ, inSQ, inBQ := false, false, false
 	ternaryDepth := 0
 	colonIdx := -1
+	lastColonIdx := -1
 	for i := 0; i < len(hole); i++ {
 		ch := hole[i]
 		switch {
@@ -2861,6 +2875,10 @@ func splitFStringFormatSpec(hole string) (expr, spec string) {
 			}
 		default:
 			switch ch {
+			case '\\':
+				if i+1 < len(hole) && (hole[i+1] == '"' || hole[i+1] == '\\') {
+					i++
+				}
 			case '"':
 				inDQ = true
 			case '\'':
@@ -2887,10 +2905,32 @@ func splitFStringFormatSpec(hole string) (expr, spec string) {
 				}
 			case '?':
 				if paren == 0 && brack == 0 && brace == 0 {
+					// Do not treat `?.` (safe nav), `??` (null coalesce), or postfix `?`
+					// immediately before `:` (format spec) as a ternary opener.
+					next := byte(0)
+					if i+1 < len(hole) {
+						next = hole[i+1]
+					}
+					prev := byte(0)
+					if i > 0 {
+						prev = hole[i-1]
+					}
+					if next == '.' || next == '?' || prev == '?' {
+						continue
+					}
+					// Skip whitespace after `?` to see if `:` immediately follows (postfix `?` + format spec).
+					j := i + 1
+					for j < len(hole) && (hole[j] == ' ' || hole[j] == '\t') {
+						j++
+					}
+					if j < len(hole) && hole[j] == ':' {
+						continue
+					}
 					ternaryDepth++
 				}
 			case ':':
 				if paren == 0 && brack == 0 && brace == 0 {
+					lastColonIdx = i
 					if ternaryDepth > 0 {
 						ternaryDepth--
 					} else {
@@ -2900,14 +2940,129 @@ func splitFStringFormatSpec(hole string) (expr, spec string) {
 			}
 		}
 	}
-	if colonIdx <= 0 || colonIdx+1 >= len(hole) {
+	if colonIdx > 0 && colonIdx+1 < len(hole) {
+		candSpec := strings.TrimSpace(hole[colonIdx+1:])
+		if printfSpecRe.MatchString(candSpec) {
+			return strings.TrimSpace(hole[:colonIdx]), candSpec
+		}
 		return hole, ""
 	}
-	candSpec := strings.TrimSpace(hole[colonIdx+1:])
-	if printfSpecRe.MatchString(candSpec) {
-		return strings.TrimSpace(hole[:colonIdx]), candSpec
+	if lastColonIdx > 0 && lastColonIdx+1 < len(hole) {
+		candSpec := strings.TrimSpace(hole[lastColonIdx+1:])
+		if printfSpecRe.MatchString(candSpec) {
+			specPrefix := candSpec[0]
+			looksLikeFormatSpec := specPrefix == '.' || specPrefix == '+' || specPrefix == '-' ||
+				specPrefix == '#' || specPrefix == ' ' || specPrefix == '*' || (specPrefix >= '0' && specPrefix <= '9')
+			if looksLikeFormatSpec || (!inlineExprParsesCleanly(hole) && inlineExprParsesCleanly(hole[:lastColonIdx])) {
+				return strings.TrimSpace(hole[:lastColonIdx]), candSpec
+			}
+		}
 	}
 	return hole, ""
+}
+
+func inlineExprParsesCleanly(exprText string) bool {
+	lang, err := getFWLanguage()
+	if err != nil {
+		return false
+	}
+	wrapped := []byte("package _fwf\nfunc _fw() {\n\t_ = " + exprText + "\n}\n")
+	parser := gotreesitter.NewParser(lang)
+	tree, err := parser.Parse(wrapped)
+	if err != nil {
+		return false
+	}
+	defer tree.Release()
+	return !tree.RootNode().HasError()
+}
+
+func (t *fwTranspiler) containsInterpolationErrorFlow(n *gotreesitter.Node) bool {
+	if n == nil || t.lang == nil {
+		return false
+	}
+	nt := t.nodeType(n)
+	if nt == "fstring" || nt == "shell_command" {
+		for _, hole := range extractTemplateInterpolations(nt, t.text(n)) {
+			wrapped := []byte("package _fwf\nvar _ = (" + hole + "\n)\n")
+			parser := gotreesitter.NewParser(t.lang)
+			tree, err := parser.Parse(wrapped)
+			if err != nil {
+				continue
+			}
+			root := tree.RootNode()
+			found := !root.HasError() && (nodeTreeContainsType(root, t.lang, "postfix_try") ||
+				nodeTreeContainsType(root, t.lang, "error_propagation") ||
+				nodeTreeContainsType(root, t.lang, "error_or_expression"))
+			tree.Release()
+			if found {
+				return true
+			}
+		}
+		return false
+	}
+	for i := 0; i < int(n.NamedChildCount()); i++ {
+		if t.containsInterpolationErrorFlow(n.NamedChild(i)) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractTemplateInterpolations(kind, raw string) []string {
+	var inner string
+	rawMode := false
+	switch kind {
+	case "fstring":
+		if len(raw) < 3 || raw[0] != 'f' || (raw[1] != '"' && raw[1] != '`') {
+			return nil
+		}
+		rawMode = raw[1] == '`'
+		inner = raw[2 : len(raw)-1]
+	case "shell_command":
+		if len(raw) < 3 || raw[0] != '$' || (raw[1] != '"' && raw[1] != '`') {
+			return nil
+		}
+		rawMode = raw[1] == '`'
+		inner = raw[2 : len(raw)-1]
+	default:
+		return nil
+	}
+	var holes []string
+	for i := 0; i < len(inner); {
+		if !rawMode && inner[i] == '\\' && i+1 < len(inner) {
+			i += 2
+			continue
+		}
+		if inner[i] == '{' {
+			if i+1 < len(inner) && inner[i+1] == '{' {
+				i += 2
+				continue
+			}
+			end := scanInterpolationEnd(inner, i+1)
+			if end < 0 {
+				break
+			}
+			rawHole := inner[i+1 : end]
+			if kind == "fstring" {
+				_, holeAfterDebug, _ := splitFStringDebugEquals(rawHole)
+				exprPart, _ := splitFStringFormatSpec(strings.TrimSpace(holeAfterDebug))
+				if s := strings.TrimSpace(exprPart); s != "" {
+					holes = append(holes, s)
+				}
+			} else {
+				hole := strings.TrimSpace(rawHole)
+				hole = strings.TrimSpace(strings.TrimPrefix(hole, "..."))
+				hole = strings.TrimSpace(strings.TrimSuffix(hole, "..."))
+				if hole != "" {
+					holes = append(holes, hole)
+				}
+			}
+			i = end + 1
+			continue
+		}
+		i++
+	}
+	return holes
 }
 
 func (t *fwTranspiler) transpileInlineFWExpr(exprText string) (string, error) {
@@ -2917,7 +3072,7 @@ func (t *fwTranspiler) transpileInlineFWExpr(exprText string) (string, error) {
 	if t.lang == nil {
 		return exprText, nil
 	}
-	wrapped := []byte("package _fwf\nvar _ = (" + exprText + "\n)\n")
+	wrapped := []byte("package _fwf\nfunc _fw() {\n\t_ = (" + exprText + "\n)\n}\n")
 	parser := gotreesitter.NewParser(t.lang)
 	tree, err := parser.Parse(wrapped)
 	if err != nil {

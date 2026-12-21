@@ -110,9 +110,9 @@ func BuildTCBReport(source []byte, proof *ProofReport, overflowMode string, over
 			if aNode := n.ChildByFieldName("name", lang); aNode != nil {
 				alias = strings.TrimSpace(exportNodeText(aNode, source))
 			}
-			if impPath != "" {
+			if impPath != "" && alias != "_" && alias != "." {
 				key := alias
-				if key == "" || key == "_" || key == "." {
+				if key == "" {
 					key = path.Base(impPath)
 				}
 				imports[key] = impPath
@@ -149,25 +149,61 @@ func BuildTCBReport(source []byte, proof *ProofReport, overflowMode string, over
 		}
 		typ := n.Type(lang)
 		switch typ {
+		case "comment":
+			raw := strings.TrimSpace(exportNodeText(n, source))
+			if strings.HasPrefix(raw, "//go:linkname ") || strings.HasPrefix(raw, "//go:linkname\t") || raw == "//go:linkname" {
+				addEffect(n, "linkname", raw)
+			}
 		case "shell_command":
 			addEffect(n, "raw_shell", exportNodeText(n, source))
+			scanTCBInterpolations(n, lang, source, imports, addEffect)
+		case "fstring":
+			scanTCBInterpolations(n, lang, source, imports, addEffect)
+		case "mmap_block":
+			addEffect(n, "filesystem", "mmap_block")
+			addEffect(n, "unsafe", "syscall.Mmap")
+		case "unsafe_cast":
+			addEffect(n, "unsafe", "unsafe_cast")
+		case "arena_block":
+			addEffect(n, "unsafe", "arena_block")
+		case "packed_annotation":
+			addEffect(n, "unsafe", "packed_annotation")
+		case "sql_query":
+			addEffect(n, "database", "sql_query")
 		case "import_spec":
-			var impPath string
+			var alias, impPath string
 			if pNode := n.ChildByFieldName("path", lang); pNode != nil {
 				impPath = strings.Trim(exportNodeText(pNode, source), "\"`")
 			} else {
 				fields := strings.Fields(strings.TrimSpace(exportNodeText(n, source)))
-				if len(fields) > 0 {
-					impPath = strings.Trim(fields[len(fields)-1], "\"`")
+				if len(fields) == 2 {
+					alias = fields[0]
+					impPath = strings.Trim(fields[1], "\"`")
+				} else if len(fields) == 1 {
+					impPath = strings.Trim(fields[0], "\"`")
 				}
+			}
+			if aNode := n.ChildByFieldName("name", lang); aNode != nil {
+				alias = strings.TrimSpace(exportNodeText(aNode, source))
+			}
+			if alias == "." && impPath != "" {
+				addEffect(n, "external_import", "dot-import "+impPath)
+			} else if alias == "_" && impPath != "" {
+				addEffect(n, "external_import", "side-effect-import "+impPath)
 			}
 			switch {
 			case impPath == "unsafe":
 				addEffect(n, "unsafe", impPath)
 			case impPath == "reflect":
 				addEffect(n, "reflect", impPath)
-			case impPath == "C":
+			case impPath == "plugin":
+				addEffect(n, "plugin", impPath)
+			case impPath == "C", impPath == "runtime/cgo":
 				addEffect(n, "cgo", impPath)
+			case impPath == "database/sql":
+				addEffect(n, "database", impPath)
+			case impPath == "crypto/tls", impPath == "net/textproto":
+				addEffect(n, "network", impPath)
 			case strings.Contains(strings.Split(impPath, "/")[0], "."):
 				addEffect(n, "external_import", impPath)
 			}
@@ -179,19 +215,25 @@ func BuildTCBReport(source []byte, proof *ProofReport, overflowMode string, over
 			}
 			if impPath, ok := imports[operand]; ok {
 				switch impPath {
-				case "os/exec", "syscall":
+				case "os/exec", "syscall", "m31labs.dev/ferrous-wheel/ops":
 					addEffect(n, "process", impPath+"."+field)
-				case "net", "net/http", "net/rpc", "net/smtp":
+				case "net", "net/http", "net/rpc", "net/smtp", "net/textproto", "crypto/tls", "m31labs.dev/ferrous-wheel/web":
 					addEffect(n, "network", impPath+"."+field)
-				case "os", "io/fs", "path/filepath", "io/ioutil":
+				case "os", "io/fs", "path/filepath", "io/ioutil", "m31labs.dev/ferrous-wheel/hostfs":
 					addEffect(n, "filesystem", impPath+"."+field)
+				case "database/sql":
+					addEffect(n, "database", impPath+"."+field)
+				case "plugin":
+					addEffect(n, "plugin", impPath+"."+field)
+				case "unsafe":
+					addEffect(n, "unsafe", impPath+"."+field)
+				case "reflect":
+					addEffect(n, "reflect", impPath+"."+field)
 				}
-			} else if operand == "ops" && (field == "Run" || field == "Capture" || field == "Stream" || field == "Shell") {
-				addEffect(n, "process", "ops."+field)
-			} else if operand == "http" && (field == "Get" || field == "Post" || field == "Do" || field == "ListenAndServe") {
-				addEffect(n, "network", "http."+field)
-			} else if operand == "os" && (field == "Open" || field == "ReadFile" || field == "WriteFile" || field == "Remove" || field == "RemoveAll" || field == "Create") {
-				addEffect(n, "filesystem", "os."+field)
+			} else {
+				classifyAutoSelector(operand, field, func(cat, sym string) {
+					addEffect(n, cat, sym)
+				})
 			}
 		}
 		for i := 0; i < int(n.NamedChildCount()); i++ {
@@ -244,6 +286,130 @@ func BuildTCBReport(source []byte, proof *ProofReport, overflowMode string, over
 }
 
 // FormatText renders a human-readable TCB / explicit assumptions report.
+func classifyAutoSelector(operand, field string, emit func(category, symbol string)) {
+	switch operand {
+	case "ops":
+		emit("process", "ops."+field)
+	case "exec":
+		emit("process", "os/exec."+field)
+	case "syscall":
+		emit("process", "syscall."+field)
+	case "unsafe":
+		emit("unsafe", "unsafe."+field)
+	case "reflect":
+		emit("reflect", "reflect."+field)
+	case "plugin":
+		emit("plugin", "plugin."+field)
+	case "sql":
+		emit("database", "database/sql."+field)
+	case "hostfs":
+		emit("filesystem", "hostfs."+field)
+	case "filepath":
+		emit("filesystem", "path/filepath."+field)
+	case "web":
+		emit("network", "web."+field)
+	case "net":
+		emit("network", "net."+field)
+	case "http":
+		switch field {
+		case "Dir", "ServeFile":
+			emit("filesystem", "http."+field)
+		case "Get", "Post", "PostForm", "Head", "Do", "ListenAndServe", "ListenAndServeTLS",
+			"Client", "Transport", "NewRequest", "NewRequestWithContext", "DefaultClient":
+			emit("network", "http."+field)
+		}
+	case "os":
+		switch field {
+		case "Open", "OpenFile", "OpenRoot", "OpenInRoot", "ReadFile", "WriteFile", "Readlink",
+			"ReadDir", "Remove", "RemoveAll", "Rename", "Link", "Symlink", "Create", "CreateTemp",
+			"CopyFS", "Mkdir", "MkdirAll", "MkdirTemp", "Stat", "Lstat", "Chdir", "Chmod",
+			"Chown", "Lchown", "Chtimes", "Truncate", "DirFS", "StartProcess", "Setenv",
+			"Unsetenv", "Exit":
+			emit("filesystem", "os."+field)
+		}
+	}
+}
+
+func scanTCBInterpolations(n *gotreesitter.Node, lang *gotreesitter.Language, source []byte, imports map[string]string, addEffect func(*gotreesitter.Node, string, string)) {
+	raw := exportNodeText(n, source)
+	if len(raw) < 3 {
+		return
+	}
+	inner := raw[2 : len(raw)-1]
+	rawMode := raw[1] == '`'
+	parser := gotreesitter.NewParser(lang)
+	for i := 0; i < len(inner); {
+		if !rawMode && inner[i] == '\\' && i+1 < len(inner) {
+			i += 2
+			continue
+		}
+		if inner[i] == '{' {
+			if i+1 < len(inner) && inner[i+1] == '{' {
+				i += 2
+				continue
+			}
+			end := scanInterpolationEnd(inner, i+1)
+			if end < 0 {
+				break
+			}
+			hole := strings.TrimSpace(inner[i+1 : end])
+			if !rawMode && strings.Contains(hole, `\"`) {
+				hole = strings.ReplaceAll(hole, `\"`, `"`)
+			}
+			i = end + 1
+			if hole == "" {
+				continue
+			}
+			wrapped := []byte("package main\nvar _ = " + hole + "\n")
+			tree, err := parser.Parse(wrapped)
+			if err != nil || tree == nil {
+				continue
+			}
+			var walkHole func(h *gotreesitter.Node)
+			walkHole = func(h *gotreesitter.Node) {
+				if h == nil {
+					return
+				}
+				if h.Type(lang) == "selector_expression" {
+					op := exportNodeText(h.ChildByFieldName("operand", lang), wrapped)
+					fld := exportNodeText(h.ChildByFieldName("field", lang), wrapped)
+					if op != "" && fld != "" {
+						if impPath, ok := imports[op]; ok {
+							switch impPath {
+							case "os/exec", "syscall", "m31labs.dev/ferrous-wheel/ops":
+								addEffect(n, "process", impPath+"."+fld)
+							case "net", "net/http", "net/rpc", "net/smtp", "net/textproto", "crypto/tls", "m31labs.dev/ferrous-wheel/web":
+								addEffect(n, "network", impPath+"."+fld)
+							case "os", "io/fs", "path/filepath", "io/ioutil", "m31labs.dev/ferrous-wheel/hostfs":
+								addEffect(n, "filesystem", impPath+"."+fld)
+							case "database/sql":
+								addEffect(n, "database", impPath+"."+fld)
+							case "plugin":
+								addEffect(n, "plugin", impPath+"."+fld)
+							case "unsafe":
+								addEffect(n, "unsafe", impPath+"."+fld)
+							case "reflect":
+								addEffect(n, "reflect", impPath+"."+fld)
+							}
+						} else {
+							classifyAutoSelector(op, fld, func(cat, sym string) {
+								addEffect(n, cat, sym)
+							})
+						}
+					}
+				}
+				for j := 0; j < int(h.NamedChildCount()); j++ {
+					walkHole(h.NamedChild(j))
+				}
+			}
+			walkHole(tree.RootNode())
+			tree.Release()
+			continue
+		}
+		i++
+	}
+}
+
 func (r *TCBReport) FormatText() string {
 	if r == nil {
 		return "TCB Report\n(no report)\n"

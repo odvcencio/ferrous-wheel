@@ -295,11 +295,7 @@ func (e *TypeEnv) Resolve(n *gotreesitter.Node, lang *gotreesitter.Language, src
 			if len(resolvedArgs) > 0 {
 				substituted := make([]Type, len(results))
 				for i, r := range results {
-					if _, isTP := r.(*TypeParamType); isTP {
-						substituted[i] = resolvedArgs[0]
-					} else {
-						substituted[i] = r
-					}
+					substituted[i] = substituteCallType(r, resolvedArgs)
 				}
 				results = substituted
 			}
@@ -834,8 +830,12 @@ func (e *TypeEnv) Resolve(n *gotreesitter.Node, lang *gotreesitter.Language, src
 				elemType = it.Elem
 				indexType = Primitive("int")
 			case *MapType:
-				elemType = it.Value
-				indexType = it.Key
+				if indexNode == nil {
+					elemType = it.Key
+				} else {
+					elemType = it.Value
+					indexType = it.Key
+				}
 			case Primitive:
 				if it == Primitive("string") {
 					elemType = Primitive("rune")
@@ -935,6 +935,9 @@ func (e *TypeEnv) Resolve(n *gotreesitter.Node, lang *gotreesitter.Language, src
 		if len(ft.Results) == 0 {
 			return nil, fmt.Errorf("pipeline stage returns no value")
 		}
+		if len(ft.Results) > 1 {
+			return &TupleType{Elems: ft.Results}, nil
+		}
 		return ft.Results[0], nil
 
 	default:
@@ -963,10 +966,20 @@ func (e *TypeEnv) ResolveWithExpected(n *gotreesitter.Node, lang *gotreesitter.L
 
 // MustResolve is like Resolve but formats error with source location.
 func (e *TypeEnv) MustResolve(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte) (Type, error) {
+	if n == nil {
+		if e == nil {
+			return nil, fmt.Errorf("type error: nil node")
+		}
+		return nil, fmt.Errorf("%s: type error: nil node", e.filename)
+	}
 	typ, err := e.Resolve(n, lang, src)
 	if err != nil {
 		pos := n.StartPoint()
 		return nil, fmt.Errorf("%s:%d:%d: type error: %s", e.filename, pos.Row+1, pos.Column+1, err)
+	}
+	if typ == nil {
+		pos := n.StartPoint()
+		return nil, fmt.Errorf("%s:%d:%d: type error: unresolved type", e.filename, pos.Row+1, pos.Column+1)
 	}
 	if u, ok := typ.(*UnresolvedType); ok {
 		pos := n.StartPoint()
@@ -1103,10 +1116,14 @@ func (e *TypeEnv) resolveBlockValueType(block *gotreesitter.Node, lang *gotreesi
 		}
 	}
 	n := int(list.NamedChildCount())
-	if n == 0 {
-		return nil, fmt.Errorf("empty match arm block")
+	var last *gotreesitter.Node
+	for i := n - 1; i >= 0; i-- {
+		c := list.NamedChild(i)
+		if c != nil && c.Type(lang) != "comment" {
+			last = c
+			break
+		}
 	}
-	last := list.NamedChild(n - 1)
 	if last == nil {
 		return nil, fmt.Errorf("empty match arm block")
 	}
@@ -1343,4 +1360,18 @@ func (e *TypeEnv) resolveLambdaParams(params *gotreesitter.Node, lang *gotreesit
 		}
 	}
 	return types, nil
+}
+
+func substituteCallType(t Type, args []Type) Type {
+	if p, ok := t.(*TypeParamType); ok {
+		for i, name := range []string{"T", "U", "V", "K", "E"} {
+			if p.Name == name && i < len(args) {
+				return args[i]
+			}
+		}
+		if len(args) > 0 {
+			return args[0]
+		}
+	}
+	return t
 }

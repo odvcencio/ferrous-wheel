@@ -3,7 +3,6 @@ package ferrouswheel
 import (
 	"fmt"
 	"math/big"
-	"strconv"
 	"strings"
 
 	gotreesitter "github.com/odvcencio/gotreesitter"
@@ -219,6 +218,11 @@ func inferOperandWidth(n *gotreesitter.Node, widths map[string]IntWidth, lang *g
 	case "unary_expression":
 		return inferOperandWidth(n.ChildByFieldName("operand", lang), widths, lang, src)
 	case "binary_expression":
+		op := bvNodeText(n.ChildByFieldName("operator", lang), src)
+		switch op {
+		case "&&", "||", "==", "!=", "<", "<=", ">", ">=":
+			return IntWidth{}, false
+		}
 		if w, ok := inferOperandWidth(n.ChildByFieldName("left", lang), widths, lang, src); ok {
 			return w, true
 		}
@@ -265,6 +269,37 @@ func bigInterval(n *gotreesitter.Node, widths map[string]IntWidth, dom *boundsDo
 			return lo, hi, true
 		}
 		return nil, nil, false
+	}
+	if n.Type(lang) == "unary_expression" {
+		op := bvNodeText(n.ChildByFieldName("operator", lang), src)
+		if op == "-" {
+			olo, ohi, ook := bigInterval(n.ChildByFieldName("operand", lang), widths, dom, lang, src)
+			if ook {
+				return new(big.Int).Neg(ohi), new(big.Int).Neg(olo), true
+			}
+			return nil, nil, false
+		}
+		if op == "+" {
+			return bigInterval(n.ChildByFieldName("operand", lang), widths, dom, lang, src)
+		}
+	}
+	if n.Type(lang) == "binary_expression" {
+		op := bvNodeText(n.ChildByFieldName("operator", lang), src)
+		if op == "+" || op == "-" || op == "*" {
+			llo, lhi, lok := bigInterval(n.ChildByFieldName("left", lang), widths, dom, lang, src)
+			rlo, rhi, rok := bigInterval(n.ChildByFieldName("right", lang), widths, dom, lang, src)
+			if lok && rok {
+				switch op {
+				case "+":
+					return new(big.Int).Add(llo, rlo), new(big.Int).Add(lhi, rhi), true
+				case "-":
+					return new(big.Int).Sub(llo, rhi), new(big.Int).Sub(lhi, rlo), true
+				case "*":
+					lo, hi := bigMinMax(new(big.Int).Mul(llo, rlo), new(big.Int).Mul(llo, rhi), new(big.Int).Mul(lhi, rlo), new(big.Int).Mul(lhi, rhi))
+					return lo, hi, true
+				}
+			}
+		}
 	}
 	if dom != nil {
 		dmin, hasMin, dmax, hasMax := dom.interval(n, lang, src)
@@ -356,14 +391,18 @@ func checkOpOverflow(op string, left, right *gotreesitter.Node, widths map[strin
 			resHi = new(big.Int).Add(lHi, rHi)
 			if resHi.Cmp(hiW) > 0 {
 				witnessVal = resHi
-				if lText != "" && rText != "" && lOK && lLo.Cmp(lHi) != 0 {
-					witnessExpr = fmt.Sprintf("%s=%s", lText, lHi.String())
-				} else {
+				if lText != "" && rText != "" && lText != rText {
 					witnessExpr = fmt.Sprintf("%s=%s, %s=%s", lText, lHi.String(), rText, rHi.String())
+				} else {
+					witnessExpr = fmt.Sprintf("%s=%s", lText, lHi.String())
 				}
 			} else if resLo.Cmp(loW) < 0 {
 				witnessVal = resLo
-				witnessExpr = fmt.Sprintf("%s=%s", lText, lLo.String())
+				if lText != "" && rText != "" && lText != rText {
+					witnessExpr = fmt.Sprintf("%s=%s, %s=%s", lText, lLo.String(), rText, rLo.String())
+				} else {
+					witnessExpr = fmt.Sprintf("%s=%s", lText, lLo.String())
+				}
 			}
 		case "-":
 			kind = "sub"
@@ -372,31 +411,163 @@ func checkOpOverflow(op string, left, right *gotreesitter.Node, widths map[strin
 			resHi = new(big.Int).Sub(lHi, rLo)
 			if resLo.Cmp(loW) < 0 {
 				witnessVal = resLo
-				witnessExpr = fmt.Sprintf("%s=%s", lText, lLo.String())
+				if lText != "" && rText != "" && lText != rText {
+					witnessExpr = fmt.Sprintf("%s=%s, %s=%s", lText, lLo.String(), rText, rHi.String())
+				} else {
+					witnessExpr = fmt.Sprintf("%s=%s", lText, lLo.String())
+				}
 			} else if resHi.Cmp(hiW) > 0 {
 				witnessVal = resHi
-				witnessExpr = fmt.Sprintf("%s=%s", lText, lHi.String())
+				if lText != "" && rText != "" && lText != rText {
+					witnessExpr = fmt.Sprintf("%s=%s, %s=%s", lText, lHi.String(), rText, rLo.String())
+				} else {
+					witnessExpr = fmt.Sprintf("%s=%s", lText, lHi.String())
+				}
 			}
 		case "*":
 			kind = "mul"
 			sideCond = fmt.Sprintf("no_overflow_mul_%s(%s, %s)", w.Name, lText, rText)
-			p1 := new(big.Int).Mul(lLo, rLo)
-			p2 := new(big.Int).Mul(lLo, rHi)
-			p3 := new(big.Int).Mul(lHi, rLo)
-			p4 := new(big.Int).Mul(lHi, rHi)
-			resLo, resHi = bigMinMax(p1, p2, p3, p4)
+			type mulCorner struct {
+				lv, rv, prod *big.Int
+			}
+			corners := []mulCorner{
+				{lLo, rLo, new(big.Int).Mul(lLo, rLo)},
+				{lLo, rHi, new(big.Int).Mul(lLo, rHi)},
+				{lHi, rLo, new(big.Int).Mul(lHi, rLo)},
+				{lHi, rHi, new(big.Int).Mul(lHi, rHi)},
+			}
+			minC, maxC := corners[0], corners[0]
+			for _, c := range corners[1:] {
+				if c.prod.Cmp(minC.prod) < 0 {
+					minC = c
+				}
+				if c.prod.Cmp(maxC.prod) > 0 {
+					maxC = c
+				}
+			}
+			resLo, resHi = minC.prod, maxC.prod
 			if resHi.Cmp(hiW) > 0 {
 				witnessVal = resHi
-				witnessExpr = fmt.Sprintf("%s=%s", lText, lHi.String())
 				if lText != rText {
-					witnessExpr = fmt.Sprintf("%s=%s, %s=%s", lText, lHi.String(), rText, rHi.String())
+					witnessExpr = fmt.Sprintf("%s=%s, %s=%s", lText, maxC.lv.String(), rText, maxC.rv.String())
+				} else {
+					witnessExpr = fmt.Sprintf("%s=%s", lText, maxC.lv.String())
 				}
 			} else if resLo.Cmp(loW) < 0 {
 				witnessVal = resLo
-				witnessExpr = fmt.Sprintf("%s=%s", lText, lLo.String())
 				if lText != rText {
+					witnessExpr = fmt.Sprintf("%s=%s, %s=%s", lText, minC.lv.String(), rText, minC.rv.String())
+				} else {
+					witnessExpr = fmt.Sprintf("%s=%s", lText, minC.lv.String())
+				}
+			}
+		case "/":
+			kind = "div"
+			sideCond = fmt.Sprintf("no_overflow_div_%s(%s, %s)", w.Name, lText, rText)
+			zero := big.NewInt(0)
+			if rLo.Cmp(zero) <= 0 && rHi.Cmp(zero) >= 0 {
+				return OverflowObligation{
+					Kind:             kind,
+					Type:             w.Name,
+					Width:            w,
+					ProvenNoOverflow: false,
+					Counterexample:   fmt.Sprintf("%s=0 (division by zero)", rText),
+					SideCondition:    sideCond,
+				}, true
+			}
+			if w.Signed {
+				negOne := big.NewInt(-1)
+				if lLo.Cmp(loW) <= 0 && rLo.Cmp(negOne) <= 0 && rHi.Cmp(negOne) >= 0 {
+					return OverflowObligation{
+						Kind:             kind,
+						Type:             w.Name,
+						Width:            w,
+						ProvenNoOverflow: false,
+						Counterexample:   fmt.Sprintf("%s=%s, %s=-1 (%s signed division overflow)", lText, loW.String(), rText, w.Name),
+						SideCondition:    sideCond,
+					}, true
+				}
+			}
+			return OverflowObligation{
+				Kind:             kind,
+				Type:             w.Name,
+				Width:            w,
+				ProvenNoOverflow: true,
+				SideCondition:    sideCond,
+			}, true
+		case "%":
+			kind = "rem"
+			sideCond = fmt.Sprintf("no_zero_rem_%s(%s, %s)", w.Name, lText, rText)
+			zero := big.NewInt(0)
+			if rLo.Cmp(zero) <= 0 && rHi.Cmp(zero) >= 0 {
+				return OverflowObligation{
+					Kind:             kind,
+					Type:             w.Name,
+					Width:            w,
+					ProvenNoOverflow: false,
+					Counterexample:   fmt.Sprintf("%s=0 (modulo by zero)", rText),
+					SideCondition:    sideCond,
+				}, true
+			}
+			return OverflowObligation{
+				Kind:             kind,
+				Type:             w.Name,
+				Width:            w,
+				ProvenNoOverflow: true,
+				SideCondition:    sideCond,
+			}, true
+		case "<<", ">>":
+			kind = "shr"
+			if op == "<<" {
+				kind = "shl"
+			}
+			sideCond = fmt.Sprintf("valid_shift_%s(%s, %s)", w.Name, lText, rText)
+			zero := big.NewInt(0)
+			maxShift := big.NewInt(int64(w.Bits))
+			if rLo.Cmp(zero) < 0 {
+				return OverflowObligation{
+					Kind:             kind,
+					Type:             w.Name,
+					Width:            w,
+					ProvenNoOverflow: false,
+					Counterexample:   fmt.Sprintf("%s=%s (negative shift count panics)", rText, rLo.String()),
+					SideCondition:    sideCond,
+				}, true
+			}
+			if rHi.Cmp(maxShift) >= 0 {
+				return OverflowObligation{
+					Kind:             kind,
+					Type:             w.Name,
+					Width:            w,
+					ProvenNoOverflow: false,
+					Counterexample:   fmt.Sprintf("%s=%s (shift >= %d bits for %s)", rText, rHi.String(), w.Bits, w.Name),
+					SideCondition:    sideCond,
+				}, true
+			}
+			if op == "<<" {
+				shLo := uint(rLo.Int64())
+				shHi := uint(rHi.Int64())
+				resLo, resHi = bigMinMax(
+					new(big.Int).Lsh(lLo, shLo),
+					new(big.Int).Lsh(lLo, shHi),
+					new(big.Int).Lsh(lHi, shLo),
+					new(big.Int).Lsh(lHi, shHi),
+				)
+				if resHi.Cmp(hiW) > 0 {
+					witnessVal = resHi
+					witnessExpr = fmt.Sprintf("%s=%s, %s=%s", lText, lHi.String(), rText, rHi.String())
+				} else if resLo.Cmp(loW) < 0 {
+					witnessVal = resLo
 					witnessExpr = fmt.Sprintf("%s=%s, %s=%s", lText, lLo.String(), rText, rHi.String())
 				}
+			} else {
+				return OverflowObligation{
+					Kind:             kind,
+					Type:             w.Name,
+					Width:            w,
+					ProvenNoOverflow: true,
+					SideCondition:    sideCond,
+				}, true
 			}
 		default:
 			return OverflowObligation{}, false
@@ -420,18 +591,78 @@ func checkOpOverflow(op string, left, right *gotreesitter.Node, widths map[strin
 	}, true
 }
 
-// CheckExprOverflow walks arithmetic subexpressions inside node and reports overflow obligations.
-func CheckExprOverflow(node *gotreesitter.Node, params []proofParam, dom *boundsDomain, lang *gotreesitter.Language, src []byte) []OverflowObligation {
+func checkIncDecOverflow(op string, target *gotreesitter.Node, widths map[string]IntWidth, dom *boundsDomain, lang *gotreesitter.Language, src []byte) (OverflowObligation, bool) {
+	if target == nil {
+		return OverflowObligation{}, false
+	}
+	w, ok := inferOperandWidth(target, widths, lang, src)
+	if !ok {
+		return OverflowObligation{}, false
+	}
+	loW, hiW := w.bigBounds()
+	lLo, lHi, lOK := bigInterval(target, widths, dom, lang, src)
+	if !lOK {
+		lLo, lHi = new(big.Int).Set(loW), new(big.Int).Set(hiW)
+	}
+	one := big.NewInt(1)
+	lText := bvNodeText(target, src)
+	var kind, sideCond, ce string
+	var resLo, resHi *big.Int
+	if op == "++" {
+		kind = "add"
+		sideCond = fmt.Sprintf("no_overflow_add_%s(%s, 1)", w.Name, lText)
+		resLo = new(big.Int).Add(lLo, one)
+		resHi = new(big.Int).Add(lHi, one)
+		if resHi.Cmp(hiW) > 0 {
+			wrapped := bigTwosComplementWrap(resHi, w)
+			ce = fmt.Sprintf("%s=%s (%s overflow wraps %s -> %s)", lText, lHi.String(), w.Name, resHi.String(), wrapped.String())
+		}
+	} else {
+		kind = "sub"
+		sideCond = fmt.Sprintf("no_overflow_sub_%s(%s, 1)", w.Name, lText)
+		resLo = new(big.Int).Sub(lLo, one)
+		resHi = new(big.Int).Sub(lHi, one)
+		if resLo.Cmp(loW) < 0 {
+			wrapped := bigTwosComplementWrap(resLo, w)
+			ce = fmt.Sprintf("%s=%s (%s overflow wraps %s -> %s)", lText, lLo.String(), w.Name, resLo.String(), wrapped.String())
+		}
+	}
+	safe := resLo.Cmp(loW) >= 0 && resHi.Cmp(hiW) <= 0
+	return OverflowObligation{
+		Kind:             kind,
+		Type:             w.Name,
+		Width:            w,
+		ProvenNoOverflow: safe,
+		Counterexample:   ce,
+		SideCondition:    sideCond,
+	}, true
+}
+
+func compoundAssignBaseOp(op string) (string, bool) {
+	switch op {
+	case "+=":
+		return "+", true
+	case "-=":
+		return "-", true
+	case "*=":
+		return "*", true
+	case "/=":
+		return "/", true
+	case "%=":
+		return "%", true
+	case "<<=":
+		return "<<", true
+	case ">>=":
+		return ">>", true
+	default:
+		return "", false
+	}
+}
+
+func checkExprOverflowWithWidths(node *gotreesitter.Node, widths map[string]IntWidth, dom *boundsDomain, lang *gotreesitter.Language, src []byte) []OverflowObligation {
 	if node == nil || lang == nil {
 		return nil
 	}
-	widths := make(map[string]IntWidth, len(params))
-	for _, p := range params {
-		if w, ok := LookupIntWidth(p.typ); ok {
-			widths[p.name] = w
-		}
-	}
-
 	var out []OverflowObligation
 	var walk func(n *gotreesitter.Node)
 	walk = func(n *gotreesitter.Node) {
@@ -442,7 +673,7 @@ func CheckExprOverflow(node *gotreesitter.Node, params []proofParam, dom *bounds
 		switch typ {
 		case "binary_expression":
 			op := bvNodeText(n.ChildByFieldName("operator", lang), src)
-			if op == "+" || op == "-" || op == "*" {
+			if op == "+" || op == "-" || op == "*" || op == "/" || op == "%" || op == "<<" || op == ">>" {
 				left := n.ChildByFieldName("left", lang)
 				right := n.ChildByFieldName("right", lang)
 				if ob, ok := checkOpOverflow(op, left, right, widths, dom, lang, src); ok {
@@ -469,6 +700,33 @@ func CheckExprOverflow(node *gotreesitter.Node, params []proofParam, dom *bounds
 					}
 				}
 			}
+		case "inc_statement", "dec_statement":
+			if n.NamedChildCount() > 0 {
+				op := "++"
+				if typ == "dec_statement" {
+					op = "--"
+				}
+				if ob, ok := checkIncDecOverflow(op, n.NamedChild(0), widths, dom, lang, src); ok {
+					pt := n.StartPoint()
+					ob.Expr = bvNodeText(n, src)
+					ob.Line = int(pt.Row) + 1
+					ob.Col = int(pt.Column) + 1
+					out = append(out, ob)
+				}
+			}
+		case "assignment_statement":
+			op := bvNodeText(n.ChildByFieldName("operator", lang), src)
+			if baseOp, ok := compoundAssignBaseOp(op); ok {
+				left := irExtractFirstExpr(n.ChildByFieldName("left", lang), lang)
+				right := irExtractFirstExpr(n.ChildByFieldName("right", lang), lang)
+				if ob, ok2 := checkOpOverflow(baseOp, left, right, widths, dom, lang, src); ok2 {
+					pt := n.StartPoint()
+					ob.Expr = bvNodeText(n, src)
+					ob.Line = int(pt.Row) + 1
+					ob.Col = int(pt.Column) + 1
+					out = append(out, ob)
+				}
+			}
 		}
 		for i := 0; i < int(n.NamedChildCount()); i++ {
 			walk(n.NamedChild(i))
@@ -478,23 +736,200 @@ func CheckExprOverflow(node *gotreesitter.Node, params []proofParam, dom *bounds
 	return out
 }
 
-// CheckFnOverflow checks arithmetic inside a function's ensures clauses and body against param widths and requires bounds.
+// CheckExprOverflow walks arithmetic subexpressions inside node and reports overflow obligations.
+func CheckExprOverflow(node *gotreesitter.Node, params []proofParam, dom *boundsDomain, lang *gotreesitter.Language, src []byte) []OverflowObligation {
+	if node == nil || lang == nil {
+		return nil
+	}
+	widths := make(map[string]IntWidth, len(params))
+	for _, p := range params {
+		if w, ok := LookupIntWidth(p.typ); ok {
+			widths[p.name] = w
+		}
+	}
+	return checkExprOverflowWithWidths(node, widths, dom, lang, src)
+}
+
+func cloneWidthsMap(in map[string]IntWidth) map[string]IntWidth {
+	out := make(map[string]IntWidth, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+// CheckFnOverflow checks arithmetic inside a function's requires clauses, ensures clauses, and body
+// against param widths, return width, typed locals, and path-sensitive requires/mutation bounds.
 func CheckFnOverflow(sp *fnContractSpec, lang *gotreesitter.Language, src []byte) []OverflowObligation {
 	if sp == nil || lang == nil {
 		return nil
 	}
+	widths := make(map[string]IntWidth, len(sp.params)+2)
+	for _, p := range sp.params {
+		if w, ok := LookupIntWidth(p.typ); ok {
+			widths[p.name] = w
+		}
+	}
+	if sp.retType != "" {
+		if w, ok := LookupIntWidth(sp.retType); ok {
+			widths["result"] = w
+			if sp.retName != "" {
+				widths[sp.retName] = w
+			}
+		}
+	}
 	dom := newBoundsDomain()
+	var out []OverflowObligation
 	for _, req := range sp.requires {
+		out = append(out, checkExprOverflowWithWidths(req, widths, dom, lang, src)...)
 		dom.assumeExpr(req, lang, src, true)
 	}
-	var out []OverflowObligation
 	for _, ens := range sp.ensures {
-		out = append(out, CheckExprOverflow(ens, sp.params, dom, lang, src)...)
+		out = append(out, checkExprOverflowWithWidths(ens, widths, dom, lang, src)...)
 	}
 	if sp.body != nil {
-		out = append(out, CheckExprOverflow(sp.body, sp.params, dom, lang, src)...)
+		var walkBody func(n *gotreesitter.Node, curDom *boundsDomain, curWidths map[string]IntWidth)
+		walkBody = func(n *gotreesitter.Node, curDom *boundsDomain, curWidths map[string]IntWidth) {
+			if n == nil {
+				return
+			}
+			if n.Type(lang) != "block" && n.Type(lang) != "statement_list" {
+				out = append(out, checkExprOverflowWithWidths(n, curWidths, curDom, lang, src)...)
+				return
+			}
+			stmts := irFirstStmtList(n, lang)
+			for _, st := range stmts {
+				if st == nil {
+					continue
+				}
+				switch st.Type(lang) {
+				case "let_declaration":
+					nn := st.ChildByFieldName("name", lang)
+					tn := st.ChildByFieldName("type", lang)
+					vn := st.ChildByFieldName("value", lang)
+					if vn != nil {
+						out = append(out, checkExprOverflowWithWidths(vn, curWidths, curDom, lang, src)...)
+					}
+					if nn != nil {
+						name := bvNodeText(nn, src)
+						var lo, hi int64
+						var hasLo, hasHi bool
+						if vn != nil {
+							lo, hasLo, hi, hasHi = curDom.interval(vn, lang, src)
+						}
+						curDom.forgetVar(name)
+						if tn != nil {
+							if w, ok := LookupIntWidth(bvNodeText(tn, src)); ok {
+								curWidths[name] = w
+							}
+						} else if vn != nil {
+							if w, ok := inferOperandWidth(vn, curWidths, lang, src); ok {
+								curWidths[name] = w
+							}
+						}
+						if hasLo {
+							curDom.addDiff(boundsZeroNode, name, -lo)
+						}
+						if hasHi {
+							curDom.addDiff(name, boundsZeroNode, hi)
+						}
+					}
+				case "short_var_declaration":
+					left := st.ChildByFieldName("left", lang)
+					right := st.ChildByFieldName("right", lang)
+					if right != nil {
+						out = append(out, checkExprOverflowWithWidths(right, curWidths, curDom, lang, src)...)
+					}
+					if left != nil {
+						lhs := irExtractFirstExpr(left, lang)
+						if lhs != nil && lhs.Type(lang) == "identifier" {
+							name := bvNodeText(lhs, src)
+							var lo, hi int64
+							var hasLo, hasHi bool
+							rhs := irExtractFirstExpr(right, lang)
+							if rhs != nil {
+								lo, hasLo, hi, hasHi = curDom.interval(rhs, lang, src)
+							}
+							curDom.forgetVar(name)
+							if rhs != nil {
+								if w, ok := inferOperandWidth(rhs, curWidths, lang, src); ok {
+									curWidths[name] = w
+								}
+							}
+							if hasLo {
+								curDom.addDiff(boundsZeroNode, name, -lo)
+							}
+							if hasHi {
+								curDom.addDiff(name, boundsZeroNode, hi)
+							}
+						}
+					}
+				case "assignment_statement":
+					out = append(out, checkExprOverflowWithWidths(st, curWidths, curDom, lang, src)...)
+					for name := range collectMutatedVars(st, lang, src) {
+						curDom.forgetVar(name)
+					}
+				case "inc_statement", "dec_statement":
+					out = append(out, checkExprOverflowWithWidths(st, curWidths, curDom, lang, src)...)
+					for name := range collectMutatedVars(st, lang, src) {
+						curDom.forgetVar(name)
+					}
+				case "if_statement":
+					if init := st.ChildByFieldName("initializer", lang); init != nil {
+						out = append(out, checkExprOverflowWithWidths(init, curWidths, curDom, lang, src)...)
+						for name := range collectMutatedVars(init, lang, src) {
+							curDom.forgetVar(name)
+						}
+					}
+					cond := st.ChildByFieldName("condition", lang)
+					if cond != nil {
+						out = append(out, checkExprOverflowWithWidths(cond, curWidths, curDom, lang, src)...)
+					}
+					tDom := curDom.clone()
+					if cond != nil {
+						tDom.assumeExpr(cond, lang, src, true)
+					}
+					walkBody(st.ChildByFieldName("consequence", lang), tDom, cloneWidthsMap(curWidths))
+					if alt := st.ChildByFieldName("alternative", lang); alt != nil {
+						fDom := curDom.clone()
+						if cond != nil {
+							fDom.assumeExpr(cond, lang, src, false)
+						}
+						walkBody(alt, fDom, cloneWidthsMap(curWidths))
+					}
+					for name := range collectMutatedVars(st, lang, src) {
+						curDom.forgetVar(name)
+					}
+				case "guard_statement":
+					cond := st.ChildByFieldName("condition", lang)
+					if cond != nil {
+						out = append(out, checkExprOverflowWithWidths(cond, curWidths, curDom, lang, src)...)
+					}
+					elseDom := curDom.clone()
+					if cond != nil {
+						elseDom.assumeExpr(cond, lang, src, false)
+					}
+					walkBody(st.ChildByFieldName("body", lang), elseDom, cloneWidthsMap(curWidths))
+					if cond != nil {
+						curDom.assumeExpr(cond, lang, src, true)
+					}
+				case "for_statement", "for_in_statement", "for_in_index_statement":
+					for name := range collectMutatedVars(st, lang, src) {
+						curDom.forgetVar(name)
+					}
+					out = append(out, checkExprOverflowWithWidths(st, curWidths, curDom, lang, src)...)
+				default:
+					out = append(out, checkExprOverflowWithWidths(st, curWidths, curDom, lang, src)...)
+				}
+			}
+		}
+		walkBody(sp.body, dom.clone(), curWidthsCopy(widths))
 	}
 	return out
+}
+
+func curWidthsCopy(w map[string]IntWidth) map[string]IntWidth {
+	return cloneWidthsMap(w)
 }
 
 // FormatOverflowModeReport formats overflow obligations for the active overflow mode.
@@ -518,69 +953,114 @@ func FormatOverflowModeReport(obs []OverflowObligation, mode OverflowMode) strin
 	return b.String()
 }
 
+func formatBVLiteral(v *big.Int, bits int, signed bool) string {
+	if bits <= 0 {
+		bits = 64
+	}
+	if signed {
+		half := new(big.Int).Lsh(big.NewInt(1), uint(bits-1))
+		lo := new(big.Int).Neg(half)
+		hi := new(big.Int).Sub(half, big.NewInt(1))
+		if v.Cmp(lo) < 0 || v.Cmp(hi) > 0 {
+			return fmt.Sprintf("(_ overflow_literal_%s_for_i%d)", v.String(), bits)
+		}
+	} else {
+		hi := new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), uint(bits)), big.NewInt(1))
+		if v.Sign() < 0 || v.Cmp(hi) > 0 {
+			return fmt.Sprintf("(_ overflow_literal_%s_for_u%d)", v.String(), bits)
+		}
+	}
+	if v.Sign() < 0 {
+		return fmt.Sprintf("(bvneg (_ bv%s %d))", new(big.Int).Abs(v).String(), bits)
+	}
+	return fmt.Sprintf("(_ bv%s %d)", v.String(), bits)
+}
+
 // ExprToSMTLIB2BV translates a CST expression into SMT-LIB2 bitvector syntax using operand widths.
 func ExprToSMTLIB2BV(n *gotreesitter.Node, widths map[string]IntWidth, defaultBits int, lang *gotreesitter.Language, src []byte) string {
+	return exprToSMTLIB2BVMode(n, widths, defaultBits, true, false, lang, src)
+}
+
+func exprToSMTLIB2BVMode(n *gotreesitter.Node, widths map[string]IntWidth, defaultBits int, defaultSigned bool, signKnown bool, lang *gotreesitter.Language, src []byte) string {
 	if defaultBits <= 0 {
 		defaultBits = 64
 	}
 	if n == nil || lang == nil {
-		return "true"
+		return "(unsupported_expr)"
 	}
 	n = unwrapParensNode(n, lang)
 	if n == nil {
-		return "true"
+		return "(unsupported_expr)"
 	}
 	switch n.Type(lang) {
 	case "true", "false", "identifier":
 		return bvNodeText(n, src)
 	case "int_literal":
 		raw := strings.ReplaceAll(bvNodeText(n, src), "_", "")
-		if v, err := strconv.ParseInt(raw, 0, 64); err == nil {
-			if v < 0 {
-				return fmt.Sprintf("(bvneg (_ bv%d %d))", -v, defaultBits)
-			}
-			return fmt.Sprintf("(_ bv%d %d)", v, defaultBits)
-		}
 		if v, ok := new(big.Int).SetString(raw, 0); ok {
+			if signKnown {
+				return formatBVLiteral(v, defaultBits, defaultSigned)
+			}
+			// When signedness isn't inferred, accept values representable in either signed or unsigned bits.
+			maxU := new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), uint(defaultBits)), big.NewInt(1))
+			minS := new(big.Int).Neg(new(big.Int).Lsh(big.NewInt(1), uint(defaultBits-1)))
+			if v.Cmp(minS) < 0 || v.Cmp(maxU) > 0 {
+				return fmt.Sprintf("(_ overflow_literal_%s_for_bv%d)", v.String(), defaultBits)
+			}
 			if v.Sign() < 0 {
 				return fmt.Sprintf("(bvneg (_ bv%s %d))", new(big.Int).Abs(v).String(), defaultBits)
 			}
 			return fmt.Sprintf("(_ bv%s %d)", v.String(), defaultBits)
 		}
-		return fmt.Sprintf("(_ bv%s %d)", raw, defaultBits)
+		return "(unsupported_expr)"
 	case "unary_expression":
 		op := bvNodeText(n.ChildByFieldName("operator", lang), src)
 		operand := n.ChildByFieldName("operand", lang)
 		bits := defaultBits
+		signed := defaultSigned
+		sk := signKnown
 		if w, ok := inferOperandWidth(operand, widths, lang, src); ok {
 			bits = w.Bits
+			signed = w.Signed
+			sk = true
 		}
 		if op == "!" {
-			return "(not " + ExprToSMTLIB2BV(operand, widths, bits, lang, src) + ")"
+			return "(not " + exprToSMTLIB2BVMode(operand, widths, bits, signed, sk, lang, src) + ")"
 		}
 		if op == "-" {
-			return "(bvneg " + ExprToSMTLIB2BV(operand, widths, bits, lang, src) + ")"
+			if v, ok := parseBigIntLit(n, lang, src); ok && sk {
+				return formatBVLiteral(v, bits, signed)
+			}
+			return "(bvneg " + exprToSMTLIB2BVMode(operand, widths, bits, signed, sk, lang, src) + ")"
 		}
+		return "(unsupported_expr)"
 	case "binary_expression":
 		op := bvNodeText(n.ChildByFieldName("operator", lang), src)
 		left := n.ChildByFieldName("left", lang)
 		right := n.ChildByFieldName("right", lang)
-		signed := true
+		if op == "&&" || op == "||" {
+			l := exprToSMTLIB2BVMode(left, widths, defaultBits, defaultSigned, false, lang, src)
+			r := exprToSMTLIB2BVMode(right, widths, defaultBits, defaultSigned, false, lang, src)
+			if op == "&&" {
+				return fmt.Sprintf("(and %s %s)", l, r)
+			}
+			return fmt.Sprintf("(or %s %s)", l, r)
+		}
+		signed := defaultSigned
 		bits := defaultBits
+		sk := signKnown
 		if w, ok := inferOperandWidth(left, widths, lang, src); ok {
 			signed = w.Signed
 			bits = w.Bits
+			sk = true
 		} else if w, ok := inferOperandWidth(right, widths, lang, src); ok {
 			signed = w.Signed
 			bits = w.Bits
+			sk = true
 		}
-		l := ExprToSMTLIB2BV(left, widths, bits, lang, src)
-		r := ExprToSMTLIB2BV(right, widths, bits, lang, src)
+		l := exprToSMTLIB2BVMode(left, widths, bits, signed, sk, lang, src)
+		r := exprToSMTLIB2BVMode(right, widths, bits, signed, sk, lang, src)
 		switch op {
-		case "&&":
-			return fmt.Sprintf("(and %s %s)", l, r)
-		case "||":
-			return fmt.Sprintf("(or %s %s)", l, r)
 		case "==":
 			return fmt.Sprintf("(= %s %s)", l, r)
 		case "!=":
@@ -591,6 +1071,16 @@ func ExprToSMTLIB2BV(n *gotreesitter.Node, widths map[string]IntWidth, defaultBi
 			return fmt.Sprintf("(bvsub %s %s)", l, r)
 		case "*":
 			return fmt.Sprintf("(bvmul %s %s)", l, r)
+		case "/":
+			if signed {
+				return fmt.Sprintf("(bvsdiv %s %s)", l, r)
+			}
+			return fmt.Sprintf("(bvudiv %s %s)", l, r)
+		case "%":
+			if signed {
+				return fmt.Sprintf("(bvsrem %s %s)", l, r)
+			}
+			return fmt.Sprintf("(bvurem %s %s)", l, r)
 		case ">":
 			if signed {
 				return fmt.Sprintf("(bvsgt %s %s)", l, r)
@@ -611,7 +1101,15 @@ func ExprToSMTLIB2BV(n *gotreesitter.Node, widths map[string]IntWidth, defaultBi
 				return fmt.Sprintf("(bvsle %s %s)", l, r)
 			}
 			return fmt.Sprintf("(bvule %s %s)", l, r)
+		case "<<":
+			return fmt.Sprintf("(bvshl %s %s)", l, r)
+		case ">>":
+			if signed {
+				return fmt.Sprintf("(bvashr %s %s)", l, r)
+			}
+			return fmt.Sprintf("(bvlshr %s %s)", l, r)
 		}
+		return "(unsupported_expr)"
 	}
-	return bvNodeText(n, src)
+	return "(unsupported_expr)"
 }

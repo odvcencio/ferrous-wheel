@@ -106,11 +106,71 @@ func exportSMTLogic(types []string, bitVec bool) string {
 }
 
 func exportLeanExpr(s string) string {
-	s = strings.ReplaceAll(s, "&&", "∧")
-	s = strings.ReplaceAll(s, "||", "∨")
-	s = strings.ReplaceAll(s, "!=", "≠")
-	s = strings.ReplaceAll(s, "==", "=")
-	return s
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		ch := s[i]
+		// Preserve string literals verbatim.
+		if ch == '"' {
+			b.WriteByte(ch)
+			i++
+			for i < len(s) {
+				c := s[i]
+				b.WriteByte(c)
+				i++
+				if c == '\\' && i < len(s) {
+					b.WriteByte(s[i])
+					i++
+					continue
+				}
+				if c == '"' {
+					break
+				}
+			}
+			continue
+		}
+		if ch == '`' {
+			b.WriteByte(ch)
+			i++
+			for i < len(s) {
+				c := s[i]
+				b.WriteByte(c)
+				i++
+				if c == '`' {
+					break
+				}
+			}
+			continue
+		}
+		if i+1 < len(s) {
+			switch s[i : i+2] {
+			case "&&":
+				b.WriteString("∧")
+				i += 2
+				continue
+			case "||":
+				b.WriteString("∨")
+				i += 2
+				continue
+			case "!=":
+				b.WriteString("≠")
+				i += 2
+				continue
+			case "==":
+				b.WriteString("=")
+				i += 2
+				continue
+			}
+		}
+		if ch == '!' {
+			b.WriteString("¬")
+			i++
+			continue
+		}
+		b.WriteByte(ch)
+		i++
+	}
+	return b.String()
 }
 
 func buildWidthMap(params []proofParam, retType string) map[string]IntWidth {
@@ -141,6 +201,7 @@ func ExportFnContractLean4(sp *fnContractSpec, src []byte) string {
 		return ""
 	}
 	var b strings.Builder
+	b.WriteString("-- NOTE: function body is not encoded; 'result' is unconstrained (contract obligation stub)\n")
 	fmt.Fprintf(&b, "theorem %s_contract", safeProofName(sp.name))
 	for _, p := range sp.params {
 		fmt.Fprintf(&b, " (%s : %s)", safeProofName(p.name), exportLeanType(p.typ))
@@ -161,8 +222,35 @@ func ExportFnContractLean4(sp *fnContractSpec, src []byte) string {
 		}
 		b.WriteString(strings.Join(goals, " ∧ "))
 	}
-	b.WriteString(" := by\n  omega\n")
+	b.WriteString(" := by\n  sorry -- function body not encoded; supply implementation proof\n")
 	return b.String()
+}
+
+func extractSingleReturnExpr(body *gotreesitter.Node, lang *gotreesitter.Language) *gotreesitter.Node {
+	if body == nil || lang == nil {
+		return nil
+	}
+	if body.Type(lang) != "block" && body.Type(lang) != "statement_list" {
+		return body
+	}
+	stmts := irFirstStmtList(body, lang)
+	if len(stmts) != 1 {
+		return nil
+	}
+	st := stmts[0]
+	if st.Type(lang) == "return_statement" {
+		for k := 0; k < int(st.NamedChildCount()); k++ {
+			ch := st.NamedChild(k)
+			if ch != nil {
+				return irExtractFirstExpr(ch, lang)
+			}
+		}
+		return nil
+	}
+	if st.Type(lang) == "expression_statement" && st.NamedChildCount() > 0 {
+		return st.NamedChild(0)
+	}
+	return nil
 }
 
 // ExportFnContractSMTLIB2 exports a function's requires/ensures contract as SMT-LIB2.
@@ -202,6 +290,20 @@ func ExportFnContractSMTLIB2(sp *fnContractSpec, lang *gotreesitter.Language, sr
 	}
 	for _, req := range sp.requires {
 		fmt.Fprintf(&b, "(assert %s)\n", exportExprSMT(req, widths, lang, src, bitVec))
+	}
+	// Encode single-return expression bodies when representable; otherwise clearly warn.
+	bodyBound := false
+	if sp.retType != "" {
+		if retExpr := extractSingleReturnExpr(sp.body, lang); retExpr != nil {
+			smtBody := exportExprSMT(retExpr, widths, lang, src, bitVec)
+			if smtBody != "" && !strings.Contains(smtBody, "unsupported_expr") && !strings.Contains(smtBody, "overflow_literal") {
+				fmt.Fprintf(&b, "(assert (= result %s))\n", smtBody)
+				bodyBound = true
+			}
+		}
+	}
+	if !bodyBound && len(sp.ensures) > 0 {
+		b.WriteString("; WARNING: function body is not encoded; 'result' is unconstrained (contract obligation stub)\n")
 	}
 	if len(sp.ensures) == 1 {
 		fmt.Fprintf(&b, "(assert (not %s))\n", exportExprSMT(sp.ensures[0], widths, lang, src, bitVec))
@@ -272,6 +374,7 @@ func ExportStructInvariantSMTLIB2(sp *structRefinementSpec, lang *gotreesitter.L
 	}
 
 	var b strings.Builder
+	b.WriteString("; NOTE: checks satisfiability of invariant negation over unconstrained fields (sat means invariant is not tautological)\n")
 	fmt.Fprintf(&b, "; overflow-mode: %s\n(set-logic %s)\n", mode, exportSMTLogic(types, bitVec))
 	for _, p := range params {
 		fmt.Fprintf(&b, "(declare-const %s %s)\n", safeProofName(p.name), exportSMTType(p.typ, bitVec))
@@ -386,6 +489,7 @@ func ExportAllProofArtifacts(source []byte, opts ProofExportOptions) ([]ProofArt
 						node:    n,
 						params:  extractProofParams(n.ChildByFieldName("parameters", lang), lang, source),
 						retName: extractFirstReturnName(n, lang, source),
+						body:    n.ChildByFieldName("body", lang),
 					}
 					if rn := n.ChildByFieldName("result", lang); rn != nil {
 						sp.retType = exportNodeText(rn, source)

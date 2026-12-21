@@ -158,3 +158,39 @@ fn badCaller(x: int) -> int requires x >= -5 ensures result >= 1 {
 		t.Fatalf("expected badCaller ensures to fail callee precondition, got %+v\n%s", badCallerItem, rep.FormatSummary())
 	}
 }
+
+func TestProofEngineTheoremOverflowAndBranchMutationInvalidation(t *testing.T) {
+	// Theorem overflow check under bv64: x + 1 > 0 for int8 can overflow at 127.
+	fwOverflow := `package main
+
+theorem no_overflow_trap(x: int8) requires x > 0 proves x + 1 > 0 by arith
+`
+	rep, err := VerifySource([]byte(fwOverflow), VerifyOptions{OverflowMode: string(OverflowBV64)})
+	if err != nil {
+		t.Fatalf("VerifySource bv64 error: %v", err)
+	}
+	if len(rep.OverflowRisks) == 0 {
+		t.Fatalf("expected overflow risk recorded for theorem under bv64, got report:\n%s", rep.FormatSummary())
+	}
+
+	// Branch mutation must invalidate prior bounds fact (forgetVar).
+	fwMut := `package main
+
+fn mutateInBranch(c: bool) -> int ensures result >= 10 {
+	x := 10
+	if c {
+		x = -5
+	}
+	return x
+}
+`
+	repMut, err := VerifySource([]byte(fwMut), VerifyOptions{})
+	if err != nil {
+		t.Fatalf("VerifySource mutation error: %v", err)
+	}
+	for _, it := range repMut.Items {
+		if it.Kind == "ensures" && it.Name == "mutateInBranch" && it.Status == ProofProved {
+			t.Fatalf("mutateInBranch must NOT be proved after branch mutation, got %+v", it)
+		}
+	}
+}

@@ -2,7 +2,7 @@
   "name": "ferrous-wheel",
   "displayName": "Ferrous Wheel",
   "description": "Rust-inspired syntax sugar for Go — language support for .fw files",
-  "version": "0.2.0",
+  "version": "0.11.0",
   "publisher": "odvcencio",
   "engines": {
     "vscode": "^1.85.0"
@@ -44,6 +44,12 @@
     "configuration": {
       "title": "Ferrous Wheel",
       "properties": {
+        "ferrous-wheel.verify.overflowMode": {
+          "type": "string",
+          "enum": ["unbounded-Z", "bv64", "checked"],
+          "default": "unbounded-Z",
+          "description": "Integer overflow semantics used during verification"
+        },
         "ferrous-wheel.serverPath": {
           "type": "string",
           "default": "",

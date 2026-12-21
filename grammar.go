@@ -1155,8 +1155,12 @@ func Grammar() *GrammarType {
 			Field("value", Sym("log_config_enum_value")),
 		))
 
-		g.Define("log_config", Seq(
+		g.Define("log_config_callee", Token(Prec(11, Seq(
 			Str("log"), Str("."), Str("config"), Str("!"),
+		))))
+
+		g.Define("log_config", Seq(
+			Field("callee", Sym("log_config_callee")),
 			Str("("),
 			Sym("log_config_option"),
 			Optional(Repeat1(Seq(Str(","), Sym("log_config_option")))),
@@ -1182,23 +1186,33 @@ func Grammar() *GrammarType {
 			Str(")"),
 		))
 
-		// --- contextual `match` identifier support ---
+		// --- contextual `match` and `unsafe` identifier support ---
 		// Allows `match` to remain usable as a variable/parameter/field/selector name
 		// (e.g. `match := re.FindString(s)`, `let match = ...`, `fn f(match: string)`, `r.match`)
-		// while keeping `match expr { ... }` parsed as match_expression.
+		// while keeping `match expr { ... }` parsed as match_expression, and allows
+		// Go's stdlib `unsafe` package (e.g. `unsafe.Pointer(p)`) alongside `unsafe cast(expr, T)`.
 		matchIdent := Alias(Str("match"), "identifier", true)
+		unsafeIdent := Alias(Str("unsafe"), "identifier", true)
 		identOrMatch := Choice(Sym("identifier"), matchIdent)
 		AppendChoice(g, "_expression", matchIdent)
+		AppendChoice(g, "_expression", unsafeIdent)
 		for _, ruleName := range []string{
 			"let_declaration",
 			"let_typed_binding",
 			"let_struct_field",
+			"let_slice_declaration",
 			"fn_typed_param",
 			"var_spec",
+			"const_spec",
+			"field_declaration",
 			"parameter_declaration",
 			"for_in_statement",
 			"for_in_index_statement",
 			"struct_field_decl",
+			"safe_navigation",
+			"named_argument",
+			"if_let_statement",
+			"guard_let_statement",
 		} {
 			if r, ok := g.Rules[ruleName]; ok {
 				g.Define(ruleName, replaceIdentSym(r, identOrMatch))

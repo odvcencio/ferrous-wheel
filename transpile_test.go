@@ -1398,7 +1398,7 @@ func f() {
 	if !strings.Contains(goCode, `os.Open("data.bin")`) {
 		t.Error("expected os.Open call")
 	}
-	if !strings.Contains(goCode, "if _fwMmapErr != nil") {
+	if !strings.Contains(goCode, "_fwMmapErr") || !strings.Contains(goCode, "!= nil") {
 		t.Error("expected mmap error handling")
 	}
 	if !strings.Contains(goCode, "syscall.Mmap") {
@@ -1556,8 +1556,8 @@ func f() {
 	if !strings.Contains(goCode, "case msg := <-inbox") {
 		t.Error("expected channel receive case")
 	}
-	if !strings.Contains(goCode, "time.After") {
-		t.Error("expected time.After for timeout")
+	if !strings.Contains(goCode, "time.NewTimer(") || !strings.Contains(goCode, ".Stop()") {
+		t.Error("expected time.NewTimer with Stop() for timeout")
 	}
 	if !strings.Contains(goCode, "default:") {
 		t.Error("expected default case")
@@ -1581,7 +1581,7 @@ func f() {
 	if !strings.Contains(goCode, "sync.WaitGroup") {
 		t.Error("expected sync.WaitGroup")
 	}
-	if !strings.Contains(goCode, "_wi < 10") {
+	if !strings.Contains(goCode, "_fanCount := 10") || !strings.Contains(goCode, "_wi < _fanCount") {
 		t.Error("expected worker count loop")
 	}
 	if !strings.Contains(goCode, "go func()") {

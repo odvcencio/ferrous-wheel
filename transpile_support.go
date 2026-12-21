@@ -230,6 +230,7 @@ type _fwBreakerState struct {
 	mu       sync.Mutex
 	failures int
 	lastFail time.Time
+	probing  bool
 }
 
 func _fwBreakerGetState(name string) *_fwBreakerState {
@@ -240,11 +241,16 @@ func _fwBreakerGetState(name string) *_fwBreakerState {
 func _fwBreakerDo(name string, threshold int, cooldown time.Duration, fn func()) {
 	state := _fwBreakerGetState(name)
 	state.mu.Lock()
-	open := state.failures >= threshold && time.Since(state.lastFail) < cooldown
-	state.mu.Unlock()
-	if open {
-		return
+	isProbe := false
+	if state.failures >= threshold {
+		if time.Since(state.lastFail) < cooldown || state.probing {
+			state.mu.Unlock()
+			return
+		}
+		state.probing = true
+		isProbe = true
 	}
+	state.mu.Unlock()
 
 	success := false
 	func() {
@@ -259,6 +265,9 @@ func _fwBreakerDo(name string, threshold int, cooldown time.Duration, fn func())
 
 	state.mu.Lock()
 	defer state.mu.Unlock()
+	if isProbe {
+		state.probing = false
+	}
 	if success {
 		state.failures = 0
 		return
@@ -292,12 +301,11 @@ func _fwThrottleWait(name string, rate int, burst int) {
 	state := stateAny.(*_fwThrottleState)
 
 	for {
-		now := time.Now()
-
 		state.mu.Lock()
-		elapsed := now.Sub(state.last).Seconds()
-		state.last = now
-		if elapsed > 0 {
+		now := time.Now()
+		if now.After(state.last) {
+			elapsed := now.Sub(state.last).Seconds()
+			state.last = now
 			state.tokens += elapsed * float64(rate)
 			if state.tokens > float64(burst) {
 				state.tokens = float64(burst)
@@ -327,16 +335,24 @@ func _fwFanIn(chans ...interface{}) <-chan interface{} {
 	out := make(chan interface{})
 	var wg sync.WaitGroup
 	for _, ch := range chans {
+		if ch == nil {
+			continue
+		}
+		v := reflect.ValueOf(ch)
+		if !v.IsValid() || v.Kind() != reflect.Chan || v.IsNil() {
+			continue
+		}
 		wg.Add(1)
-		go func(c interface{}) {
+		go func(rv reflect.Value) {
 			defer wg.Done()
-			v := reflect.ValueOf(c)
 			for {
-				val, ok := v.Recv()
-				if !ok { return }
+				val, ok := rv.Recv()
+				if !ok {
+					return
+				}
 				out <- val.Interface()
 			}
-		}(ch)
+		}(v)
 	}
 	go func() {
 		wg.Wait()
@@ -539,11 +555,11 @@ func init() {
 
 const fwlogTimeHelperDef = `
 
-var _fwlogDepth int
+var _fwlogDepth atomic.Int64
 
 func _fwlogTreePrefix() string {
 	var b strings.Builder
-	for i := 0; i < _fwlogDepth; i++ {
+	for i, depth := int64(0), _fwlogDepth.Load(); i < depth; i++ {
 		b.WriteString("│ ")
 	}
 	return b.String()
@@ -551,8 +567,8 @@ func _fwlogTreePrefix() string {
 
 func _fwlogTreeClose() string {
 	var b strings.Builder
-	for i := 0; i < _fwlogDepth; i++ {
-		if i == _fwlogDepth-1 {
+	for i, depth := int64(0), _fwlogDepth.Load(); i < depth; i++ {
+		if i == depth-1 {
 			b.WriteString("└ ")
 		} else {
 			b.WriteString("│ ")
@@ -1176,6 +1192,7 @@ func (t *fwTranspiler) injectGenericTypes(code string, opts TranspileOptions) st
 	}
 	var b strings.Builder
 	b.WriteString(code)
+	b.WriteString("\n//line <fw-runtime>:1\n")
 	if t.needsResultType && !opts.OmitResultType {
 		b.WriteString(resultTypeDef)
 	}
@@ -1194,6 +1211,7 @@ func (t *fwTranspiler) injectSupportCode(code string) string {
 	}
 	var b strings.Builder
 	b.WriteString(code)
+	b.WriteString("\n//line <fw-runtime>:1\n")
 	for _, hr := range t.hoistedRegexes {
 		b.WriteString("\nvar ")
 		b.WriteString(hr.name)
@@ -1385,6 +1403,9 @@ func (t *fwTranspiler) injectImports(code string) string {
 	if t.needsBinary {
 		addNeeded("encoding/binary")
 	}
+	if t.needsSelenaHelper {
+		addNeeded("strings")
+	}
 	if t.needsGSXHelper {
 		addNeeded("io")
 		addNeeded("sort")
@@ -1393,6 +1414,9 @@ func (t *fwTranspiler) injectImports(code string) string {
 	if t.needsLogHelper {
 		addNeeded("strings")
 		addNeeded("sync")
+	}
+	if t.needsTimeBlock {
+		addNeeded("sync/atomic")
 	}
 	for _, extraPath := range t.extraImports {
 		addNeeded(extraPath)
@@ -1460,11 +1484,73 @@ func _fwNewSQLQuery(query string, args ...any) *_fwSQLQuery {
 }
 
 func (q *_fwSQLQuery) QuestionSQL() string {
-	out := q.SQL
-	for i := len(q.Args); i >= 1; i-- {
-		out = strings.ReplaceAll(out, fmt.Sprintf("$%d", i), "?")
+	s := q.SQL
+	var b strings.Builder
+	b.Grow(len(s))
+	nArgs := len(q.Args)
+	for i := 0; i < len(s); {
+		ch := s[i]
+		if ch == '-' && i+1 < len(s) && s[i+1] == '-' {
+			start := i
+			i += 2
+			for i < len(s) && s[i] != '\n' {
+				i++
+			}
+			b.WriteString(s[start:i])
+			continue
+		}
+		if ch == '/' && i+1 < len(s) && s[i+1] == '*' {
+			start := i
+			i += 2
+			for i+1 < len(s) && !(s[i] == '*' && s[i+1] == '/') {
+				i++
+			}
+			if i+1 < len(s) {
+				i += 2
+			} else {
+				i = len(s)
+			}
+			b.WriteString(s[start:i])
+			continue
+		}
+		if ch == '\'' {
+			start := i
+			i++
+			for i < len(s) {
+				if s[i] == '\'' {
+					i++
+					if i < len(s) && s[i] == '\'' {
+						i++
+						continue
+					}
+					break
+				}
+				i++
+			}
+			b.WriteString(s[start:i])
+			continue
+		}
+		if ch == '$' && i+1 < len(s) && s[i+1] >= '0' && s[i+1] <= '9' {
+			j := i + 1
+			val := 0
+			for j < len(s) && s[j] >= '0' && s[j] <= '9' {
+				if val <= nArgs {
+					val = val*10 + int(s[j]-'0')
+				}
+				j++
+			}
+			if val >= 1 && val <= nArgs {
+				b.WriteByte('?')
+			} else {
+				b.WriteString(s[i:j])
+			}
+			i = j
+			continue
+		}
+		b.WriteByte(ch)
+		i++
 	}
-	return out
+	return b.String()
 }
 
 func (q *_fwSQLQuery) Query(db *sql.DB) (*sql.Rows, error) {
@@ -1512,6 +1598,79 @@ var _fwGSXVoidTags = map[string]bool{
 	"param": true, "source": true, "track": true, "wbr": true,
 }
 
+var _fwGSXBoolAttrs = map[string]bool{
+	"allowfullscreen": true, "async": true, "autofocus": true, "autoplay": true,
+	"checked": true, "controls": true, "default": true, "defer": true,
+	"disabled": true, "formnovalidate": true, "hidden": true, "inert": true,
+	"ismap": true, "itemscope": true, "loop": true, "multiple": true,
+	"muted": true, "nomodule": true, "novalidate": true, "open": true,
+	"playsinline": true, "readonly": true, "required": true, "reversed": true,
+	"selected": true,
+}
+
+func _fwGSXValidAttrName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 {
+			if !isLetter && c != '_' && c != ':' {
+				return false
+			}
+		} else if !isLetter && !isDigit && c != '_' && c != '.' && c != ':' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func _fwGSXIsURLAttr(lowerName string) bool {
+	switch lowerName {
+	case "href", "src", "action", "formaction", "xlink:href":
+		return true
+	}
+	return false
+}
+
+func _fwGSXSafeURL(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return true
+	}
+	switch s[0] {
+	case '/', '#', '.':
+		return true
+	}
+	colon := -1
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '/' || c == '?' || c == '#' {
+			return true
+		}
+		if c == ':' {
+			colon = i
+			break
+		}
+	}
+	if colon < 0 {
+		return true
+	}
+	scheme := s[:colon]
+	for i := 0; i < len(scheme); i++ {
+		if scheme[i] <= 0x20 || scheme[i] == 0x7f {
+			return false
+		}
+	}
+	switch strings.ToLower(scheme) {
+	case "http", "https", "mailto", "tel":
+		return true
+	}
+	return false
+}
+
 func _fwGSXElem(tag string, attrs [][2]string, children ...*_fwGSXNode) *_fwGSXNode {
 	return &_fwGSXNode{Tag: tag, Attrs: attrs, Children: children}
 }
@@ -1519,8 +1678,11 @@ func _fwGSXElem(tag string, attrs [][2]string, children ...*_fwGSXNode) *_fwGSXN
 func _fwGSXMergeAttrs(base [][2]string, spreads ...any) [][2]string {
 	idxByKey := make(map[string]int, len(base))
 	out := make([][2]string, 0, len(base))
-	setAttr := func(k, v string) {
-		if k == "" {
+	setAttr := func(k, v string, fromSpread bool) {
+		if !_fwGSXValidAttrName(k) {
+			return
+		}
+		if fromSpread && strings.HasPrefix(strings.ToLower(k), "on") {
 			return
 		}
 		if idx, exists := idxByKey[k]; exists {
@@ -1531,13 +1693,13 @@ func _fwGSXMergeAttrs(base [][2]string, spreads ...any) [][2]string {
 		out = append(out, [2]string{k, v})
 	}
 	for _, pair := range base {
-		setAttr(pair[0], pair[1])
+		setAttr(pair[0], pair[1], false)
 	}
 	for _, sp := range spreads {
 		switch m := sp.(type) {
 		case [][2]string:
 			for _, pair := range m {
-				setAttr(pair[0], pair[1])
+				setAttr(pair[0], pair[1], true)
 			}
 		case map[string]string:
 			keys := make([]string, 0, len(m))
@@ -1546,7 +1708,7 @@ func _fwGSXMergeAttrs(base [][2]string, spreads ...any) [][2]string {
 			}
 			sort.Strings(keys)
 			for _, k := range keys {
-				setAttr(k, m[k])
+				setAttr(k, m[k], true)
 			}
 		case map[string]any:
 			keys := make([]string, 0, len(m))
@@ -1557,13 +1719,13 @@ func _fwGSXMergeAttrs(base [][2]string, spreads ...any) [][2]string {
 			for _, k := range keys {
 				if b, ok := m[k].(bool); ok {
 					if b {
-						setAttr(k, "true")
+						setAttr(k, "true", true)
 					} else {
-						setAttr(k, "false")
+						setAttr(k, "false", true)
 					}
 					continue
 				}
-				setAttr(k, fmt.Sprint(m[k]))
+				setAttr(k, fmt.Sprint(m[k]), true)
 			}
 		}
 	}
@@ -1632,7 +1794,7 @@ func (n *_fwGSXNode) WriteTo(w io.Writer) (int64, error) {
 	}
 	if n.Tag == "" {
 		if n.Raw {
-			return total, writeStr(n.Text)
+			return total, writeStr(strings.ReplaceAll(n.Text, "</", "<\\/"))
 		}
 		return total, writeStr(html.EscapeString(n.Text))
 	}
@@ -1640,17 +1802,23 @@ func (n *_fwGSXNode) WriteTo(w io.Writer) (int64, error) {
 		return total, err
 	}
 	for _, attr := range n.Attrs {
-		if attr[0] == "" {
+		if !_fwGSXValidAttrName(attr[0]) {
 			continue
 		}
-		if attr[1] == "true" {
-			if err := writeStr(" " + html.EscapeString(attr[0])); err != nil {
-				return total, err
+		lowerName := strings.ToLower(attr[0])
+		if _fwGSXIsURLAttr(lowerName) && !_fwGSXSafeURL(attr[1]) {
+			continue
+		}
+		if _fwGSXBoolAttrs[lowerName] {
+			if attr[1] == "true" {
+				if err := writeStr(" " + html.EscapeString(attr[0])); err != nil {
+					return total, err
+				}
+				continue
 			}
-			continue
-		}
-		if attr[1] == "false" {
-			continue
+			if attr[1] == "false" {
+				continue
+			}
 		}
 		if err := writeStr(" " + html.EscapeString(attr[0]) + "=\"" + html.EscapeString(attr[1]) + "\""); err != nil {
 			return total, err
@@ -1659,10 +1827,18 @@ func (n *_fwGSXNode) WriteTo(w io.Writer) (int64, error) {
 	if err := writeStr(">"); err != nil {
 		return total, err
 	}
-	if _fwGSXVoidTags[strings.ToLower(n.Tag)] {
+	lowerTag := strings.ToLower(n.Tag)
+	if _fwGSXVoidTags[lowerTag] {
 		return total, nil
 	}
+	isRawTag := lowerTag == "script" || lowerTag == "style"
 	for _, ch := range n.Children {
+		if isRawTag && ch != nil && ch.Tag == "" && !ch.IsFragment {
+			if err := writeStr(strings.ReplaceAll(ch.Text, "</", "<\\/")); err != nil {
+				return total, err
+			}
+			continue
+		}
 		k, err := ch.WriteTo(w)
 		total += k
 		if err != nil {
@@ -1704,13 +1880,26 @@ type _fwSelenaShader struct {
 }
 
 func (s *_fwSelenaShader) Pack(values map[string]any) ([]byte, error) {
+	known := make(map[string]bool, len(s.Params))
+	for _, p := range s.Params {
+		if p.Size > 0 {
+			known[p.Name] = true
+		}
+	}
+	for k := range values {
+		if !known[k] {
+			return nil, fmt.Errorf("unknown uniform param %q", k)
+		}
+	}
 	buf := make([]byte, s.UniformSize)
 	for _, p := range s.Params {
 		if p.Size == 0 {
 			continue
 		}
 		if len(p.Defaults) > 0 {
-			_ = _fwWriteStd140Value(buf[p.Offset:p.Offset+p.Size], p.Type, p.Defaults)
+			if err := _fwWriteStd140Value(buf[p.Offset:p.Offset+p.Size], p.Type, p.Defaults); err != nil {
+				return nil, fmt.Errorf("default param %s: %w", p.Name, err)
+			}
 		}
 		val, ok := values[p.Name]
 		if !ok {
@@ -1724,9 +1913,46 @@ func (s *_fwSelenaShader) Pack(values map[string]any) ([]byte, error) {
 }
 
 func _fwWriteStd140Value(dst []byte, typ string, val any) error {
-	putF32 := func(idx int, v float32) {
+	normTyp := strings.ToLower(strings.TrimSpace(typ))
+	isInt := normTyp == "int" || normTyp == "i32"
+	isUint := normTyp == "uint" || normTyp == "u32"
+	isBool := normTyp == "bool"
+	isMat3 := normTyp == "mat3" || normTyp == "float3x3" || normTyp == "mat3x3<f32>"
+	expectedCount := 0
+	switch normTyp {
+	case "float", "f32", "int", "i32", "uint", "u32", "bool":
+		expectedCount = 1
+	case "vec2", "float2", "f32x2", "vec2<f32>":
+		expectedCount = 2
+	case "vec3", "float3", "f32x3", "vec3<f32>":
+		expectedCount = 3
+	case "vec4", "float4", "f32x4", "vec4<f32>", "color":
+		expectedCount = 4
+	case "mat4", "float4x4", "mat4x4<f32>":
+		expectedCount = 16
+	}
+	putU32 := func(idx int, v uint32) {
 		if (idx+1)*4 <= len(dst) {
-			binary.LittleEndian.PutUint32(dst[idx*4:], math.Float32bits(v))
+			binary.LittleEndian.PutUint32(dst[idx*4:], v)
+		}
+	}
+	putF32 := func(idx int, v float32) {
+		putU32(idx, math.Float32bits(v))
+	}
+	putScalarF32 := func(idx int, v float32) {
+		switch {
+		case isInt:
+			putU32(idx, uint32(int32(v)))
+		case isUint:
+			putU32(idx, uint32(v))
+		case isBool:
+			if v != 0 {
+				putU32(idx, 1)
+			} else {
+				putU32(idx, 0)
+			}
+		default:
+			putF32(idx, v)
 		}
 	}
 	toF32 := func(v any) (float32, bool) {
@@ -1737,89 +1963,183 @@ func _fwWriteStd140Value(dst []byte, typ string, val any) error {
 			return float32(x), true
 		case int:
 			return float32(x), true
+		case int32:
+			return float32(x), true
 		case int64:
+			return float32(x), true
+		case uint:
 			return float32(x), true
 		case uint32:
 			return float32(x), true
+		case bool:
+			if x {
+				return 1, true
+			}
+			return 0, true
 		}
 		return 0, false
 	}
+	writeFloats := func(vals []float32) error {
+		if isMat3 {
+			if len(vals) == 9 {
+				for col := 0; col < 3; col++ {
+					for row := 0; row < 3; row++ {
+						putF32(col*4+row, vals[col*3+row])
+					}
+					putU32(col*4+3, 0)
+				}
+				return nil
+			}
+			if len(vals) == 12 {
+				for i, x := range vals {
+					putF32(i, x)
+				}
+				return nil
+			}
+			return fmt.Errorf("expected 9 or 12 elements for %s, got %d", typ, len(vals))
+		}
+		if expectedCount > 0 && len(vals) != expectedCount {
+			return fmt.Errorf("expected %d elements for %s, got %d", expectedCount, typ, len(vals))
+		}
+		if len(vals)*4 > len(dst) {
+			return fmt.Errorf("value too large for %s (%d bytes > %d)", typ, len(vals)*4, len(dst))
+		}
+		if len(vals) == 1 {
+			putScalarF32(0, vals[0])
+			return nil
+		}
+		for i, x := range vals {
+			putF32(i, x)
+		}
+		return nil
+	}
+	if len(dst) < 4 {
+		return fmt.Errorf("destination buffer too small for %s", typ)
+	}
 	switch v := val.(type) {
 	case int:
-		if typ == "int" || typ == "i32" || typ == "bool" {
-			binary.LittleEndian.PutUint32(dst[0:], uint32(int32(v)))
-			return nil
+		switch {
+		case isInt:
+			putU32(0, uint32(int32(v)))
+		case isUint:
+			putU32(0, uint32(v))
+		case isBool:
+			if v != 0 {
+				putU32(0, 1)
+			} else {
+				putU32(0, 0)
+			}
+		default:
+			putF32(0, float32(v))
 		}
-		putF32(0, float32(v))
 		return nil
 	case int32:
-		if typ == "int" || typ == "i32" || typ == "bool" {
-			binary.LittleEndian.PutUint32(dst[0:], uint32(v))
-			return nil
+		switch {
+		case isInt:
+			putU32(0, uint32(v))
+		case isUint:
+			putU32(0, uint32(v))
+		case isBool:
+			if v != 0 {
+				putU32(0, 1)
+			} else {
+				putU32(0, 0)
+			}
+		default:
+			putF32(0, float32(v))
 		}
-		putF32(0, float32(v))
+		return nil
+	case int64:
+		switch {
+		case isInt:
+			putU32(0, uint32(int32(v)))
+		case isUint:
+			putU32(0, uint32(v))
+		case isBool:
+			if v != 0 {
+				putU32(0, 1)
+			} else {
+				putU32(0, 0)
+			}
+		default:
+			putF32(0, float32(v))
+		}
+		return nil
+	case uint:
+		switch {
+		case isInt:
+			putU32(0, uint32(int32(v)))
+		case isUint:
+			putU32(0, uint32(v))
+		case isBool:
+			if v != 0 {
+				putU32(0, 1)
+			} else {
+				putU32(0, 0)
+			}
+		default:
+			putF32(0, float32(v))
+		}
+		return nil
+	case uint32:
+		switch {
+		case isInt:
+			putU32(0, uint32(int32(v)))
+		case isUint:
+			putU32(0, v)
+		case isBool:
+			if v != 0 {
+				putU32(0, 1)
+			} else {
+				putU32(0, 0)
+			}
+		default:
+			putF32(0, float32(v))
+		}
 		return nil
 	case bool:
 		if v {
-			binary.LittleEndian.PutUint32(dst[0:], 1)
+			putU32(0, 1)
+		} else {
+			putU32(0, 0)
 		}
 		return nil
-	case float32, float64:
-		f, _ := toF32(v)
-		putF32(0, f)
+	case float32:
+		putScalarF32(0, v)
+		return nil
+	case float64:
+		putScalarF32(0, float32(v))
 		return nil
 	case [2]float32:
-		putF32(0, v[0])
-		putF32(1, v[1])
-		return nil
+		return writeFloats(v[:])
 	case [3]float32:
-		putF32(0, v[0])
-		putF32(1, v[1])
-		putF32(2, v[2])
-		return nil
+		return writeFloats(v[:])
 	case [4]float32:
-		putF32(0, v[0])
-		putF32(1, v[1])
-		putF32(2, v[2])
-		putF32(3, v[3])
-		return nil
+		return writeFloats(v[:])
 	case [9]float32:
-		// std140 mat3 packs 3 vec3 columns at 16-byte stride (48 bytes)
-		for col := 0; col < 3; col++ {
-			for row := 0; row < 3; row++ {
-				putF32(col*4+row, v[col*3+row])
-			}
-		}
-		return nil
+		return writeFloats(v[:])
 	case [12]float32:
-		for i, x := range v {
-			putF32(i, x)
-		}
-		return nil
+		return writeFloats(v[:])
 	case [16]float32:
-		for i, x := range v {
-			putF32(i, x)
-		}
-		return nil
+		return writeFloats(v[:])
 	case []float32:
-		for i, x := range v {
-			putF32(i, x)
-		}
-		return nil
+		return writeFloats(v)
 	case []float64:
+		fs := make([]float32, len(v))
 		for i, x := range v {
-			putF32(i, float32(x))
+			fs[i] = float32(x)
 		}
-		return nil
+		return writeFloats(fs)
 	case []any:
+		fs := make([]float32, len(v))
 		for i, elem := range v {
 			f, ok := toF32(elem)
 			if !ok {
 				return fmt.Errorf("non-numeric element in slice")
 			}
-			putF32(i, f)
+			fs[i] = f
 		}
-		return nil
+		return writeFloats(fs)
 	default:
 		return fmt.Errorf("unsupported value type %T for %s", val, typ)
 	}
@@ -1855,7 +2175,7 @@ func (k *_fwElioKernel) DispatchGroups(totalX, totalY, totalZ uint32) [3]uint32 
 		if wg == 0 {
 			wg = 1
 		}
-		return (total + wg - 1) / wg
+		return (total-1)/wg + 1
 	}
 	return [3]uint32{
 		ceilDiv(totalX, k.Workgroup[0]),
@@ -1868,7 +2188,7 @@ func (k *_fwElioKernel) ValidateDispatch(totalX, totalY, totalZ uint32) error {
 	if k.Workgroup[0] == 0 || k.Workgroup[1] == 0 || k.Workgroup[2] == 0 {
 		return fmt.Errorf("elio kernel %s has zero workgroup dimension", k.Name)
 	}
-	if totalX == 0 && totalY == 0 && totalZ == 0 {
+	if totalX == 0 || totalY == 0 || totalZ == 0 {
 		return fmt.Errorf("elio kernel %s: zero-sized dispatch", k.Name)
 	}
 	return nil

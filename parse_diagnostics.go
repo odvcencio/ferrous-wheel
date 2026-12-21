@@ -220,7 +220,7 @@ func validateNoIllegalControlBytes(src []byte, sourceFile string) error {
 		}
 		pt := byteOffsetToPoint(src, uint32(i))
 		loc := newParseErrorLocation(src, pt, fmt.Sprintf("illegal control byte 0x%02x in source", b))
-		return errors.New("parse errors in ferrous-wheel source:\n" + loc.format(sourceFile))
+		return &ParseError{message: "parse errors in ferrous-wheel source:\n" + loc.format(sourceFile)}
 	}
 	// Go source must be valid UTF-8 ("Source code is Unicode text encoded
 	// in UTF-8" — Go spec). ferrous-wheel's string/rune literal token
@@ -235,7 +235,7 @@ func validateNoIllegalControlBytes(src []byte, sourceFile string) error {
 		if r == utf8.RuneError && size <= 1 {
 			pt := byteOffsetToPoint(src, uint32(i))
 			loc := newParseErrorLocation(src, pt, "invalid UTF-8 byte sequence in source")
-			return errors.New("parse errors in ferrous-wheel source:\n" + loc.format(sourceFile))
+			return &ParseError{message: "parse errors in ferrous-wheel source:\n" + loc.format(sourceFile)}
 		}
 		i += size
 	}
@@ -289,7 +289,7 @@ func validateShebang(root *gotreesitter.Node, lang *gotreesitter.Language, src [
 		}
 		if seen || child.StartByte() != 0 {
 			loc := newParseErrorLocation(src, child.StartPoint(), "#! shebang must appear only on the first line at column 1")
-			return errors.New("parse errors in ferrous-wheel source:\n" + loc.format(sourceFile))
+			return &ParseError{message: "parse errors in ferrous-wheel source:\n" + loc.format(sourceFile)}
 		}
 		seen = true
 	}
@@ -337,7 +337,7 @@ func validatePackageClausePresent(root *gotreesitter.Node, lang *gotreesitter.La
 		}
 		if count > 1 {
 			loc := newParseErrorLocation(src, second.StartPoint(), "only one 'package' declaration is allowed per file")
-			return errors.New("parse errors in ferrous-wheel source:\n" + loc.format(sourceFile))
+			return &ParseError{message: "parse errors in ferrous-wheel source:\n" + loc.format(sourceFile)}
 		}
 		return nil
 	}
@@ -376,7 +376,7 @@ func validateNoMultilineInterpretedStrings(root *gotreesitter.Node, lang *gotree
 		}
 		if n.Type(lang) == "interpreted_string_literal" && n.StartPoint().Row != n.EndPoint().Row {
 			loc := newParseErrorLocation(src, n.StartPoint(), "interpreted string literal contains a raw newline; use \\n or a raw string (`...`) instead")
-			return errors.New("parse errors in ferrous-wheel source:\n" + loc.format(sourceFile))
+			return &ParseError{message: "parse errors in ferrous-wheel source:\n" + loc.format(sourceFile)}
 		}
 		for i := 0; i < n.ChildCount(); i++ {
 			if err := walk(n.Child(i)); err != nil {
@@ -410,7 +410,7 @@ func validateNoBareCommaParameterList(root *gotreesitter.Node, lang *gotreesitte
 				c := n.Child(i)
 				if c != nil && !c.IsNamed() && c.Type(lang) == "," {
 					loc := newParseErrorLocation(src, n.StartPoint(), "empty parameter list cannot have a comma")
-					return errors.New("parse errors in ferrous-wheel source:\n" + loc.format(sourceFile))
+					return &ParseError{message: "parse errors in ferrous-wheel source:\n" + loc.format(sourceFile)}
 				}
 			}
 		}
@@ -459,7 +459,7 @@ func validateNoReservedWordIdentifiers(root *gotreesitter.Node, lang *gotreesitt
 			text := n.Text(src)
 			if goReservedWords[text] {
 				loc := newParseErrorLocation(src, n.StartPoint(), fmt.Sprintf("%q is a reserved word and cannot be used as an identifier", text))
-				return errors.New("parse errors in ferrous-wheel source:\n" + loc.format(sourceFile))
+				return &ParseError{message: "parse errors in ferrous-wheel source:\n" + loc.format(sourceFile)}
 			}
 		}
 		for i := 0; i < n.ChildCount(); i++ {
@@ -501,7 +501,7 @@ func validateNumericSyntax(root *gotreesitter.Node, lang *gotreesitter.Language,
 				(end < len(src) && src[end] >= '0' && src[end] <= '9') ||
 				constant.MakeFromLiteral(n.Text(src), token.INT, 0).Kind() == constant.Unknown {
 				loc := newParseErrorLocation(src, n.StartPoint(), "invalid integer literal")
-				return errors.New("parse errors in ferrous-wheel source:\n" + loc.format(sourceFile))
+				return &ParseError{message: "parse errors in ferrous-wheel source:\n" + loc.format(sourceFile)}
 			}
 		}
 		if n.Type(lang) == "selector_expression" {
@@ -510,7 +510,7 @@ func validateNumericSyntax(root *gotreesitter.Node, lang *gotreesitter.Language,
 					"add a space (\"%s .field\") or a decimal point (\"%s.0.field\") if a selector was really intended",
 					n.Text(src), operand.Text(src), operand.Text(src))
 				loc := newParseErrorLocation(src, n.StartPoint(), msg)
-				return errors.New("parse errors in ferrous-wheel source:\n" + loc.format(sourceFile))
+				return &ParseError{message: "parse errors in ferrous-wheel source:\n" + loc.format(sourceFile)}
 			}
 		}
 		for i := 0; i < n.ChildCount(); i++ {
@@ -637,7 +637,7 @@ func validateTopLevelDeclarationsOnly(root *gotreesitter.Node, lang *gotreesitte
 			msg = fmt.Sprintf("%s: %q", msg, text)
 		}
 		loc := newParseErrorLocation(src, pt, msg)
-		return errors.New("parse errors in ferrous-wheel source:\n" + loc.format(sourceFile))
+		return &ParseError{message: "parse errors in ferrous-wheel source:\n" + loc.format(sourceFile)}
 	}
 	return nil
 }
@@ -685,7 +685,7 @@ func validateFnDeclarations(root *gotreesitter.Node, lang *gotreesitter.Language
 						rname := inner.ChildByFieldName("name", lang)
 						if rname == nil || text(rname) != "self" || !inImpl || i != 0 {
 							loc := newParseErrorLocation(src, inner.StartPoint(), "'mut self' receiver must be the first parameter inside an impl block")
-							return errors.New("parse errors in ferrous-wheel source:\n" + loc.format(sourceFile))
+							return &ParseError{message: "parse errors in ferrous-wheel source:\n" + loc.format(sourceFile)}
 						}
 					case "parameter_declaration":
 						hasName := false
@@ -701,7 +701,7 @@ func validateFnDeclarations(root *gotreesitter.Node, lang *gotreesitter.Language
 							if tt == "self" || tt == "*self" {
 								if !inImpl || i != 0 {
 									loc := newParseErrorLocation(src, inner.StartPoint(), fmt.Sprintf("%q receiver must be the first parameter inside an impl block", tt))
-									return errors.New("parse errors in ferrous-wheel source:\n" + loc.format(sourceFile))
+									return &ParseError{message: "parse errors in ferrous-wheel source:\n" + loc.format(sourceFile)}
 								}
 							}
 						}
@@ -733,7 +733,7 @@ func validateImplBodies(root *gotreesitter.Node, lang *gotreesitter.Language, sr
 				case "comment", "function_declaration", "fn_declaration":
 				default:
 					loc := newParseErrorLocation(src, item.StartPoint(), "impl blocks may contain only named methods")
-					return errors.New("parse errors in ferrous-wheel source:\n" + loc.format(sourceFile))
+					return &ParseError{message: "parse errors in ferrous-wheel source:\n" + loc.format(sourceFile)}
 				}
 			}
 		}
@@ -788,5 +788,5 @@ func newUnparsedTextError(src []byte, sourceFile string, offset uint32, gap []by
 		text = text[:40] + "..."
 	}
 	loc := newParseErrorLocation(src, pt, fmt.Sprintf("unparsed text %q", text))
-	return errors.New("parse errors in ferrous-wheel source:\n" + loc.format(sourceFile))
+	return &ParseError{message: "parse errors in ferrous-wheel source:\n" + loc.format(sourceFile)}
 }

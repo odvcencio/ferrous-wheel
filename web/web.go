@@ -141,6 +141,7 @@ type App struct {
 	disableRecovery bool
 	corsEnabled     bool
 	corsOrigins     []string
+	MaxBodyBytes    int64
 }
 
 // New creates a configured *App.
@@ -201,19 +202,27 @@ func (a *App) Options(pattern string, h Handler, mw ...Middleware) {
 	a.register("OPTIONS", pattern, h, mw)
 }
 
-// Static serves files from dir under URL prefix.
+// Static serves files from dir under URL prefix using os.OpenRoot so symlinks cannot escape dir.
 func (a *App) Static(prefix, dir string) {
-	a.StaticFS(prefix, os.DirFS(dir))
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		cleanPrefix := normalizePrefix(prefix)
+		a.register(http.MethodGet, cleanPrefix+"/", func(c *Context) error {
+			return Err(http.StatusInternalServerError, "static root unavailable")
+		}, nil)
+		return
+	}
+	a.StaticFS(prefix, root.FS())
 }
 
 // StaticFS serves files from fsys under URL prefix.
 func (a *App) StaticFS(prefix string, fsys fs.FS) {
 	cleanPrefix := normalizePrefix(prefix)
-	if cleanPrefix == "" {
-		a.mux.Handle("GET /", http.FileServerFS(fsys))
-		return
+	handler := http.FileServerFS(fsys)
+	if cleanPrefix != "" {
+		handler = http.StripPrefix(cleanPrefix, handler)
 	}
-	a.mux.Handle("GET "+cleanPrefix+"/", http.StripPrefix(cleanPrefix, http.FileServerFS(fsys)))
+	a.register(http.MethodGet, cleanPrefix+"/", func(c *Context) error { handler.ServeHTTP(c.Writer, c.Request); return nil }, nil)
 }
 
 // Handle registers a route pattern (e.g. "GET /health" or "/health").
@@ -233,6 +242,36 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	a.mux.ServeHTTP(w, r)
 }
 
+// ListenContext serves until ctx is canceled, then gracefully shuts down.
+func (a *App) ListenContext(ctx context.Context, addr string) error {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	srv := &http.Server{Handler: a, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second}
+	errCh := make(chan error, 1)
+	go func() { errCh <- srv.Serve(ln) }()
+	select {
+	case err := <-errCh:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	case <-ctx.Done():
+		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdown); err != nil {
+			_ = srv.Close()
+			return err
+		}
+		err := <-errCh
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	}
+}
+
 // Listen starts an HTTP server on addr and shuts down cleanly on SIGINT/SIGTERM.
 func (a *App) Listen(addr string) error {
 	ln, err := net.Listen("tcp", addr)
@@ -242,6 +281,7 @@ func (a *App) Listen(addr string) error {
 	srv := &http.Server{
 		Handler:           a,
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 	logger := a.activeLogger()
 	logger.Info("listening", "addr", addr)
@@ -262,7 +302,9 @@ func (a *App) Listen(addr string) error {
 	case <-ctx.Done():
 		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = srv.Shutdown(shutCtx)
+		if err := srv.Shutdown(shutCtx); err != nil {
+			_ = srv.Close()
+		}
 		return <-errCh
 	case serveErr := <-errCh:
 		return serveErr
@@ -286,6 +328,7 @@ func (a *App) register(method, pattern string, h Handler, mw []Middleware) {
 		ctx := &Context{
 			Writer:  sw,
 			Request: r,
+			app:     a,
 		}
 		start := time.Now()
 		logger := a.activeLogger()
@@ -302,6 +345,9 @@ func (a *App) register(method, pattern string, h Handler, mw []Middleware) {
 			if !a.disableRecovery {
 				defer func() {
 					if rec := recover(); rec != nil {
+						if rec == http.ErrAbortHandler {
+							panic(rec)
+						}
 						logger.Error("panic recovered", "method", r.Method, "path", r.URL.Path, "panic", rec, "stack", string(debug.Stack()))
 						err = Err(http.StatusInternalServerError, "internal server error")
 					}
@@ -399,6 +445,7 @@ func (g *Group) Handle(pattern string, h Handler, mw ...Middleware) {
 type Context struct {
 	Writer  http.ResponseWriter
 	Request *http.Request
+	app     *App
 }
 
 // Context returns the request context.
@@ -466,8 +513,17 @@ func (c *Context) Bind(dst any) error {
 	if c.Request.Body == nil {
 		return Err(http.StatusBadRequest, "empty request body")
 	}
+	limit := int64(10 << 20)
+	if c.app != nil && c.app.MaxBodyBytes > 0 {
+		limit = c.app.MaxBodyBytes
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
 	dec := json.NewDecoder(c.Request.Body)
 	if err := dec.Decode(dst); err != nil {
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			return Err(http.StatusRequestEntityTooLarge, "request body too large")
+		}
 		if errors.Is(err, io.EOF) {
 			return Err(http.StatusBadRequest, "empty request body")
 		}
@@ -476,6 +532,14 @@ func (c *Context) Bind(dst any) error {
 			Message: fmt.Sprintf("bad json: %v", err),
 			Err:     err,
 		}
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			return Err(http.StatusRequestEntityTooLarge, "request body too large")
+		}
+		return Err(http.StatusBadRequest, "bad json: unexpected trailing data")
 	}
 	if v, ok := dst.(interface{ Validate() error }); ok {
 		if err := v.Validate(); err != nil {
@@ -500,9 +564,15 @@ func (c *Context) JSON(body any, status ...int) error {
 	if len(status) > 0 && status[0] > 0 {
 		code = status[0]
 	}
+	data, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
 	c.Writer.Header().Set("Content-Type", "application/json")
 	c.Writer.WriteHeader(code)
-	return json.NewEncoder(c.Writer).Encode(body)
+	_, err = c.Writer.Write(data)
+	return err
 }
 
 // Created writes a 201 Created JSON response.
@@ -584,6 +654,13 @@ func (c *Context) Redirect(targetURL string, status ...int) error {
 
 // FormValue returns the named URL query or form parameter value.
 func (c *Context) FormValue(name string) string {
+	if c.Request.Body != nil && c.Request.Form == nil && c.Request.PostForm == nil {
+		limit := int64(10 << 20)
+		if c.app != nil && c.app.MaxBodyBytes > 0 {
+			limit = c.app.MaxBodyBytes
+		}
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
+	}
 	return c.Request.FormValue(name)
 }
 
@@ -610,7 +687,8 @@ func (c *Context) SSE(stream func(send func(event string, data any) error) error
 		}
 		switch v := data.(type) {
 		case string:
-			for _, line := range strings.Split(v, "\n") {
+			norm := strings.ReplaceAll(strings.ReplaceAll(v, "\r\n", "\n"), "\r", "\n")
+			for _, line := range strings.Split(norm, "\n") {
 				b.WriteString("data: ")
 				b.WriteString(line)
 				b.WriteByte('\n')
@@ -639,15 +717,20 @@ func (c *Context) SSE(stream func(send func(event string, data any) error) error
 func applyCORSHeaders(w http.ResponseWriter, r *http.Request, origins []string) {
 	allowOrigin := "*"
 	if len(origins) > 0 {
+		hasWildcard := false
 		reqOrigin := r.Header.Get("Origin")
 		allowOrigin = ""
 		for _, o := range origins {
-			if o == "*" || (reqOrigin != "" && o == reqOrigin) {
+			if o == "*" {
+				hasWildcard = true
+				if allowOrigin == "" {
+					allowOrigin = o
+				}
+			} else if reqOrigin != "" && o == reqOrigin && allowOrigin == "" {
 				allowOrigin = o
-				break
 			}
 		}
-		if allowOrigin != "" && allowOrigin != "*" {
+		if !hasWildcard {
 			w.Header().Add("Vary", "Origin")
 		}
 	}

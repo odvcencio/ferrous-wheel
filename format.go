@@ -3,6 +3,7 @@ package ferrouswheel
 import (
 	"bytes"
 	"fmt"
+	"unicode/utf8"
 
 	gotreesitter "github.com/odvcencio/gotreesitter"
 )
@@ -163,6 +164,21 @@ func (f *formatter) emitGap(targetStart uint32) {
 	f.pos = targetStart
 }
 
+// emitGapIfComment emits the gap up to targetStart if it contains a line or block
+// comment; otherwise it advances f.pos to targetStart without writing anything.
+func (f *formatter) emitGapIfComment(targetStart uint32) bool {
+	if targetStart <= f.pos {
+		return false
+	}
+	gap := f.src[f.pos:targetStart]
+	if bytes.Contains(gap, []byte("//")) || bytes.Contains(gap, []byte("/*")) {
+		f.emitGap(targetStart)
+		return true
+	}
+	f.pos = targetStart
+	return false
+}
+
 // emitToken writes the source text for a leaf node.
 func (f *formatter) emitToken(n *gotreesitter.Node) {
 	start := n.StartByte()
@@ -217,8 +233,8 @@ func (f *formatter) formatLetDecl(n *gotreesitter.Node, depth int) {
 			continue
 		}
 
-		// Skip source gap — we control all whitespace between let children.
-		f.pos = child.StartByte()
+		// Skip source gap unless it contains a comment that must be preserved.
+		f.emitGapIfComment(child.StartByte())
 
 		switch ctype {
 		case ":":
@@ -258,8 +274,8 @@ func (f *formatter) formatLetMultiDecl(n *gotreesitter.Node, depth int) {
 			continue
 		}
 
-		// Skip source gap — we control whitespace.
-		f.pos = child.StartByte()
+		// Preserve comments in the original gap while normalizing whitespace.
+		f.emitGapIfComment(child.StartByte())
 
 		switch ctype {
 		case "(":
@@ -353,7 +369,7 @@ func (f *formatter) matchArmPatternLen(arm *gotreesitter.Node) int {
 		if child != nil && f.nodeType(child) == "=>" {
 			// Everything from arm start to => start, trimmed.
 			patText := bytes.TrimSpace(f.src[arm.StartByte():child.StartByte()])
-			return len(patText)
+			return utf8.RuneCount(patText)
 		}
 	}
 	return 0
@@ -378,13 +394,14 @@ func (f *formatter) formatMatchArm(arm *gotreesitter.Node, depth int, maxPatLen,
 		ctype := f.nodeType(child)
 
 		if ctype == "=>" {
+			f.emitGapIfComment(child.StartByte())
 			f.emitString(padding+" => ", child.EndByte())
 		} else if i > 0 {
 			// For children after =>, preserve gap.
 			prev := arm.Child(i - 1)
 			if prev != nil && f.nodeType(prev) == "=>" {
 				// Already handled space in => emission.
-				f.pos = child.StartByte()
+				f.emitGapIfComment(child.StartByte())
 			} else {
 				f.emitGap(child.StartByte())
 			}
@@ -451,7 +468,7 @@ func (f *formatter) formatLetStructDecl(n *gotreesitter.Node, depth int) {
 			f.emitToken(child)
 			continue
 		}
-		f.pos = child.StartByte()
+		f.emitGapIfComment(child.StartByte())
 		switch ctype {
 		case "{":
 			f.out.WriteString(" { ")
@@ -491,7 +508,7 @@ func (f *formatter) formatLetStructField(n *gotreesitter.Node) {
 			continue
 		}
 		ctype := f.nodeType(child)
-		f.pos = child.StartByte()
+		f.emitGapIfComment(child.StartByte())
 		switch ctype {
 		case ":":
 			f.out.WriteString(": ")
@@ -516,7 +533,7 @@ func (f *formatter) formatLetSliceDecl(n *gotreesitter.Node, depth int) {
 			f.emitToken(child)
 			continue
 		}
-		f.pos = child.StartByte()
+		f.emitGapIfComment(child.StartByte())
 		switch ctype {
 		case "[":
 			f.out.WriteString(" [")
@@ -537,7 +554,7 @@ func (f *formatter) formatLetSliceDecl(n *gotreesitter.Node, depth int) {
 			for j := 0; j < child.ChildCount(); j++ {
 				gc := child.Child(j)
 				if gc != nil {
-					f.pos = gc.StartByte()
+					f.emitGapIfComment(gc.StartByte())
 					f.emitToken(gc)
 				}
 			}
@@ -562,7 +579,7 @@ func (f *formatter) formatNamedArg(n *gotreesitter.Node, depth int) {
 		if child == nil {
 			continue
 		}
-		f.pos = child.StartByte()
+		f.emitGapIfComment(child.StartByte())
 		if f.nodeType(child) == ":" {
 			f.out.WriteString(": ")
 			f.pos = child.EndByte()
@@ -580,7 +597,7 @@ func (f *formatter) formatArgList(n *gotreesitter.Node, depth int) {
 			continue
 		}
 		ctype := f.nodeType(child)
-		f.pos = child.StartByte()
+		f.emitGapIfComment(child.StartByte())
 		switch ctype {
 		case "(", ")", ",":
 			f.emitToken(child)
@@ -601,7 +618,7 @@ func (f *formatter) formatListLiteral(n *gotreesitter.Node, depth int) {
 			continue
 		}
 		ctype := f.nodeType(child)
-		f.pos = child.StartByte()
+		f.emitGapIfComment(child.StartByte())
 		switch ctype {
 		case "[", "]", ",":
 			f.emitToken(child)
@@ -622,7 +639,7 @@ func (f *formatter) formatMapLiteral(n *gotreesitter.Node, depth int) {
 			continue
 		}
 		ctype := f.nodeType(child)
-		f.pos = child.StartByte()
+		f.emitGapIfComment(child.StartByte())
 		switch ctype {
 		case "map", "{", "}", ",":
 			f.emitToken(child)
@@ -635,7 +652,7 @@ func (f *formatter) formatMapLiteral(n *gotreesitter.Node, depth int) {
 				if ec == nil {
 					continue
 				}
-				f.pos = ec.StartByte()
+				f.emitGapIfComment(ec.StartByte())
 				if f.nodeType(ec) == ":" {
 					f.out.WriteString(": ")
 					f.pos = ec.EndByte()
@@ -657,46 +674,60 @@ func (f *formatter) formatFnDecl(n *gotreesitter.Node, depth int) {
 			continue
 		}
 		ctype := f.nodeType(child)
+		prev := ""
+		if i > 0 && n.Child(i-1) != nil {
+			prev = f.nodeType(n.Child(i - 1))
+		}
 		switch ctype {
 		case "locked":
-			f.pos = child.StartByte()
+			f.emitGapIfComment(child.StartByte())
 			f.emitToken(child)
+		case "fn_cache_modifier":
+			f.emitGapIfComment(child.StartByte())
+			f.emitChild(child, depth)
+			f.out.WriteByte(' ')
+		case "fn_contract":
+			f.emitGap(child.StartByte())
+			f.formatNode(child, depth)
 		case "fn":
-			f.pos = child.StartByte()
-			if i > 0 && f.nodeType(n.Child(i-1)) == "locked" {
+			hasComment := f.emitGapIfComment(child.StartByte())
+			if !hasComment && prev == "locked" {
 				f.out.WriteByte(' ')
 			}
 			f.emitToken(child)
 		case "identifier":
-			f.pos = child.StartByte()
-			if i > 0 && f.nodeType(n.Child(i-1)) == "fn" {
+			hasComment := f.emitGapIfComment(child.StartByte())
+			if !hasComment && prev == "fn" {
 				f.out.WriteByte(' ')
 			}
 			f.emitToken(child)
 		case "type_parameter_list":
-			f.pos = child.StartByte()
+			f.emitGapIfComment(child.StartByte())
 			f.emitChild(child, depth)
 		case "fn_parameter_list":
-			f.pos = child.StartByte()
+			f.emitGapIfComment(child.StartByte())
 			if f.isSingleLine(child) {
 				f.formatFnParamList(child, depth)
 			} else {
 				f.emitChild(child, depth)
 			}
 		case "=>":
-			f.pos = child.StartByte()
-			f.out.WriteString(" => ")
-			f.pos = child.EndByte()
+			gap := f.src[f.pos:child.StartByte()]
+			if prev == "fn_contract" && bytes.Contains(gap, []byte("\n")) {
+				f.emitGap(child.StartByte())
+				f.out.WriteString("=> ")
+				f.pos = child.EndByte()
+			} else {
+				f.emitGapIfComment(child.StartByte())
+				f.out.WriteString(" => ")
+				f.pos = child.EndByte()
+			}
 		case "block":
 			gap := f.src[f.pos:child.StartByte()]
-			if bytes.Contains(gap, []byte("//")) || bytes.Contains(gap, []byte("/*")) {
+			if bytes.Contains(gap, []byte("//")) || bytes.Contains(gap, []byte("/*")) || (prev == "fn_contract" && bytes.Contains(gap, []byte("\n"))) {
 				f.emitGap(child.StartByte())
 			} else {
 				f.pos = child.StartByte()
-				prev := ""
-				if i > 0 {
-					prev = f.nodeType(n.Child(i - 1))
-				}
 				if prev != "=>" {
 					f.out.WriteByte(' ')
 				}
@@ -709,12 +740,10 @@ func (f *formatter) formatFnDecl(n *gotreesitter.Node, depth int) {
 			} else if bytes.Contains(gap, []byte("->")) {
 				f.out.WriteString(" -> ")
 				f.pos = child.StartByte()
+			} else if prev == "fn_contract" && bytes.Contains(gap, []byte("\n")) {
+				f.emitGap(child.StartByte())
 			} else {
 				f.pos = child.StartByte()
-				prev := ""
-				if i > 0 {
-					prev = f.nodeType(n.Child(i - 1))
-				}
 				if prev != "=>" {
 					f.out.WriteByte(' ')
 				}
@@ -731,7 +760,7 @@ func (f *formatter) formatFnParamList(n *gotreesitter.Node, depth int) {
 			continue
 		}
 		ctype := f.nodeType(child)
-		f.pos = child.StartByte()
+		f.emitGapIfComment(child.StartByte())
 		switch ctype {
 		case "(", ")", ",":
 			f.emitToken(child)
@@ -756,7 +785,7 @@ func (f *formatter) formatFnParam(n *gotreesitter.Node, depth int) {
 				if gc == nil {
 					continue
 				}
-				f.pos = gc.StartByte()
+				f.emitGapIfComment(gc.StartByte())
 				switch f.nodeType(gc) {
 				case ":":
 					f.out.WriteString(": ")
@@ -773,8 +802,8 @@ func (f *formatter) formatFnParam(n *gotreesitter.Node, depth int) {
 			for j := 0; j < inner.ChildCount(); j++ {
 				gc := inner.Child(j)
 				if gc != nil {
-					f.pos = gc.StartByte()
-					if j > 0 {
+					hasComment := f.emitGapIfComment(gc.StartByte())
+					if !hasComment && j > 0 {
 						f.out.WriteByte(' ')
 					}
 					f.emitToken(gc)
@@ -787,7 +816,7 @@ func (f *formatter) formatFnParam(n *gotreesitter.Node, depth int) {
 				if gc == nil {
 					continue
 				}
-				f.pos = gc.StartByte()
+				f.emitGapIfComment(gc.StartByte())
 				if f.nodeType(gc) == "=" {
 					f.out.WriteString(" = ")
 					f.pos = gc.EndByte()
@@ -808,7 +837,7 @@ func (f *formatter) formatFlagField(n *gotreesitter.Node, depth int) {
 		if child == nil {
 			continue
 		}
-		f.pos = child.StartByte()
+		f.emitGapIfComment(child.StartByte())
 		switch f.nodeType(child) {
 		case ":":
 			f.out.WriteString(": ")
@@ -832,16 +861,19 @@ func (f *formatter) formatStructFieldDecl(n *gotreesitter.Node, depth int) {
 		if child == nil {
 			continue
 		}
-		f.pos = child.StartByte()
+		hasComment := f.emitGapIfComment(child.StartByte())
 		switch f.nodeType(child) {
 		case ":":
 			f.out.WriteString(": ")
 			f.pos = child.EndByte()
 		case "where":
-			f.out.WriteString(" where ")
+			if !hasComment {
+				f.out.WriteByte(' ')
+			}
+			f.out.WriteString("where ")
 			f.pos = child.EndByte()
 		default:
-			if i > 0 && (f.nodeType(child) == "interpreted_string_literal" || f.nodeType(child) == "raw_string_literal") {
+			if !hasComment && i > 0 && (f.nodeType(child) == "interpreted_string_literal" || f.nodeType(child) == "raw_string_literal") {
 				f.out.WriteByte(' ')
 			}
 			f.emitChild(child, depth)
@@ -856,7 +888,7 @@ func (f *formatter) formatFlagShortOpt(n *gotreesitter.Node, depth int) {
 		if child == nil {
 			continue
 		}
-		f.pos = child.StartByte()
+		f.emitGapIfComment(child.StartByte())
 		if f.nodeType(child) == ":" {
 			f.out.WriteString(": ")
 			f.pos = child.EndByte()
@@ -878,8 +910,9 @@ func (f *formatter) formatKeywordExpr(n *gotreesitter.Node, depth int) {
 			f.emitToken(child)
 			continue
 		}
-		f.pos = child.StartByte()
-		f.out.WriteByte(' ')
+		if !f.emitGapIfComment(child.StartByte()) {
+			f.out.WriteByte(' ')
+		}
 		f.emitChild(child, depth)
 	}
 }
@@ -891,7 +924,7 @@ func (f *formatter) formatSchemaColumn(n *gotreesitter.Node, depth int) {
 		if child == nil {
 			continue
 		}
-		f.pos = child.StartByte()
+		f.emitGapIfComment(child.StartByte())
 		switch f.nodeType(child) {
 		case ":":
 			f.out.WriteString(": ")
@@ -915,11 +948,11 @@ func (f *formatter) formatComponentDecl(n *gotreesitter.Node, depth int) {
 		ctype := f.nodeType(child)
 		switch ctype {
 		case "component", "island":
-			f.pos = child.StartByte()
+			f.emitGapIfComment(child.StartByte())
 			f.emitToken(child)
 		case "identifier":
-			f.pos = child.StartByte()
-			if i > 0 {
+			hasComment := f.emitGapIfComment(child.StartByte())
+			if !hasComment && i > 0 {
 				prev := f.nodeType(n.Child(i - 1))
 				if prev == "component" || prev == "island" {
 					f.out.WriteByte(' ')
@@ -927,14 +960,14 @@ func (f *formatter) formatComponentDecl(n *gotreesitter.Node, depth int) {
 			}
 			f.emitToken(child)
 		case "fn_parameter_list":
-			f.pos = child.StartByte()
+			f.emitGapIfComment(child.StartByte())
 			if f.isSingleLine(child) {
 				f.formatFnParamList(child, depth)
 			} else {
 				f.emitChild(child, depth)
 			}
 		case "=>":
-			f.pos = child.StartByte()
+			f.emitGapIfComment(child.StartByte())
 			f.out.WriteString(" => ")
 			f.pos = child.EndByte()
 		case "block":
@@ -953,7 +986,7 @@ func (f *formatter) formatComponentDecl(n *gotreesitter.Node, depth int) {
 			}
 			f.formatNode(child, depth)
 		default:
-			f.pos = child.StartByte()
+			f.emitGapIfComment(child.StartByte())
 			f.emitChild(child, depth)
 		}
 	}
@@ -969,16 +1002,16 @@ func (f *formatter) formatTheoremDecl(n *gotreesitter.Node, depth int) {
 		ctype := f.nodeType(child)
 		switch ctype {
 		case "theorem":
-			f.pos = child.StartByte()
+			f.emitGapIfComment(child.StartByte())
 			f.emitToken(child)
 		case "identifier":
-			f.pos = child.StartByte()
-			if i > 0 {
+			hasComment := f.emitGapIfComment(child.StartByte())
+			if !hasComment && i > 0 {
 				f.out.WriteByte(' ')
 			}
 			f.emitToken(child)
 		case "fn_parameter_list":
-			f.pos = child.StartByte()
+			f.emitGapIfComment(child.StartByte())
 			if f.isSingleLine(child) {
 				f.formatFnParamList(child, depth)
 			} else {
@@ -986,7 +1019,7 @@ func (f *formatter) formatTheoremDecl(n *gotreesitter.Node, depth int) {
 			}
 		case "requires_clause":
 			gap := f.src[f.pos:child.StartByte()]
-			if bytes.Contains(gap, []byte("\n")) {
+			if bytes.Contains(gap, []byte("\n")) || bytes.Contains(gap, []byte("//")) || bytes.Contains(gap, []byte("/*")) {
 				f.emitGap(child.StartByte())
 			} else {
 				f.pos = child.StartByte()
@@ -995,7 +1028,7 @@ func (f *formatter) formatTheoremDecl(n *gotreesitter.Node, depth int) {
 			f.emitChild(child, depth)
 		case "proves":
 			gap := f.src[f.pos:child.StartByte()]
-			if bytes.Contains(gap, []byte("\n")) {
+			if bytes.Contains(gap, []byte("\n")) || bytes.Contains(gap, []byte("//")) || bytes.Contains(gap, []byte("/*")) {
 				f.emitGap(child.StartByte())
 			} else {
 				f.pos = child.StartByte()
@@ -1003,12 +1036,15 @@ func (f *formatter) formatTheoremDecl(n *gotreesitter.Node, depth int) {
 			}
 			f.emitToken(child)
 		case "by":
-			f.pos = child.StartByte()
-			f.out.WriteString(" by")
+			if !f.emitGapIfComment(child.StartByte()) {
+				f.out.WriteByte(' ')
+			}
+			f.out.WriteString("by")
 			f.pos = child.EndByte()
 		default:
-			f.pos = child.StartByte()
-			f.out.WriteByte(' ')
+			if !f.emitGapIfComment(child.StartByte()) {
+				f.out.WriteByte(' ')
+			}
 			f.emitChild(child, depth)
 		}
 	}

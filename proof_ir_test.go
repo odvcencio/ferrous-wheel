@@ -178,3 +178,46 @@ fn badRec(n: int) -> int requires n >= 0 decreases n {
 		t.Fatalf("expected badRec termination disproved, got %+v\n%s", byName["badRec"], rep.FormatSummary())
 	}
 }
+
+func TestIRLoopBoundUpperCheckAndNonNegativeDecreases(t *testing.T) {
+	fw := `package main
+
+fn loopUpper(n: int) -> int requires n > 0 {
+	s := 0
+	for i in 0..n invariant i < n {
+		s = s + i
+	}
+	return s
+}
+
+fn loopMutatedInvariant(n: int) -> int requires n > 0 {
+	m := 5
+	for i in 0..n invariant m >= 5 {
+		m = m - 10
+	}
+	return m
+}
+
+fn unguardedDec(n: int) -> int decreases n {
+	if n <= 0 {
+		return 0
+	}
+	return unguardedDec(n - 1)
+}
+`
+	rep, err := VerifySource([]byte(fw), VerifyOptions{})
+	if err != nil {
+		t.Fatalf("VerifySource: %v", err)
+	}
+	for _, it := range rep.Items {
+		if it.Kind == "loop_invariant" && it.Name == "loopUpper" && it.Status != ProofProved {
+			t.Fatalf("expected loopUpper invariant i < n proved, got %+v", it)
+		}
+		if it.Kind == "loop_invariant" && it.Name == "loopMutatedInvariant" && it.Status == ProofProved {
+			t.Fatalf("loopMutatedInvariant must NOT be proved when m is mutated in loop body, got %+v", it)
+		}
+		if it.Kind == "termination" && it.Name == "unguardedDec" && it.Status == ProofProved {
+			t.Fatalf("unguardedDec must NOT prove termination without n >= 0 lower bound, got %+v", it)
+		}
+	}
+}

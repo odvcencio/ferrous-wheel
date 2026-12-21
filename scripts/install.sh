@@ -4,8 +4,8 @@ set -eu
 # Pinned installer for Ferrous Wheel (`ferrous-wheel`).
 # Usage:
 #   sh scripts/install.sh
-#   FW_VERSION=v0.9.1 FW_INSTALL_DIR=/usr/local/bin sh scripts/install.sh
-#   FW_VERSION=v0.9.1 sh scripts/install.sh --from-source
+#   FW_VERSION=v0.11.0 FW_INSTALL_DIR=/usr/local/bin sh scripts/install.sh
+#   FW_VERSION=v0.11.0 sh scripts/install.sh --from-source
 
 REPO="${FW_REPO:-odvcencio/ferrous-wheel}"
 VERSION="${FW_VERSION:-latest}"
@@ -28,6 +28,15 @@ for arg in "$@"; do
   esac
 done
 
+if ! printf '%s\n' "$REPO" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'; then
+  echo "error: invalid FW_REPO: $REPO" >&2
+  exit 1
+fi
+if [ "$VERSION" != "latest" ] && ! printf '%s\n' "$VERSION" | grep -Eq '^v[0-9A-Za-z._-]+$'; then
+  echo "error: invalid FW_VERSION: $VERSION" >&2
+  exit 1
+fi
+
 mkdir -p "$INSTALL_DIR"
 
 if [ "$FROM_SOURCE" = "1" ]; then
@@ -44,7 +53,17 @@ if [ "$FROM_SOURCE" = "1" ]; then
   exit 0
 fi
 
-os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+raw_os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+case "$raw_os" in
+  linux*) os="linux"; ext="tar.gz"; bin="ferrous-wheel" ;;
+  darwin*) os="darwin"; ext="tar.gz"; bin="ferrous-wheel" ;;
+  mingw*|msys*|cygwin*) os="windows"; ext="zip"; bin="ferrous-wheel.exe" ;;
+  *)
+    echo "error: unsupported OS: $raw_os (try --from-source)" >&2
+    exit 1
+    ;;
+esac
+
 arch="$(uname -m)"
 case "$arch" in
   x86_64|amd64) arch="amd64" ;;
@@ -55,21 +74,13 @@ case "$arch" in
     ;;
 esac
 
-case "$os" in
-  linux|darwin) ;;
-  *)
-    echo "error: unsupported OS: $os (try --from-source)" >&2
-    exit 1
-    ;;
-esac
-
 if [ "$VERSION" = "latest" ]; then
   base_url="https://github.com/${REPO}/releases/latest/download"
 else
   base_url="https://github.com/${REPO}/releases/download/${VERSION}"
 fi
 
-tarball="ferrous-wheel_${os}_${arch}.tar.gz"
+archive="ferrous-wheel_${os}_${arch}.${ext}"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
@@ -86,35 +97,46 @@ download() {
   fi
 }
 
-echo "downloading ${base_url}/${tarball}"
-if ! download "${base_url}/${tarball}" "${tmp}/${tarball}"; then
-  if command -v go >/dev/null 2>&1; then
-    echo "release archive unavailable; falling back to go install" >&2
-    GOBIN="$INSTALL_DIR" GOWORK=off go install "m31labs.dev/ferrous-wheel/cmd/ferrous-wheel@${VERSION}"
-    exit 0
-  fi
-  echo "error: failed to download ${tarball} and go is not installed" >&2
+echo "downloading ${base_url}/${archive}"
+if ! download "${base_url}/${archive}" "${tmp}/${archive}"; then
+  echo "error: failed to download ${archive} (pass --from-source to build with go install)" >&2
   exit 1
 fi
 
-if download "${base_url}/SHA256SUMS" "${tmp}/SHA256SUMS"; then
-  expected="$(grep " ${tarball}\$" "${tmp}/SHA256SUMS" | awk '{print $1}' | head -n 1 || true)"
-  if [ -n "$expected" ]; then
-    if command -v sha256sum >/dev/null 2>&1; then
-      actual="$(sha256sum "${tmp}/${tarball}" | awk '{print $1}')"
-    elif command -v shasum >/dev/null 2>&1; then
-      actual="$(shasum -a 256 "${tmp}/${tarball}" | awk '{print $1}')"
-    else
-      echo "error: sha256sum or shasum is required to verify ${tarball}" >&2
-      exit 1
-    fi
-    if [ "$actual" != "$expected" ]; then
-      echo "error: SHA-256 mismatch for ${tarball}: expected ${expected}, got ${actual}" >&2
-      exit 1
-    fi
+if [ "${FW_SKIP_CHECKSUM:-0}" != "1" ]; then
+  if ! download "${base_url}/SHA256SUMS" "${tmp}/SHA256SUMS"; then
+    echo "error: failed to download SHA256SUMS (set FW_SKIP_CHECKSUM=1 to bypass)" >&2
+    exit 1
+  fi
+  expected="$(awk -v f="$archive" '$2 == f || $2 == "*" f { print $1; exit }' "${tmp}/SHA256SUMS" | tr '[:upper:]' '[:lower:]')"
+  if [ -z "$expected" ] || ! printf '%s\n' "$expected" | grep -Eq '^[0-9a-f]{64}$'; then
+    echo "error: no valid 64-hex checksum entry found for ${archive} in SHA256SUMS (set FW_SKIP_CHECKSUM=1 to bypass)" >&2
+    exit 1
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual="$(sha256sum "${tmp}/${archive}" | awk '{print $1}')"
+  elif command -v shasum >/dev/null 2>&1; then
+    actual="$(shasum -a 256 "${tmp}/${archive}" | awk '{print $1}')"
+  else
+    echo "error: sha256sum or shasum is required to verify ${archive} (set FW_SKIP_CHECKSUM=1 to bypass)" >&2
+    exit 1
+  fi
+  actual="$(printf '%s\n' "$actual" | tr '[:upper:]' '[:lower:]')"
+  if [ "$actual" != "$expected" ]; then
+    echo "error: SHA-256 mismatch for ${archive}: expected ${expected}, got ${actual}" >&2
+    exit 1
   fi
 fi
 
-tar -xzf "${tmp}/${tarball}" -C "$tmp"
-install -m 0755 "${tmp}/ferrous-wheel" "${INSTALL_DIR}/ferrous-wheel"
-echo "installed ${INSTALL_DIR}/ferrous-wheel"
+if [ "$ext" = "zip" ]; then
+  if command -v unzip >/dev/null 2>&1; then
+    unzip -q "${tmp}/${archive}" "$bin" -d "$tmp"
+  else
+    echo "error: unzip is required to extract ${archive}" >&2
+    exit 1
+  fi
+else
+  tar -xzf "${tmp}/${archive}" -C "$tmp" "$bin"
+fi
+install -m 0755 "${tmp}/${bin}" "${INSTALL_DIR}/${bin}"
+echo "installed ${INSTALL_DIR}/${bin}"

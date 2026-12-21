@@ -12,8 +12,10 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"reflect"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -166,8 +168,14 @@ func Run(ctx context.Context, spec Spec) (Result, error) {
 		if cmd.Stderr == nil {
 			cmd.Stderr = os.Stderr
 		}
-		cmd.Stdout = checkedWriter{writer: cmd.Stdout, failures: &processIO, writeMu: &processIO.writeMu}
-		cmd.Stderr = checkedWriter{writer: cmd.Stderr, failures: &processIO, writeMu: &processIO.writeMu}
+		if sameWriter(cmd.Stdout, cmd.Stderr) {
+			cmd.Stdout = checkedWriter{writer: cmd.Stdout, failures: &processIO, writeMu: &processIO.writeMu}
+			cmd.Stderr = checkedWriter{writer: cmd.Stderr, failures: &processIO, writeMu: &processIO.writeMu}
+		} else {
+			var stderrMu sync.Mutex
+			cmd.Stdout = checkedWriter{writer: cmd.Stdout, failures: &processIO, writeMu: &processIO.writeMu}
+			cmd.Stderr = checkedWriter{writer: cmd.Stderr, failures: &processIO, writeMu: &stderrMu}
+		}
 	case Discard:
 		cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
 	}
@@ -220,6 +228,32 @@ func Run(ctx context.Context, spec Spec) (Result, error) {
 		err = errors.Join(err, fmt.Errorf("ops: write end audit: %w", auditErr))
 	}
 	return result, err
+}
+
+// Output runs a command and returns captured standard output.
+func Output(name string, args ...string) (string, error) {
+	result, err := Run(context.Background(), Spec{Argv: append([]string{name}, args...)})
+	return string(result.Stdout), err
+}
+
+// JSON runs a command and decodes its standard output into dst.
+func JSON(dst any, name string, args ...string) error {
+	output, err := Output(name, args...)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal([]byte(output), dst)
+}
+
+func sameWriter(a, b io.Writer) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	ta := reflect.TypeOf(a)
+	if ta != reflect.TypeOf(b) || !ta.Comparable() {
+		return false
+	}
+	return a == b
 }
 
 func validate(spec Spec) error {

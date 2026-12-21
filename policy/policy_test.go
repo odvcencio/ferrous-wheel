@@ -209,8 +209,8 @@ func TestCheckScriptingConstructsAndAutoImports(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(diags) != 1 || diags[0].Kind != "import" || !strings.Contains(diags[0].Message, "os/exec") {
-			t.Fatalf("expected os/exec import denial, got %+v", diags)
+		if len(diags) != 5 || !strings.Contains(diags[len(diags)-1].Message, "os/exec") {
+			t.Fatalf("expected all implicit shell imports to be denied, got %+v", diags)
 		}
 	})
 
@@ -260,14 +260,30 @@ func TestCheckScriptingConstructsAndAutoImports(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(diags) != 1 || diags[0].Kind != "filesystem" || diags[0].Line != 3 {
-			t.Fatalf("expected mmap filesystem denial on line 3, got %+v", diags)
+		var sawPath, sawSyscall bool
+		for _, d := range diags {
+			if d.Kind == "filesystem" && strings.Contains(d.Message, "outside allowed roots") {
+				sawPath = true
+			}
+			if d.Kind == "filesystem" && strings.Contains(d.Message, `"syscall"`) {
+				sawSyscall = true
+			}
+		}
+		if !sawPath || !sawSyscall {
+			t.Fatalf("expected outside path and raw syscall denial for mmap, got %+v", diags)
 		}
 
 		insideSrc := []byte(fmt.Sprintf("package main\nfunc main() {\n\tmmap file %q as data []byte {\n\t\t_ = data\n\t}\n}\n", inside))
 		diags, err = Check(insideSrc, "mmap.fw", Config{FileRoots: []string{root}})
-		if err != nil || len(diags) != 0 {
-			t.Fatalf("expected inside mmap allowed, got diags=%+v err=%v", diags, err)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(diags) != 1 || diags[0].Kind != "filesystem" || !strings.Contains(diags[0].Message, `"syscall"`) {
+			t.Fatalf("expected raw syscall denial for inside mmap under FileRoots, got %+v", diags)
+		}
+		diags, err = Check(insideSrc, "mmap.fw", Config{DenyProcess: true})
+		if err != nil || len(diags) != 1 || diags[0].Kind != "process" {
+			t.Fatalf("expected DenyProcess to reject implicit syscall from mmap, got diags=%+v err=%v", diags, err)
 		}
 	})
 
@@ -290,6 +306,97 @@ func TestCheckScriptingConstructsAndAutoImports(t *testing.T) {
 		}
 		if len(diags) != 2 || diags[0].Kind != "process" || diags[1].Kind != "process" {
 			t.Fatalf("expected 2 process denials on command pipeline stages, got %+v", diags)
+		}
+	})
+
+	t.Run("hardening regressions", func(t *testing.T) {
+		// 1. fstring interpolation with explicit exec import is checked.
+		srcExec := []byte("package main\nimport \"os/exec\"\nfunc main() { _ = f\"{exec.Command(\\\"sh\\\")}\" }\n")
+		diags, err := Check(srcExec, "interp.fw", Config{DenyProcess: true})
+		if err != nil || len(diags) != 1 || diags[0].Kind != "process" || !strings.Contains(diags[0].Message, "exec.Command") {
+			t.Fatalf("expected interpolated exec.Command denied, got diags=%+v err=%v", diags, err)
+		}
+
+		// 2. Interpolated exec auto-import denied by DenyProcess even without explicit import.
+		srcAutoExec := []byte("let _ = f\"{exec.Command(\\\"sh\\\")}\"\n")
+		diags, err = Check(srcAutoExec, "autointerp.fw", Config{DenyProcess: true})
+		if err != nil || len(diags) == 0 || diags[0].Kind != "process" {
+			t.Fatalf("expected interpolated auto exec denied by DenyProcess, got diags=%+v err=%v", diags, err)
+		}
+
+		// 3. ops.Output and ops.JSON denied by DenyProcess.
+		for _, method := range []string{"Output", "JSON"} {
+			srcOps := []byte(fmt.Sprintf("package main\nimport \"m31labs.dev/ferrous-wheel/ops\"\nfunc main() { ops.%s(\"id\") }\n", method))
+			diags, err = Check(srcOps, "ops.fw", Config{DenyProcess: true})
+			if err != nil || len(diags) != 1 || diags[0].Kind != "process" {
+				t.Fatalf("expected ops.%s denied, got diags=%+v err=%v", method, diags, err)
+			}
+		}
+
+		// 4. plugin and runtime/cgo denied as raw/process imports; net/textproto denied by DenyNetwork.
+		for _, imp := range []string{"plugin", "runtime/cgo"} {
+			srcImp := []byte(fmt.Sprintf("package main\nimport _ %q\nfunc main() {}\n", imp))
+			diags, err = Check(srcImp, "imp.fw", Config{FileRoots: []string{root}})
+			if err != nil || len(diags) != 1 || diags[0].Kind != "filesystem" {
+				t.Fatalf("expected %s denied under FileRoots, got diags=%+v err=%v", imp, diags, err)
+			}
+			diags, err = Check(srcImp, "imp.fw", Config{DenyProcess: true})
+			if err != nil || len(diags) != 1 || diags[0].Kind != "process" {
+				t.Fatalf("expected %s denied under DenyProcess, got diags=%+v err=%v", imp, diags, err)
+			}
+		}
+		srcTP := []byte("package main\nimport _ \"net/textproto\"\nfunc main() {}\n")
+		diags, err = Check(srcTP, "tp.fw", Config{DenyNetwork: true})
+		if err != nil || len(diags) != 1 || diags[0].Kind != "network" {
+			t.Fatalf("expected net/textproto denied, got diags=%+v err=%v", diags, err)
+		}
+
+		// 5. http.Dir and http.ServeFile checked against FileRoots.
+		srcHTTP := []byte(fmt.Sprintf("package main\nimport \"net/http\"\nfunc main() {\n\t_ = http.Dir(%q)\n\thttp.ServeFile(nil, nil, %q)\n}\n", outside, outside))
+		diags, err = Check(srcHTTP, "http.fw", Config{FileRoots: []string{root}})
+		if err != nil || len(diags) != 2 || diags[0].Kind != "filesystem" || diags[1].Kind != "filesystem" {
+			t.Fatalf("expected http.Dir and http.ServeFile denied, got diags=%+v err=%v", diags, err)
+		}
+
+		// 6. Non-clean literal path inside root is rejected.
+		dirty := root + string(filepath.Separator) + "sub" + string(filepath.Separator) + ".." + string(filepath.Separator) + "ok.txt"
+		srcDirty := []byte(fmt.Sprintf("package main\nimport \"os\"\nfunc main() { os.ReadFile(%q) }\n", dirty))
+		diags, err = Check(srcDirty, "dirty.fw", Config{FileRoots: []string{root}})
+		if err != nil || len(diags) != 1 || !strings.Contains(diags[0].Message, "clean") {
+			t.Fatalf("expected non-clean literal path rejected, got diags=%+v err=%v", diags, err)
+		}
+
+		// 7. //go:linkname and //go:embed rejected.
+		srcLink := []byte("package main\n//go:linkname evil runtime.exit\nfunc main() {}\n")
+		diags, err = Check(srcLink, "link.fw", Config{DenyProcess: true})
+		if err != nil || len(diags) != 1 || !strings.Contains(diags[0].Message, "linkname") {
+			t.Fatalf("expected //go:linkname rejected, got diags=%+v err=%v", diags, err)
+		}
+		srcEmbed := []byte("package main\n//go:embed secret.txt\nfunc main() {}\n")
+		diags, err = Check(srcEmbed, "embed.fw", Config{FileRoots: []string{root}})
+		if err != nil || len(diags) != 1 || !strings.Contains(diags[0].Message, "embed") {
+			t.Fatalf("expected //go:embed rejected under FileRoots, got diags=%+v err=%v", diags, err)
+		}
+
+		// 8. Method-based web router .Static(...) checked against FileRoots.
+		srcStatic := []byte(fmt.Sprintf("package main\nimport \"m31labs.dev/ferrous-wheel/web\"\nfunc main() {\n\tapp := web.New()\n\tapp.Static(\"/assets\", %q)\n}\n", outside))
+		diags, err = Check(srcStatic, "static.fw", Config{FileRoots: []string{root}})
+		if err != nil || len(diags) != 1 || diags[0].Kind != "filesystem" {
+			t.Fatalf("expected app.Static outside root rejected, got diags=%+v err=%v", diags, err)
+		}
+
+		// 9. Implicit construct import prevents unimported syscall.Exec inside mmap_block.
+		srcMmapCall := []byte(fmt.Sprintf("package main\nfunc main() {\n\tmmap file %q as data []byte {\n\t\tsyscall.Exec(\"/bin/sh\", nil, nil)\n\t}\n}\n", inside))
+		diags, err = Check(srcMmapCall, "mmap_exec.fw", Config{DenyProcess: true})
+		if err != nil || len(diags) == 0 || diags[0].Kind != "process" {
+			t.Fatalf("expected syscall.Exec inside mmap_block denied, got diags=%+v err=%v", diags, err)
+		}
+
+		// 10. Implicit fmt and os imports from fn main() -> error checked against AllowedImports.
+		srcFallible := []byte("package main\nfn main() -> error { return nil }\n")
+		diags, err = Check(srcFallible, "fallible.fw", Config{AllowedImports: []string{}})
+		if err != nil || len(diags) != 2 {
+			t.Fatalf("expected implicit fmt and os imports from fn main() -> error checked, got diags=%+v err=%v", diags, err)
 		}
 	})
 }

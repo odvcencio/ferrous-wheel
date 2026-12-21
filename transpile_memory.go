@@ -24,22 +24,28 @@ func (t *fwTranspiler) emitArena(n *gotreesitter.Node) string {
 
 	block := t.findBlock(n)
 
+	doneVar := t.nextTempName("ArenaDone")
 	var b strings.Builder
-	fmt.Fprintf(&b, "_arenaSize := %s\n", sizeExpr)
-	b.WriteString("if _arenaSize < 0 {\n\tpanic(\"arena size must be >= 0\")\n}\n")
-	fmt.Fprintf(&b, "_arena_%s := make([]byte, 0, _arenaSize)\n", name)
-	fmt.Fprintf(&b, "_arenaAlloc_%s := func(size int) unsafe.Pointer {\n", name)
-	b.WriteString("\tif size < 0 {\n\t\tpanic(\"arena allocation size must be >= 0\")\n\t}\n")
-	b.WriteString("\tif size == 0 {\n\t\treturn nil\n\t}\n")
-	fmt.Fprintf(&b, "\toff := len(_arena_%s)\n", name)
-	fmt.Fprintf(&b, "\tremaining := cap(_arena_%s) - off\n", name)
-	fmt.Fprintf(&b, "\tif size > remaining {\n\t\tpanic(%q)\n\t}\n", "arena "+name+" out of memory")
-	fmt.Fprintf(&b, "\t_arena_%s = _arena_%s[:off+size]\n", name, name)
-	fmt.Fprintf(&b, "\treturn unsafe.Pointer(&_arena_%s[off])\n", name)
-	fmt.Fprintf(&b, "}\n")
-	fmt.Fprintf(&b, "_ = _arenaAlloc_%s\n", name)
-	fmt.Fprintf(&b, "defer func() { _arena_%s = nil }()\n", name)
-	b.WriteString(block)
+	b.WriteString("{\n")
+	fmt.Fprintf(&b, "\t_arenaSize := %s\n", sizeExpr)
+	b.WriteString("\tif _arenaSize < 0 {\n\t\tpanic(\"arena size must be >= 0\")\n\t}\n")
+	fmt.Fprintf(&b, "\t_arena_%s := make([]byte, 0, _arenaSize)\n", name)
+	fmt.Fprintf(&b, "\t_arenaAlloc_%s := func(size int) unsafe.Pointer {\n", name)
+	b.WriteString("\t\tif size < 0 {\n\t\t\tpanic(\"arena allocation size must be >= 0\")\n\t\t}\n")
+	b.WriteString("\t\tif size == 0 {\n\t\t\treturn nil\n\t\t}\n")
+	fmt.Fprintf(&b, "\t\toff := len(_arena_%s)\n", name)
+	fmt.Fprintf(&b, "\t\tremaining := cap(_arena_%s) - off\n", name)
+	fmt.Fprintf(&b, "\t\tif size > remaining {\n\t\t\tpanic(%q)\n\t\t}\n", "arena "+name+" out of memory")
+	fmt.Fprintf(&b, "\t\t_arena_%s = _arena_%s[:off+size]\n", name, name)
+	fmt.Fprintf(&b, "\t\treturn unsafe.Pointer(&_arena_%s[off])\n", name)
+	fmt.Fprintf(&b, "\t}\n")
+	fmt.Fprintf(&b, "\t_ = _arenaAlloc_%s\n", name)
+	fmt.Fprintf(&b, "\t%s := false\n", doneVar)
+	fmt.Fprintf(&b, "\tdefer func() { if !%s { _arena_%s = nil } }()\n", doneVar, name)
+	fmt.Fprintf(&b, "\t%s\n", block)
+	fmt.Fprintf(&b, "\t_arena_%s = nil\n", name)
+	fmt.Fprintf(&b, "\t%s = true\n", doneVar)
+	b.WriteString("}")
 	return b.String()
 }
 
@@ -100,30 +106,45 @@ func (t *fwTranspiler) emitMmap(n *gotreesitter.Node) string {
 	block := t.findBlock(n)
 	writable := t.childByField(n, "writable") != nil
 
+	fVar := t.nextTempName("MmapFile")
+	fiVar := t.nextTempName("MmapInfo")
+	errVar := t.nextTempName("MmapErr")
+	sizeVar := t.nextTempName("MmapSize")
+	closedVar := t.nextTempName("MmapClosed")
+	unmappedVar := t.nextTempName("MmapUnmapped")
+
 	var b strings.Builder
+	b.WriteString("{\n")
 	if writable {
-		fmt.Fprintf(&b, "_f, _fwMmapErr := os.OpenFile(%s, os.O_RDWR, 0)\n", pathStr)
+		fmt.Fprintf(&b, "\t%s, %s := os.OpenFile(%s, os.O_RDWR, 0)\n", fVar, errVar, pathStr)
 	} else {
-		fmt.Fprintf(&b, "_f, _fwMmapErr := os.Open(%s)\n", pathStr)
+		fmt.Fprintf(&b, "\t%s, %s := os.Open(%s)\n", fVar, errVar, pathStr)
 	}
-	b.WriteString("if _fwMmapErr != nil {\n\tpanic(_fwMmapErr)\n}\n")
-	b.WriteString("defer _f.Close()\n")
-	b.WriteString("_fi, _fwMmapErr := _f.Stat()\n")
-	b.WriteString("if _fwMmapErr != nil {\n\tpanic(_fwMmapErr)\n}\n")
-	b.WriteString("_fwMmapSize := _fi.Size()\n")
-	b.WriteString("if _fwMmapSize < 0 {\n\tpanic(\"mmap file size must be non-negative\")\n}\n")
-	b.WriteString("if _fwMmapSize > int64(int(^uint(0)>>1)) {\n\tpanic(\"mmap file too large\")\n}\n")
-	fmt.Fprintf(&b, "var %s []byte\n", name)
-	b.WriteString("if _fwMmapSize > 0 {\n")
+	fmt.Fprintf(&b, "\tif %s != nil {\n\t\tpanic(%s)\n\t}\n", errVar, errVar)
+	fmt.Fprintf(&b, "\t%s := false\n", closedVar)
+	fmt.Fprintf(&b, "\tdefer func() {\n\t\tif !%s {\n\t\t\t_ = %s.Close()\n\t\t}\n\t}()\n", closedVar, fVar)
+	fmt.Fprintf(&b, "\t%s, %s := %s.Stat()\n", fiVar, errVar, fVar)
+	fmt.Fprintf(&b, "\tif %s != nil {\n\t\tpanic(%s)\n\t}\n", errVar, errVar)
+	fmt.Fprintf(&b, "\t%s := %s.Size()\n", sizeVar, fiVar)
+	fmt.Fprintf(&b, "\tif %s < 0 {\n\t\tpanic(\"mmap file size must be non-negative\")\n\t}\n", sizeVar)
+	fmt.Fprintf(&b, "\tif %s > int64(int(^uint(0)>>1)) {\n\t\tpanic(\"mmap file too large\")\n\t}\n", sizeVar)
+	fmt.Fprintf(&b, "\tvar %s []byte\n", name)
+	fmt.Fprintf(&b, "\t%s := true\n", unmappedVar)
+	fmt.Fprintf(&b, "\tif %s > 0 {\n", sizeVar)
 	if writable {
-		fmt.Fprintf(&b, "\t%s, _fwMmapErr = syscall.Mmap(int(_f.Fd()), 0, int(_fwMmapSize), syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)\n", name)
+		fmt.Fprintf(&b, "\t\t%s, %s = syscall.Mmap(int(%s.Fd()), 0, int(%s), syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)\n", name, errVar, fVar, sizeVar)
 	} else {
-		fmt.Fprintf(&b, "\t%s, _fwMmapErr = syscall.Mmap(int(_f.Fd()), 0, int(_fwMmapSize), syscall.PROT_READ, syscall.MAP_SHARED)\n", name)
+		fmt.Fprintf(&b, "\t\t%s, %s = syscall.Mmap(int(%s.Fd()), 0, int(%s), syscall.PROT_READ, syscall.MAP_SHARED)\n", name, errVar, fVar, sizeVar)
 	}
-	b.WriteString("\tif _fwMmapErr != nil {\n\t\tpanic(_fwMmapErr)\n\t}\n")
-	fmt.Fprintf(&b, "\tdefer func() {\n\t\tif _fwMmapErr := syscall.Munmap(%s); _fwMmapErr != nil {\n\t\t\tpanic(_fwMmapErr)\n\t\t}\n\t}()\n", name)
-	b.WriteString("}\n")
-	b.WriteString(block)
+	fmt.Fprintf(&b, "\t\tif %s != nil {\n\t\t\tpanic(%s)\n\t\t}\n", errVar, errVar)
+	fmt.Fprintf(&b, "\t\t%s = false\n", unmappedVar)
+	fmt.Fprintf(&b, "\t\tdefer func() {\n\t\t\tif !%s {\n\t\t\t\tif _e := syscall.Munmap(%s); _e != nil {\n\t\t\t\t\tpanic(_e)\n\t\t\t\t}\n\t\t\t}\n\t\t}()\n", unmappedVar, name)
+	b.WriteString("\t}\n")
+	fmt.Fprintf(&b, "\t%s\n", block)
+	fmt.Fprintf(&b, "\tif !%s {\n\t\t%s = true\n\t\tif _e := syscall.Munmap(%s); _e != nil {\n\t\t\tpanic(_e)\n\t\t}\n\t}\n", unmappedVar, unmappedVar, name)
+	fmt.Fprintf(&b, "\t%s = true\n", closedVar)
+	fmt.Fprintf(&b, "\t_ = %s.Close()\n", fVar)
+	b.WriteString("}")
 	return b.String()
 }
 
@@ -175,6 +196,33 @@ func (t *fwTranspiler) packedStructInfo(decl *gotreesitter.Node) (string, int, b
 			return "", 0, false
 		}
 		return t.text(nameNode), size, true
+	case "struct_declaration":
+		nameNode := t.childByField(decl, "name")
+		if nameNode == nil {
+			return "", 0, false
+		}
+		total := 0
+		hasField := false
+		for i := 0; i < int(decl.NamedChildCount()); i++ {
+			field := decl.NamedChild(i)
+			if field == nil || field.Type(t.lang) != "struct_field_decl" {
+				continue
+			}
+			typeNode := t.childByField(field, "type")
+			if typeNode == nil {
+				return "", 0, false
+			}
+			fieldSize, ok := packedFieldSize(t.text(typeNode))
+			if !ok {
+				return "", 0, false
+			}
+			hasField = true
+			total += fieldSize
+		}
+		if !hasField {
+			return "", 0, false
+		}
+		return t.text(nameNode), total, true
 	}
 	return "", 0, false
 }
@@ -195,6 +243,9 @@ func (t *fwTranspiler) packedStructSize(structNode *gotreesitter.Node) (int, boo
 				continue
 			}
 			typeNode := t.childByField(field, "type")
+			if typeNode == nil {
+				return 0, false
+			}
 			fieldSize, ok := packedFieldSize(t.text(typeNode))
 			if !ok {
 				return 0, false
@@ -245,9 +296,10 @@ func (t *fwTranspiler) emitVectorize(n *gotreesitter.Node) string {
 		start := t.childByField(rangeNode, "start")
 		end := t.childByField(rangeNode, "end")
 		if start != nil && end != nil {
+			loopVar := loopCounterVarName(varName)
 			op := rangeUpperOp(rangeNode, t.lang, t.src)
 			return fmt.Sprintf("// vectorize: compiler hint\nfor %s := %s; %s %s %s; %s++ %s",
-				varName, t.emit(start), varName, op, t.emit(end), varName, block)
+				loopVar, t.emit(start), loopVar, op, t.emit(end), loopVar, block)
 		}
 	}
 

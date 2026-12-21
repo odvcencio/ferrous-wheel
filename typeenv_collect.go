@@ -542,7 +542,18 @@ func (c *collector) extractResultTypes(resultNode *gotreesitter.Node) []Type {
 				typeNode := c.childByField(child, "type")
 				if typeNode != nil {
 					if pt := parseTypeString(c.text(typeNode)); pt != nil {
-						types = append(types, pt)
+						nameCount := 0
+						for j := 0; j < child.ChildCount(); j++ {
+							if child.FieldNameForChild(j, c.lang) == "name" {
+								nameCount++
+							}
+						}
+						if nameCount == 0 {
+							nameCount = 1
+						}
+						for range nameCount {
+							types = append(types, pt)
+						}
 					}
 				}
 			} else {
@@ -586,15 +597,24 @@ func (c *collector) collectTypeSpec(n *gotreesitter.Node) {
 	}
 	name := c.text(nameNode)
 
-	if c.nodeType(typeNode) == "struct_type" {
+	switch c.nodeType(typeNode) {
+	case "struct_type":
 		fields := c.extractStructFields(typeNode)
 		c.registerStruct(name, &StructType{
 			Name:       name,
 			Fields:     fields,
 			Comparable: true, // default; refined later by deeper analysis
 		}, nameNode)
+	case "interface_type":
+		c.registerSymbol(name, SymStruct, &NamedType{Name: name, Underlying: &InterfaceType{}}, nameNode)
+	default:
+		if pt := parseTypeString(c.text(typeNode)); pt != nil {
+			switch pt.(type) {
+			case *PointerType, *InterfaceType:
+				c.registerSymbol(name, SymStruct, &NamedType{Name: name, Underlying: pt}, nameNode)
+			}
+		}
 	}
-	// Other type specs (interfaces, aliases) can be added later
 }
 
 func (c *collector) collectFWStruct(n *gotreesitter.Node) {
@@ -860,12 +880,20 @@ func parseTypeString(s string) Type {
 
 	// Pointer: *T
 	if strings.HasPrefix(s, "*") {
-		return &PointerType{Elem: parseTypeString(s[1:])}
+		elem := parseTypeString(s[1:])
+		if elem == nil {
+			return nil
+		}
+		return &PointerType{Elem: elem}
 	}
 
 	// Slice: []T
 	if strings.HasPrefix(s, "[]") {
-		return &SliceType{Elem: parseTypeString(s[2:])}
+		elem := parseTypeString(s[2:])
+		if elem == nil {
+			return nil
+		}
+		return &SliceType{Elem: elem}
 	}
 
 	// Map: map[K]V
@@ -882,24 +910,40 @@ func parseTypeString(s string) Type {
 			idx++
 		}
 		if depth == 0 {
-			key := rest[:idx-1]
-			val := rest[idx:]
+			key := parseTypeString(rest[:idx-1])
+			val := parseTypeString(rest[idx:])
+			if key == nil || val == nil {
+				return nil
+			}
 			return &MapType{
-				Key:   parseTypeString(key),
-				Value: parseTypeString(val),
+				Key:   key,
+				Value: val,
 			}
 		}
+		return nil
 	}
 
 	// Chan types
 	if strings.HasPrefix(s, "chan<- ") {
-		return &ChanType{Elem: parseTypeString(s[6:]), Dir: ChanSend}
+		elem := parseTypeString(s[6:])
+		if elem == nil {
+			return nil
+		}
+		return &ChanType{Elem: elem, Dir: ChanSend}
 	}
 	if strings.HasPrefix(s, "<-chan ") {
-		return &ChanType{Elem: parseTypeString(s[6:]), Dir: ChanRecv}
+		elem := parseTypeString(s[6:])
+		if elem == nil {
+			return nil
+		}
+		return &ChanType{Elem: elem, Dir: ChanRecv}
 	}
 	if strings.HasPrefix(s, "chan ") {
-		return &ChanType{Elem: parseTypeString(s[4:]), Dir: ChanBidi}
+		elem := parseTypeString(s[4:])
+		if elem == nil {
+			return nil
+		}
+		return &ChanType{Elem: elem, Dir: ChanBidi}
 	}
 
 	// Func type: func(T1, T2) R or func(T1, T2) (R1, R2)
@@ -907,12 +951,17 @@ func parseTypeString(s string) Type {
 		if ft := parseFuncTypeString(s); ft != nil {
 			return ft
 		}
+		return nil
 	}
 
 	if base, args, ok := splitGenericTypeString(s); ok {
 		typeArgs := make([]Type, 0, len(args))
 		for _, arg := range args {
-			typeArgs = append(typeArgs, parseTypeString(arg))
+			ta := parseTypeString(arg)
+			if ta == nil {
+				return nil
+			}
+			typeArgs = append(typeArgs, ta)
 		}
 		return &GenericType{Name: base, TypeParams: typeArgs}
 	}

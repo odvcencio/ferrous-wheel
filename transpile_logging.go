@@ -97,6 +97,9 @@ func (t *fwTranspiler) emitColorCall(n *gotreesitter.Node) string {
 }
 
 func (t *fwTranspiler) emitLogWithBlock(n *gotreesitter.Node) string {
+	if n == nil || n.ChildCount() == 0 || t.text(n.Child(0)) != "with" {
+		return t.emitDefault(n)
+	}
 	t.needsSlog = true
 	t.needsLogHelper = true // defines _fwLevelTrace const
 	t.needsContext = true
@@ -104,67 +107,84 @@ func (t *fwTranspiler) emitLogWithBlock(n *gotreesitter.Node) string {
 
 	attrs := t.collectLogAttrs(n)
 	block := t.findBlock(n)
+	prevVar := t.nextTempName("WithPrev")
+	doneVar := t.nextTempName("WithDone")
+	startVar := t.nextTempName("WithStart")
 
 	var b strings.Builder
 	b.WriteString("{\n")
 
 	// Save previous logger, push scoped logger
-	b.WriteString("\t_fwlogPrev := slog.Default()\n")
+	fmt.Fprintf(&b, "\t%s := slog.Default()\n", prevVar)
+	fmt.Fprintf(&b, "\t%s := false\n", doneVar)
+	fmt.Fprintf(&b, "\tdefer func() {\n\t\tif !%s {\n\t\t\tslog.SetDefault(%s)\n\t\t}\n\t}()\n", doneVar, prevVar)
 	if len(attrs) > 0 {
 		fmt.Fprintf(&b, "\tslog.SetDefault(slog.Default().With(%s))\n", strings.Join(attrs, ", "))
 	}
 
 	// Trace-level entry span
 	fmt.Fprintf(&b, "\tslog.Log(context.Background(), _fwLevelTrace, \"▶ enter\")\n")
-	b.WriteString("\t_fwWithStart := time.Now()\n")
+	fmt.Fprintf(&b, "\t%s := time.Now()\n", startVar)
 
 	// Body
 	fmt.Fprintf(&b, "\t%s\n", block)
 
 	// Trace-level exit span with duration
-	fmt.Fprintf(&b, "\tslog.Log(context.Background(), _fwLevelTrace, \"◀ exit\", \"duration\", time.Since(_fwWithStart))\n")
+	fmt.Fprintf(&b, "\tslog.Log(context.Background(), _fwLevelTrace, \"◀ exit\", \"duration\", time.Since(%s))\n", startVar)
 
-	// Restore previous logger
-	b.WriteString("\tslog.SetDefault(_fwlogPrev)\n")
+	// Restore previous logger once on normal exit so later slog.SetDefault calls are not clobbered at function exit.
+	fmt.Fprintf(&b, "\tslog.SetDefault(%s)\n", prevVar)
+	fmt.Fprintf(&b, "\t%s = true\n", doneVar)
 	b.WriteString("}")
 
 	return b.String()
 }
 
 func (t *fwTranspiler) emitLogTimeBlock(n *gotreesitter.Node) string {
+	if n == nil || n.ChildCount() == 0 || t.text(n.Child(0)) != "time" {
+		return t.emitDefault(n)
+	}
+	nameNode := t.childByField(n, "name")
+	if nameNode == nil {
+		return t.emitDefault(n)
+	}
 	t.needsSlog = true
 	t.needsLogHelper = true
 	t.needsTime = true
 	t.needsTimeBlock = true
 
-	nameNode := t.childByField(n, "name")
-	if nameNode == nil {
-		return t.text(n)
-	}
 	name := t.emit(nameNode)
+	id := t.timeBlockCounter
+	t.timeBlockCounter++
+	nameVar := fmt.Sprintf("_fwTimeName%d", id)
+	doneVar := fmt.Sprintf("_fwTimeDone%d", id)
+	startVar := fmt.Sprintf("_fwTimeStart%d", id)
 
 	attrs := t.collectLogAttrs(n)
 	block := t.findBlock(n)
 
 	var b strings.Builder
 	b.WriteString("{\n")
+	fmt.Fprintf(&b, "\t%s := %s\n", nameVar, name)
 
 	// Entry line: ⏱ name
 	if len(attrs) > 0 {
-		fmt.Fprintf(&b, "\tslog.Info(_fwlogTreePrefix()+\"⏱ \"+%s, %s)\n", name, strings.Join(attrs, ", "))
+		fmt.Fprintf(&b, "\tslog.Info(_fwlogTreePrefix()+\"⏱ \"+%s, %s)\n", nameVar, strings.Join(attrs, ", "))
 	} else {
-		fmt.Fprintf(&b, "\tslog.Info(_fwlogTreePrefix()+\"⏱ \"+%s)\n", name)
+		fmt.Fprintf(&b, "\tslog.Info(_fwlogTreePrefix()+\"⏱ \"+%s)\n", nameVar)
 	}
-	b.WriteString("\t_fwlogDepth++\n")
-	fmt.Fprintf(&b, "\t_fwTimeStart%d := time.Now()\n", t.timeBlockCounter)
+	b.WriteString("\t_fwlogDepth.Add(1)\n")
+	fmt.Fprintf(&b, "\t%s := false\n", doneVar)
+	fmt.Fprintf(&b, "\tdefer func() {\n\t\tif !%s {\n\t\t\t_fwlogDepth.Add(-1)\n\t\t}\n\t}()\n", doneVar)
+	fmt.Fprintf(&b, "\t%s := time.Now()\n", startVar)
 
 	// Body
 	fmt.Fprintf(&b, "\t%s\n", block)
 
 	// Exit line: name + duration
-	b.WriteString("\t_fwlogDepth--\n")
-	fmt.Fprintf(&b, "\tslog.Info(_fwlogTreeClose()+%s, \"duration\", time.Since(_fwTimeStart%d))\n", name, t.timeBlockCounter)
-	t.timeBlockCounter++
+	fmt.Fprintf(&b, "\tslog.Info(_fwlogTreeClose()+%s, \"duration\", time.Since(%s))\n", nameVar, startVar)
+	b.WriteString("\t_fwlogDepth.Add(-1)\n")
+	fmt.Fprintf(&b, "\t%s = true\n", doneVar)
 	b.WriteString("}")
 
 	return b.String()

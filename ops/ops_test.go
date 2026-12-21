@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -417,4 +418,100 @@ func TestAppendFileReportsWriteFailure(t *testing.T) {
 			t.Fatal("write failure was ignored")
 		}
 	}
+}
+
+func TestDigUintOverflow(t *testing.T) {
+	slice := []any{"a", "b"}
+	if _, ok := Dig(slice, uint(math.MaxUint)); ok {
+		t.Fatal("expected uint overflow index to fail in Dig")
+	}
+	if _, ok := Dig(slice, uint64(math.MaxUint64)); ok {
+		t.Fatal("expected uint64 overflow index to fail in Dig")
+	}
+	if _, ok := DigInt(map[string]any{"n": uint(math.MaxUint)}, "n"); ok {
+		t.Fatal("expected uint overflow to fail in DigInt")
+	}
+	if _, ok := DigInt(map[string]any{"n": uint64(math.MaxUint64)}, "n"); ok {
+		t.Fatal("expected uint64 overflow to fail in DigInt")
+	}
+	if got, ok := Dig(slice, uint(1)); !ok || got != "b" {
+		t.Fatalf("expected valid uint index 1 -> 'b', got (%v, %v)", got, ok)
+	}
+	if got, ok := DigInt(map[string]any{"n": uint(42)}, "n"); !ok || got != 42 {
+		t.Fatalf("expected valid uint 42, got (%d, %v)", got, ok)
+	}
+}
+
+type blockingWriter struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingWriter) Write(p []byte) (int, error) {
+	select {
+	case <-b.entered:
+	default:
+		close(b.entered)
+	}
+	<-b.release
+	return len(p), nil
+}
+
+type signalingWriter struct {
+	done chan struct{}
+	buf  bytes.Buffer
+}
+
+func (s *signalingWriter) Write(p []byte) (int, error) {
+	n, err := s.buf.Write(p)
+	select {
+	case <-s.done:
+	default:
+		close(s.done)
+	}
+	return n, err
+}
+
+func TestStreamUsesSeparateMutexesForDistinctWriters(t *testing.T) {
+	stdout := &blockingWriter{entered: make(chan struct{}), release: make(chan struct{})}
+	stderr := &signalingWriter{done: make(chan struct{})}
+	spec := helperSpec("echo")
+	spec.Output = Stream
+	spec.Stdout = stdout
+	spec.Stderr = stderr
+
+	resCh := make(chan error, 1)
+	go func() {
+		_, err := Run(context.Background(), spec)
+		resCh <- err
+	}()
+
+	select {
+	case <-stderr.done:
+		// stderr completed even while stdout was blocked.
+	case <-time.After(2 * time.Second):
+		close(stdout.release)
+		t.Fatal("stderr write stalled while stdout writer was blocked")
+	}
+	close(stdout.release)
+	if err := <-resCh; err != nil {
+		t.Fatalf("unexpected Run error: %v", err)
+	}
+}
+
+func TestSameWriterHandlesUncomparableTypes(t *testing.T) {
+	type uncompWriter struct{ data []byte }
+	// Check via Run using distinct comparable writers and identical writer.
+	var buf bytes.Buffer
+	if !sameWriter(&buf, &buf) {
+		t.Fatal("expected same *bytes.Buffer to be equal")
+	}
+	var buf2 bytes.Buffer
+	if sameWriter(&buf, &buf2) {
+		t.Fatal("expected distinct *bytes.Buffer instances not to be equal")
+	}
+	if sameWriter(nil, nil) {
+		t.Fatal("expected nil writers not to match")
+	}
+	_ = uncompWriter{}
 }

@@ -329,7 +329,7 @@ func (p *gsxParser) parseElement() (*gsxASTNode, error) {
 		return node, nil
 	}
 
-	if gsxVoidElements[lowerTag] && !strings.Contains(p.s[p.pos:], "</"+tag+">") {
+	if gsxVoidElements[lowerTag] {
 		return node, nil
 	}
 
@@ -352,16 +352,22 @@ func (p *gsxParser) parseElement() (*gsxASTNode, error) {
 }
 
 func (p *gsxParser) parseRawChildren(tag string) ([]*gsxASTNode, error) {
-	closePat := "</" + tag + ">"
+	closePrefix := "</" + tag
 	var children []*gsxASTNode
 	textStart := p.pos
 	for !p.eof() {
-		if len(p.s[p.pos:]) >= len(closePat) && strings.EqualFold(p.s[p.pos:p.pos+len(closePat)], closePat) {
-			if p.pos > textStart {
-				children = append(children, &gsxASTNode{kind: gsxNodeText, text: p.s[textStart:p.pos], raw: true})
+		if len(p.s[p.pos:]) > len(closePrefix) && strings.EqualFold(p.s[p.pos:p.pos+len(closePrefix)], closePrefix) {
+			j := p.pos + len(closePrefix)
+			for j < len(p.s) && (p.s[j] == ' ' || p.s[j] == '\t' || p.s[j] == '\r' || p.s[j] == '\n') {
+				j++
 			}
-			p.pos += len(closePat)
-			return children, nil
+			if j < len(p.s) && p.s[j] == '>' {
+				if p.pos > textStart {
+					children = append(children, &gsxASTNode{kind: gsxNodeText, text: p.s[textStart:p.pos], raw: true})
+				}
+				p.pos = j + 1
+				return children, nil
+			}
 		}
 		if p.s[p.pos] == '{' {
 			if p.pos > textStart {
@@ -577,9 +583,10 @@ func (t *fwTranspiler) emitGSXComponentCall(n *gsxASTNode) string {
 	var fields []string
 	for _, a := range n.attrs {
 		if a.spread {
+			t.transpileErrors = append(t.transpileErrors, fmt.Errorf("gsx error: spread {...%s} is not supported on component <%s>", a.value, n.tag))
 			continue
 		}
-		fieldName := capitalizeExport(a.name)
+		fieldName := capitalizeExport(strings.ReplaceAll(a.name, "-", "_"))
 		if a.isBool {
 			fields = append(fields, fmt.Sprintf("%s: true", fieldName))
 		} else if a.isExpr {
@@ -591,7 +598,7 @@ func (t *fwTranspiler) emitGSXComponentCall(n *gsxASTNode) string {
 	if len(fields) == 0 && len(n.children) == 0 {
 		return fmt.Sprintf("%s()", n.tag)
 	}
-	if len(fields) == 0 && len(n.children) > 0 {
+	if len(n.children) > 0 {
 		var childArgs []string
 		for _, ch := range n.children {
 			childArgs = append(childArgs, t.emitGSXChildArg(ch))
@@ -682,13 +689,18 @@ func (t *fwTranspiler) emitComponentDecl(n *gotreesitter.Node) string {
 	t.needsFmt = true
 
 	var b strings.Builder
-	if len(params) > 0 {
-		fmt.Fprintf(&b, "type %sProps struct {\n", name)
-		for _, p := range params {
-			fmt.Fprintf(&b, "\t%s %s\n", p.exportName, p.goType)
+	hasChildrenParam := false
+	fmt.Fprintf(&b, "type %sProps struct {\n", name)
+	for _, p := range params {
+		if p.exportName == "Children" {
+			hasChildrenParam = true
 		}
-		b.WriteString("}\n\n")
+		fmt.Fprintf(&b, "\t%s %s\n", p.exportName, p.goType)
 	}
+	if !hasChildrenParam {
+		b.WriteString("\tChildren *_fwGSXNode\n")
+	}
+	b.WriteString("}\n\n")
 	if isIsland {
 		b.WriteString("//gosx:island\n")
 	}
@@ -972,7 +984,7 @@ func rewriteIdentTokens(expr string, rewrites map[string]string) string {
 		ch := expr[i]
 		if inStr != 0 {
 			out.WriteByte(ch)
-			if ch == '\\' && i+1 < len(expr) {
+			if ch == '\\' && inStr != '`' && i+1 < len(expr) {
 				i++
 				out.WriteByte(expr[i])
 			} else if ch == inStr {

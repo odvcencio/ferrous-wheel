@@ -528,14 +528,123 @@ func validateTryUsage(root *gotreesitter.Node, lang *gotreesitter.Language, src 
 		return fmt.Errorf("try must appear inside an error-returning function, method, func literal, or retry block")
 	}
 
+	var validateTryInExpr func(exprText string, hostNode *gotreesitter.Node) error
+	validateTryInExpr = func(exprText string, hostNode *gotreesitter.Node) error {
+		exprText = strings.TrimSpace(exprText)
+		if exprText == "" {
+			return nil
+		}
+		wrapped := []byte("package _fwf\nvar _ = (" + exprText + "\n)\n")
+		parser := gotreesitter.NewParser(lang)
+		tree, err := parser.Parse(wrapped)
+		if err != nil {
+			return nil
+		}
+		defer tree.Release()
+		wRoot := tree.RootNode()
+		if wRoot.HasError() {
+			return nil
+		}
+		var walkInline func(cur *gotreesitter.Node) error
+		walkInline = func(cur *gotreesitter.Node) error {
+			if cur == nil {
+				return nil
+			}
+			ct := cur.Type(lang)
+			if ct == "error_propagation" || ct == "postfix_try" {
+				expr := cur.ChildByFieldName("expr", lang)
+				for expr != nil && expr.Type(lang) == "parenthesized_expression" && expr.NamedChildCount() > 0 {
+					expr = expr.NamedChild(0)
+				}
+				if expr == nil || (expr.Type(lang) != "call_expression" && expr.Type(lang) != "parallel_comprehension" && expr.Type(lang) != "concurrent_expression" && expr.Type(lang) != "shell_command") {
+					if ct == "postfix_try" {
+						return fmt.Errorf("? currently only supports direct call expressions, Result values, or command templates")
+					}
+					return fmt.Errorf("try currently only supports direct call expressions, Result values, or command templates")
+				}
+				for p := hostNode.Parent(); p != nil; p = p.Parent() {
+					switch p.Type(lang) {
+					case "retry_block", "concurrent_expression":
+						return nil
+					case "lambda_expression":
+						retNode := p.ChildByFieldName("return_type", lang)
+						if retNode != nil {
+							types := resultTypes(retNode)
+							if len(types) == 1 {
+								if _, isRes := resultTypeInnerText(types[0]); isRes {
+									return nil
+								}
+							}
+							if len(types) > 0 && types[len(types)-1] == "error" {
+								return nil
+							}
+						}
+						if ctxFT := resolveContextualLambdaFuncType(env, root, p, lang, src); ctxFT != nil && len(ctxFT.Results) > 0 {
+							last := ctxFT.Results[len(ctxFT.Results)-1]
+							if last != nil {
+								if _, isRes := isResultType(last); len(ctxFT.Results) == 1 && isRes {
+									return nil
+								}
+								if last.String() == "error" {
+									return nil
+								}
+							}
+						}
+						return fmt.Errorf("try is not supported inside lambda expressions")
+					case "concurrent_block", "breaker_block", "fan_out_block":
+						return fmt.Errorf("try is not supported directly inside %s; wrap the call in retry or handle the error explicitly", p.Type(lang))
+					case "function_declaration", "fn_declaration", "method_declaration", "func_literal":
+						types := resultTypes(p.ChildByFieldName("result", lang))
+						if len(types) == 1 {
+							if _, isRes := resultTypeInnerText(types[0]); isRes {
+								return nil
+							}
+						}
+						if len(types) == 0 || types[len(types)-1] != "error" {
+							return fmt.Errorf("try requires the enclosing %s to return a trailing error or Result[T]", p.Type(lang))
+						}
+						return nil
+					}
+				}
+				if scriptAllowsTopLevelTry {
+					return nil
+				}
+				return fmt.Errorf("try must appear inside an error-returning function, method, func literal, or retry block")
+			}
+			if ct == "fstring" || ct == "shell_command" {
+				raw := string(wrapped[cur.StartByte():cur.EndByte()])
+				for _, hole := range extractTemplateInterpolations(ct, raw) {
+					if err := validateTryInExpr(hole, hostNode); err != nil {
+						return err
+					}
+				}
+			}
+			for i := 0; i < int(cur.NamedChildCount()); i++ {
+				if err := walkInline(cur.NamedChild(i)); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		return walkInline(wRoot)
+	}
+
 	var walk func(n *gotreesitter.Node) error
 	walk = func(n *gotreesitter.Node) error {
 		if n == nil {
 			return nil
 		}
-		if n.Type(lang) == "error_propagation" || n.Type(lang) == "postfix_try" {
+		nt := n.Type(lang)
+		if nt == "error_propagation" || nt == "postfix_try" {
 			if err := validateTryNode(n); err != nil {
 				return err
+			}
+		}
+		if nt == "fstring" || nt == "shell_command" {
+			for _, hole := range extractTemplateInterpolations(nt, text(n)) {
+				if err := validateTryInExpr(hole, n); err != nil {
+					return err
+				}
 			}
 		}
 		for i := 0; i < int(n.NamedChildCount()); i++ {
@@ -698,11 +807,13 @@ func isFWWhitespaceOnly(b []byte) bool {
 // Transpile converts .fw source to valid Go code.
 // TranspileOptions configures the transpilation process.
 type TranspileOptions struct {
-	SourceFile     string // original .fw filename for //line directives
-	LintRan        bool   // true if lint already ran; skip duplicate checks (e.g., if-expr else)
-	StrictProofs   bool   // fail transpilation on any unproven theorem or contract
-	OmitResultType bool   // package build provides Result and its constructors in another file
-	OmitOptionType bool   // package build provides Option and its constructors in another file
+	SourceFile       string // original .fw filename for //line directives
+	LintRan          bool   // true if lint already ran; skip duplicate checks (e.g., if-expr else)
+	StrictProofs     bool   // fail transpilation on any unproven theorem or contract
+	MultiFilePackage bool   // disable proof erasure of requires clauses in multi-file package builds
+	OverflowMode     string // arithmetic overflow verification mode
+	OmitResultType   bool   // package build provides Result and its constructors in another file
+	OmitOptionType   bool   // package build provides Option and its constructors in another file
 }
 
 // Warning is a non-fatal issue encountered during transpilation.
@@ -818,7 +929,11 @@ func TranspileWithOptions(source []byte, opts TranspileOptions) (string, []Warni
 
 	var proofReport *ProofReport
 	if hasVerificationTargets(root, lang) {
-		proofReport = verifyParsedSource(root, lang, source, env, VerifyOptions{Strict: opts.StrictProofs})
+		proofReport = verifyParsedSource(root, lang, source, env, VerifyOptions{
+			Strict:                 opts.StrictProofs,
+			OverflowMode:           opts.OverflowMode,
+			DisableRequiresErasure: opts.MultiFilePackage,
+		})
 		if fail, hasFail := proofReport.FirstFailure(); hasFail {
 			msg := fmt.Sprintf("line %d:%d: proof failed (%s %s): %s", fail.Line, fail.Col, fail.Kind, fail.Name, fail.Detail)
 			if fail.Counterexample != "" {
@@ -2318,8 +2433,8 @@ func (t *fwTranspiler) emitSafeNav(n *gotreesitter.Node) string {
 			if ferr == nil {
 				fieldType = t.normalizeBindingType(fieldType)
 				o := t.emit(obj)
-				// Check if object is a pointer type — needs nil check
-				if _, isPtr := objType.(*PointerType); isPtr {
+				// Check if object is nilable (pointer, interface, or named wrapper) — needs nil check
+				if isSafeNavNilableTypeInEnv(t.typeEnv, objType) {
 					zeroExpr, zerr := ZeroExpr(fieldType)
 					if zerr != nil {
 						zeroExpr = fmt.Sprintf("*new(%s)", fieldType.String())
@@ -2792,7 +2907,7 @@ func (t *fwTranspiler) emitFunctionDecl(n *gotreesitter.Node) string {
 }
 
 func (t *fwTranspiler) emitMethodDecl(n *gotreesitter.Node) string {
-	return t.emitCallableScoped(n)
+	return t.emitLineDirective(n) + t.emitCallableScoped(n)
 }
 
 func (t *fwTranspiler) emitFuncLiteral(n *gotreesitter.Node) string {
@@ -3152,11 +3267,50 @@ func (t *fwTranspiler) emitGuard(n *gotreesitter.Node) string {
 		return t.text(n)
 	}
 
-	bodyText := t.emit(body)
+	condText := t.emit(cond)
+	var bodyText string
 	if t.nodeType(body) != "block" {
-		bodyText = "{\n\t" + bodyText + "\n}"
+		inner := t.withStatementHoist(func() string {
+			return t.emit(body)
+		})
+		bodyText = "{\n\t" + strings.ReplaceAll(inner, "\n", "\n\t") + "\n}"
+	} else {
+		bodyText = t.emit(body)
 	}
-	return fmt.Sprintf("if !(%s) %s", t.emit(cond), bodyText)
+	return fmt.Sprintf("if !(%s) %s", condText, bodyText)
+}
+
+func isSafeNavNilableType(typ Type) bool {
+	return isSafeNavNilableTypeInEnv(nil, typ)
+}
+
+func isSafeNavNilableTypeInEnv(env *TypeEnv, typ Type) bool {
+	if typ == nil {
+		return false
+	}
+	for i := 0; i < 8 && typ != nil; i++ {
+		switch t := typ.(type) {
+		case *PointerType, *InterfaceType:
+			return true
+		case Primitive:
+			return t == Primitive("any") || t == Primitive("interface{}") || t == Primitive("error")
+		case *NamedType:
+			if t.Underlying != nil {
+				typ = t.Underlying
+				continue
+			}
+			if env != nil {
+				if sym, found := env.FindSymbol(t.Name); found && sym.Type != nil && sym.Type != typ {
+					typ = sym.Type
+					continue
+				}
+			}
+			return false
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 // defer! f.Close() -> defer func() { if _cerr := f.Close(); _cerr != nil && err == nil { err = _cerr } }()

@@ -2,7 +2,9 @@ package ferrouswheel
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
+	"unicode"
 
 	gotreesitter "github.com/odvcencio/gotreesitter"
 )
@@ -41,13 +43,30 @@ func (t *fwTranspiler) concurrentStatementList(n *gotreesitter.Node) *gotreesitt
 }
 
 func (t *fwTranspiler) throttleSiteID(n *gotreesitter.Node) string {
-	return fmt.Sprintf("throttle_%d", n.StartByte())
+	if t.sourceFile == "" {
+		return fmt.Sprintf("throttle_%d", n.StartByte())
+	}
+	var b strings.Builder
+	for _, r := range t.sourceFile {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	return fmt.Sprintf("throttle_%s_%d", b.String(), n.StartByte())
 }
 
 // select! { arm, arm, ... } -> Go select statement
 func (t *fwTranspiler) emitSelectBlock(n *gotreesitter.Node) string {
-	var b strings.Builder
-	b.WriteString("select {\n")
+	type selectArmOut struct {
+		header   string
+		body     string
+		timerVar string
+	}
+	var arms []selectArmOut
+	var timerDecls []string
+	var timerVars []string
 
 	for i := 0; i < int(n.NamedChildCount()); i++ {
 		arm := n.NamedChild(i)
@@ -68,18 +87,51 @@ func (t *fwTranspiler) emitSelectBlock(n *gotreesitter.Node) string {
 			bodyText := t.emitScopedNode(bodyNode, func() {
 				t.registerBinding(t.text(varNode), t.channelElemType(chanNode))
 			})
-			fmt.Fprintf(&b, "case %s := <-%s:\n\t%s\n",
-				t.text(varNode), t.emit(chanNode), bodyText)
+			arms = append(arms, selectArmOut{
+				header: fmt.Sprintf("case %s := <-%s:", t.text(varNode), t.emit(chanNode)),
+				body:   bodyText,
+			})
 		case durNode != nil:
 			t.needsTime = true
-			fmt.Fprintf(&b, "case <-time.After(%s):\n\t%s\n",
-				t.emit(durNode), t.emit(bodyNode))
+			timerVar := t.nextTempName("SelTimer")
+			timerVars = append(timerVars, timerVar)
+			timerDecls = append(timerDecls, fmt.Sprintf("%s := time.NewTimer(%s)\ndefer %s.Stop()", timerVar, t.emit(durNode), timerVar))
+			arms = append(arms, selectArmOut{
+				header:   fmt.Sprintf("case <-%s.C:", timerVar),
+				body:     t.emit(bodyNode),
+				timerVar: timerVar,
+			})
 		default:
-			fmt.Fprintf(&b, "default:\n\t%s\n", t.emit(bodyNode))
+			arms = append(arms, selectArmOut{
+				header: "default:",
+				body:   t.emit(bodyNode),
+			})
 		}
 	}
 
+	var b strings.Builder
+	if len(timerDecls) > 0 {
+		b.WriteString("{\n")
+		for _, td := range timerDecls {
+			b.WriteString(td)
+			b.WriteByte('\n')
+		}
+	}
+	b.WriteString("select {\n")
+	for _, a := range arms {
+		b.WriteString(a.header)
+		b.WriteByte('\n')
+		for _, tv := range timerVars {
+			if tv != a.timerVar {
+				fmt.Fprintf(&b, "\t%s.Stop()\n", tv)
+			}
+		}
+		fmt.Fprintf(&b, "\t%s\n", a.body)
+	}
 	b.WriteString("}")
+	if len(timerDecls) > 0 {
+		b.WriteString("\n}")
+	}
 	return b.String()
 }
 
@@ -96,15 +148,17 @@ func (t *fwTranspiler) emitFanOut(n *gotreesitter.Node) string {
 	block := t.findBlock(n)
 
 	var b strings.Builder
+	b.WriteString("{\n")
 	fmt.Fprintf(&b, "var _wg_%s sync.WaitGroup\n", name)
-	fmt.Fprintf(&b, "for _wi := 0; _wi < %s; _wi++ {\n", t.emit(countNode))
+	fmt.Fprintf(&b, "_fanCount := %s\n", t.emit(countNode))
+	b.WriteString("for _wi := 0; _wi < _fanCount; _wi++ {\n")
 	fmt.Fprintf(&b, "\t_wg_%s.Add(1)\n", name)
 	b.WriteString("\tgo func() {\n")
 	fmt.Fprintf(&b, "\t\tdefer _wg_%s.Done()\n", name)
 	fmt.Fprintf(&b, "\t\t%s\n", block)
 	b.WriteString("\t}()\n")
 	b.WriteString("}\n")
-	fmt.Fprintf(&b, "_wg_%s.Wait()", name)
+	fmt.Fprintf(&b, "_wg_%s.Wait()\n}", name)
 	return b.String()
 }
 
@@ -222,19 +276,28 @@ func (t *fwTranspiler) emitConcurrent(n *gotreesitter.Node) string {
 
 	var stmts []string
 	for i := 0; i < int(stmtListNode.NamedChildCount()); i++ {
-		stmts = append(stmts, t.emit(stmtListNode.NamedChild(i)))
+		child := stmtListNode.NamedChild(i)
+		if child == nil || t.nodeType(child) == "comment" {
+			continue
+		}
+		stmtOut := t.withStatementHoist(func() string {
+			return t.emit(child)
+		})
+		if strings.TrimSpace(stmtOut) != "" {
+			stmts = append(stmts, stmtOut)
+		}
 	}
 	if len(stmts) == 0 {
 		return "// concurrent: empty block"
 	}
 
 	var b strings.Builder
-	b.WriteString("var _wg sync.WaitGroup\n")
+	b.WriteString("{\nvar _wg sync.WaitGroup\n")
 	fmt.Fprintf(&b, "_wg.Add(%d)\n", len(stmts))
 	for _, stmt := range stmts {
 		fmt.Fprintf(&b, "go func() {\n\tdefer _wg.Done()\n\t%s\n}()\n", stmt)
 	}
-	b.WriteString("_wg.Wait()")
+	b.WriteString("_wg.Wait()\n}")
 	return b.String()
 }
 
@@ -327,7 +390,14 @@ func (t *fwTranspiler) emitRetry(n *gotreesitter.Node) string {
 	} else {
 		b.WriteString("time.Sleep(_retryDelay)\n")
 	}
-	b.WriteString("_retryDelay = time.Duration(float64(_retryDelay) * float64(_retryBackoff))\n")
+	b.WriteString("const _retryMaxDelay = time.Duration((1<<62) - 1)\n")
+	b.WriteString("if float64(_retryDelay) > float64(_retryMaxDelay) || float64(_retryBackoff) <= 0 {\n")
+	b.WriteString("\tif float64(_retryBackoff) > 1 { _retryDelay = _retryMaxDelay }\n")
+	b.WriteString("} else if _next := float64(_retryDelay) * float64(_retryBackoff); _next >= float64(_retryMaxDelay) {\n")
+	b.WriteString("\t_retryDelay = _retryMaxDelay\n")
+	b.WriteString("} else if _next > 0 {\n")
+	b.WriteString("\t_retryDelay = time.Duration(_next)\n")
+	b.WriteString("}\n")
 	b.WriteString("}\n")
 	b.WriteString("return fmt.Errorf(\"retry requires at least one attempt\")\n")
 	b.WriteString("}()\n")
@@ -350,8 +420,14 @@ func (t *fwTranspiler) retryFailureStatement(n *gotreesitter.Node, errName strin
 			}
 			return "panic(" + errName + ")"
 		case "lambda_expression":
+			if _, ok := t.callableTryTarget(cur); ok {
+				return t.tryReturnStatement(errName)
+			}
 			return "panic(" + errName + ")"
 		}
+	}
+	if _, ok := t.currentTryTarget(); ok {
+		return t.tryReturnStatement(errName)
 	}
 	return "panic(" + errName + ")"
 }
@@ -367,8 +443,12 @@ func (t *fwTranspiler) emitBreaker(n *gotreesitter.Node) string {
 	t.needsBreaker = true
 
 	nameStr := t.text(nameNode)
-	varName := strings.Trim(nameStr, `"`)
-	varName = strings.NewReplacer("-", "_", " ", "_").Replace(varName)
+	breakerName := nameStr
+	if unquoted, err := strconv.Unquote(nameStr); err == nil {
+		breakerName = unquoted
+	} else {
+		breakerName = strings.Trim(nameStr, `"`)
+	}
 	block := t.findBlock(n)
 
 	threshold := "5"
@@ -386,7 +466,7 @@ func (t *fwTranspiler) emitBreaker(n *gotreesitter.Node) string {
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "// Circuit breaker %s (threshold: %s failures, cooldown: %s)\n", nameStr, threshold, cooldown)
-	fmt.Fprintf(&b, "_fwBreakerDo(%q, %s, %s, func() {\n", varName, threshold, cooldown)
+	fmt.Fprintf(&b, "_fwBreakerDo(%q, %s, %s, func() {\n", breakerName, threshold, cooldown)
 	fmt.Fprintf(&b, "\t%s\n", block)
 	fmt.Fprintf(&b, "})")
 	return b.String()

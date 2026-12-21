@@ -511,6 +511,26 @@ func stageFWPackageWithPolicy(inputDir string, target gobuild.Context, check *lo
 	if err := writeGeneratedGo(pkg.files, backingDir, virtual, replacements); err != nil {
 		return nil, err
 	}
+	if pkg.modulePath == "" {
+		var combined strings.Builder
+		for _, backing := range replacements {
+			if strings.HasPrefix(backing, backingDir+string(filepath.Separator)) {
+				if data, readErr := os.ReadFile(backing); readErr == nil {
+					combined.Write(data)
+					combined.WriteByte('\n')
+				}
+			}
+		}
+		extraMod, err := materializeEmbeddedRuntimePackages(stageDir, combined.String())
+		if err != nil {
+			return nil, err
+		}
+		if extraMod != "" {
+			if err := os.WriteFile(filepath.Join(stageDir, "go.mod"), []byte("module fwrun\n\ngo 1.25.0\n"+extraMod), 0o644); err != nil {
+				return nil, fmt.Errorf("write temporary go.mod: %w", err)
+			}
+		}
+	}
 	staged.overlayPath, err = writeGoOverlay(stageDir, replacements)
 	if err != nil {
 		return nil, err
@@ -564,9 +584,47 @@ func (s *stagedFWPackage) stageLocalImports(target gobuild.Context, check *loade
 // records in replacements where the Go tool must see it. Files of one
 // directory are one Go package: the first file of a package that needs
 // Result or Option defines it for the other files of that package.
+func dirHasMultipleSourceFiles(dir string, fwCount int) bool {
+	if fwCount > 1 {
+		return true
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	count := 0
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
+			continue
+		}
+		if strings.HasSuffix(name, "_test.go") || strings.HasSuffix(name, "_test.fw") {
+			continue
+		}
+		if strings.HasSuffix(name, ".go") || strings.HasSuffix(name, ".fw") {
+			count++
+			if count > 1 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func writeGeneratedGo(files []fwPackageFile, backingDir string, virtual func(fwPackageFile) string, replacements map[string]string) error {
 	type generics struct{ result, option bool }
 	defined := make(map[string]generics)
+	dirCounts := make(map[string]int, len(files))
+	for _, file := range files {
+		dirCounts[filepath.Dir(file.path)]++
+	}
+	multiFile := make(map[string]bool, len(dirCounts))
+	for dir, count := range dirCounts {
+		multiFile[dir] = len(files) > 1 || dirHasMultipleSourceFiles(dir, count)
+	}
 	for i, file := range files {
 		target := virtual(file)
 		if _, err := os.Lstat(target); err == nil {
@@ -577,8 +635,9 @@ func writeGeneratedGo(files []fwPackageFile, backingDir string, virtual func(fwP
 		dir := filepath.Dir(file.path)
 		have := defined[dir]
 		goCode, warnings, err := transpileSourceWithOptions(file.path, file.source, ferrouswheel.TranspileOptions{
-			OmitResultType: have.result,
-			OmitOptionType: have.option,
+			OmitResultType:   have.result,
+			OmitOptionType:   have.option,
+			MultiFilePackage: multiFile[dir],
 		})
 		if err != nil {
 			return err

@@ -67,8 +67,77 @@ func resolveAtNode(env *TypeEnv, node, target *gotreesitter.Node, lang *gotreesi
 		return resolveForInAt(env, node, target, lang, src)
 	case "for_in_index_statement":
 		return resolveForInIndexAt(env, node, target, lang, src)
-	case "list_comprehension", "parallel_comprehension":
+	case "list_comprehension", "parallel_comprehension", "map_comprehension":
 		return resolveListComprehensionAt(env, node, target, lang, src)
+	case "match_arm":
+		env.PushScope()
+		defer env.PopScope()
+		if parent := node.Parent(); parent != nil && parent.Type(lang) == "match_expression" {
+			subj := parent.ChildByFieldName("subject", lang)
+			subjType := resolveValueType(env, subj, lang, src)
+			env.registerMatchArmBindings(node.ChildByFieldName("pattern", lang), node.ChildByFieldName("guard", lang), subjType, lang, src)
+		}
+		for i := 0; i < int(node.NamedChildCount()); i++ {
+			found, typ, err := resolveAtNode(env, node.NamedChild(i), target, lang, src)
+			if found || err != nil {
+				return found, typ, err
+			}
+		}
+		return false, nil, nil
+	case "select_arm":
+		chanNode := node.ChildByFieldName("chan", lang)
+		if containsNode(chanNode, target) {
+			return resolveAtNode(env, chanNode, target, lang, src)
+		}
+		env.PushScope()
+		defer env.PopScope()
+		if varNode := node.ChildByFieldName("var", lang); varNode != nil && chanNode != nil {
+			var elemType Type
+			if ch, ok := resolveValueType(env, chanNode, lang, src).(*ChanType); ok {
+				elemType = ch.Elem
+			}
+			registerBinding(env, nodeText(src, varNode), elemType)
+			if varNode == resolveTargetNode(target, lang) {
+				typ, err := env.Resolve(varNode, lang, src)
+				return true, typ, err
+			}
+		}
+		if body := node.ChildByFieldName("body", lang); body != nil {
+			return resolveAtNode(env, body, target, lang, src)
+		}
+		return false, nil, nil
+	case "error_or_handler":
+		env.PushScope()
+		defer env.PopScope()
+		if errNode := node.ChildByFieldName("err", lang); errNode != nil {
+			registerBinding(env, nodeText(src, errNode), Primitive("error"))
+		}
+		for i := 0; i < int(node.NamedChildCount()); i++ {
+			found, typ, err := resolveAtNode(env, node.NamedChild(i), target, lang, src)
+			if found || err != nil {
+				return found, typ, err
+			}
+		}
+		return false, nil, nil
+	case "flags_block":
+		for i := 0; i < int(node.NamedChildCount()); i++ {
+			child := node.NamedChild(i)
+			if child == nil {
+				continue
+			}
+			found, typ, err := resolveAtNode(env, child, target, lang, src)
+			if found || err != nil {
+				return found, typ, err
+			}
+			if child.Type(lang) == "flag_field" {
+				nameNode := child.ChildByFieldName("name", lang)
+				typeNode := child.ChildByFieldName("type", lang)
+				if nameNode != nil && typeNode != nil {
+					registerBinding(env, nodeText(src, nameNode), resolveTypeExprNormalized(typeNode, env, lang, src))
+				}
+			}
+		}
+		return false, nil, nil
 	default:
 		for i := 0; i < int(node.NamedChildCount()); i++ {
 			found, typ, err := resolveAtNode(env, node.NamedChild(i), target, lang, src)
@@ -230,7 +299,7 @@ func registerSequentialBindings(env *TypeEnv, node *gotreesitter.Node, lang *got
 		}
 	case "let_multi_declaration":
 		isMut := node.ChildByFieldName("mutable", lang) != nil
-		specs := letMultiNamesAndTypes(node, lang, src)
+		specs := letMultiNamesAndTypes(node, env, lang, src)
 		registerExpressionBindings(env, specs, node.ChildByFieldName("value", lang), lang, src)
 		for _, spec := range specs {
 			if spec.Name != "" {
@@ -323,72 +392,7 @@ func registerSequentialBindings(env *TypeEnv, node *gotreesitter.Node, lang *got
 		if pattern == nil || value == nil {
 			return
 		}
-		valType := resolveValueType(env, value, lang, src)
-		if pattern.Type(lang) == "if_let_variant" {
-			variantNode := pattern.ChildByFieldName("variant", lang)
-			if variantNode == nil {
-				return
-			}
-			variantName := nodeText(src, variantNode)
-			var bindings []string
-			for i := 0; i < int(pattern.ChildCount()); i++ {
-				if pattern.FieldNameForChild(i, lang) == "binding" {
-					if c := pattern.Child(i); c != nil {
-						bindings = append(bindings, nodeText(src, c))
-					}
-				}
-			}
-			var bindTypes []Type
-			switch variantName {
-			case "Some":
-				if inner, ok := isOptionType(valType); ok && inner != nil {
-					bindTypes = []Type{inner}
-				}
-			case "Ok":
-				if inner, ok := isResultType(valType); ok && inner != nil {
-					bindTypes = []Type{inner}
-				}
-			case "Err":
-				bindTypes = []Type{Primitive("error")}
-			default:
-				enumType := env.resolveEnumForType(valType)
-				if enumType == nil {
-					for _, e := range env.Enums() {
-						if _, ok := e.Variants[variantName]; ok {
-							enumType = e
-							break
-						}
-					}
-				}
-				if enumType != nil {
-					bindTypes = enumType.Variants[variantName]
-				}
-			}
-			for idx, bn := range bindings {
-				if bn == "" || bn == "_" {
-					continue
-				}
-				var bt Type
-				if idx < len(bindTypes) {
-					bt = bindTypes[idx]
-				}
-				registerBinding(env, bn, bt)
-				env.scope.mutable[bn] = isMut
-			}
-			return
-		}
-		name := nodeText(src, pattern)
-		if name == "" || name == "_" {
-			return
-		}
-		bindType := valType
-		if tup, ok := valType.(*TupleType); ok && len(tup.Elems) == 2 && isBoolType(tup.Elems[1]) {
-			bindType = tup.Elems[0]
-		} else if inner, ok := isOptionType(valType); ok && inner != nil {
-			bindType = inner
-		}
-		registerBinding(env, name, bindType)
-		env.scope.mutable[name] = isMut
+		registerIfLetOrGuardPattern(env, pattern, value, isMut, true, lang, src)
 	case "var_declaration":
 		registerVarDeclBindings(env, node, SymVar, lang, src)
 	case "const_declaration":
@@ -401,7 +405,7 @@ type bindingSpec struct {
 	Type Type
 }
 
-func letMultiNamesAndTypes(node *gotreesitter.Node, lang *gotreesitter.Language, src []byte) []bindingSpec {
+func letMultiNamesAndTypes(node *gotreesitter.Node, env *TypeEnv, lang *gotreesitter.Language, src []byte) []bindingSpec {
 	var specs []bindingSpec
 	for i := 0; i < int(node.NamedChildCount()); i++ {
 		child := node.NamedChild(i)
@@ -419,7 +423,7 @@ func letMultiNamesAndTypes(node *gotreesitter.Node, lang *gotreesitter.Language,
 			}
 			specs = append(specs, bindingSpec{
 				Name: nodeText(src, nameNode),
-				Type: resolveTypeExprNormalized(typeNode, nil, lang, src),
+				Type: resolveTypeExprNormalized(typeNode, env, lang, src),
 			})
 		}
 	}
@@ -472,7 +476,83 @@ func registerIfLetBinding(env *TypeEnv, pattern, value *gotreesitter.Node, lang 
 	if pattern == nil {
 		return
 	}
-	registerBinding(env, nodeText(src, pattern), normalizeType(resolveValueType(env, value, lang, src)))
+	registerIfLetOrGuardPattern(env, pattern, value, false, false, lang, src)
+}
+
+func registerIfLetOrGuardPattern(env *TypeEnv, pattern, value *gotreesitter.Node, isMut, trackMut bool, lang *gotreesitter.Language, src []byte) {
+	if pattern == nil {
+		return
+	}
+	valType := normalizeType(resolveValueType(env, value, lang, src))
+	if pattern.Type(lang) == "if_let_variant" {
+		variantNode := pattern.ChildByFieldName("variant", lang)
+		if variantNode == nil {
+			return
+		}
+		variantName := nodeText(src, variantNode)
+		var bindings []string
+		for i := 0; i < int(pattern.ChildCount()); i++ {
+			if pattern.FieldNameForChild(i, lang) == "binding" {
+				if c := pattern.Child(i); c != nil {
+					bindings = append(bindings, nodeText(src, c))
+				}
+			}
+		}
+		var bindTypes []Type
+		switch variantName {
+		case "Some":
+			if inner, ok := isOptionType(valType); ok && inner != nil {
+				bindTypes = []Type{inner}
+			}
+		case "Ok":
+			if inner, ok := isResultType(valType); ok && inner != nil {
+				bindTypes = []Type{inner}
+			}
+		case "Err":
+			bindTypes = []Type{Primitive("error")}
+		default:
+			enumType := env.resolveEnumForType(valType)
+			if enumType == nil {
+				for _, e := range env.Enums() {
+					if _, ok := e.Variants[variantName]; ok {
+						enumType = e
+						break
+					}
+				}
+			}
+			if enumType != nil {
+				bindTypes = enumType.Variants[variantName]
+			}
+		}
+		for idx, bn := range bindings {
+			if bn == "" || bn == "_" {
+				continue
+			}
+			var bt Type
+			if idx < len(bindTypes) {
+				bt = bindTypes[idx]
+			}
+			registerBinding(env, bn, bt)
+			if trackMut {
+				env.scope.mutable[bn] = isMut
+			}
+		}
+		return
+	}
+	name := nodeText(src, pattern)
+	if name == "" || name == "_" {
+		return
+	}
+	bindType := valType
+	if tup, ok := valType.(*TupleType); ok && len(tup.Elems) == 2 && isBoolType(tup.Elems[1]) {
+		bindType = tup.Elems[0]
+	} else if inner, ok := isOptionType(valType); ok && inner != nil {
+		bindType = inner
+	}
+	registerBinding(env, name, bindType)
+	if trackMut {
+		env.scope.mutable[name] = isMut
+	}
 }
 
 func registerRangeBindings(env *TypeEnv, indexName string, varNode, iterable *gotreesitter.Node, lang *gotreesitter.Language, src []byte) {

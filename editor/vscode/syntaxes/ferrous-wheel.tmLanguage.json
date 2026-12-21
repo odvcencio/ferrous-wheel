@@ -138,7 +138,8 @@
             { "include": "#go-builtins" },
             { "include": "#fw-operators" },
             { "include": "#numbers" },
-            { "include": "#strings" }
+            { "include": "#strings" },
+            { "name": "keyword.operator.spread.fw", "match": "\\.\\.\\.(?=\\s*\\})" }
           ]
         }
       ]
@@ -267,13 +268,21 @@
     },
 
     "fw-control-keywords": {
-      "name": "keyword.control.fw",
-      "match": "\\b(let|mut|match|guard|unless|until|repeat|swap|fn|try|in|or)\\b"
+      "patterns": [
+        {
+          "name": "keyword.control.fw",
+          "match": "\\b(let|mut|guard|unless|until|repeat|swap|fn|try|in|or)\\b"
+        },
+        {
+          "name": "keyword.control.fw",
+          "match": "\\bmatch\\b(?!\\s*(?::=|=|[,):.\\[]))"
+        }
+      ]
     },
 
     "fw-proof-keywords": {
       "name": "keyword.control.proof.fw",
-      "match": "\\b(theorem|proves|requires|ensures|invariant|where|by)\\b"
+      "match": "\\b(theorem|proves|requires|ensures|invariant|decreases|where|by)\\b"
     },
 
     "fw-other-keywords": {
@@ -281,6 +290,10 @@
         {
           "name": "keyword.other.fw",
           "match": "\\b(enum|derive|impl|locked|component|island|memo|cached|table|pk|fk)\\b"
+        },
+        {
+          "name": "keyword.operator.cast.fw",
+          "match": "\\bunsafe\\s+(?=cast\\b)"
         },
         {
           "name": "variable.language.self.fw",

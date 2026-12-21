@@ -70,3 +70,37 @@ func f() {
 		t.Fatalf("unexpected TCB text:\n%s", txt)
 	}
 }
+
+func TestTCBExplicitFWPackagesDotAndBlankImportsAndAutoImports(t *testing.T) {
+	source := []byte(`package main
+import (
+	"m31labs.dev/ferrous-wheel/ops"
+	"m31labs.dev/ferrous-wheel/hostfs"
+	"m31labs.dev/ferrous-wheel/web"
+	. "os/exec"
+	_ "net/http/pprof"
+)
+func f() {
+	_ = filepath.Join("a", "b")
+	_, _ = net.Dial("tcp", "127.0.0.1:80")
+	_ = os.Setenv("K", "V")
+	_ = ops.Run
+	_ = hostfs.ReadFile
+	_ = web.New
+	_ = Command("ls")
+}
+`)
+	rep, err := BuildTCBReport(source, nil, "unbounded-Z", 0)
+	if err != nil {
+		t.Fatalf("BuildTCBReport: %v", err)
+	}
+	seen := map[string]bool{}
+	for _, eff := range rep.Effects {
+		seen[eff.Category] = true
+	}
+	for _, cat := range []string{"process", "filesystem", "network", "external_import"} {
+		if !seen[cat] {
+			t.Errorf("missing effect category %q in %+v", cat, rep.Effects)
+		}
+	}
+}

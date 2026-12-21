@@ -169,8 +169,11 @@ func Check(source []byte, sourceFile string, config Config) ([]Diagnostic, error
 	}
 	checker.walk(root, checker.collectImport)
 	checker.collectScriptAutoImports(root)
+	checker.walk(root, checker.collectImplicitConstructImports)
+	checker.walk(root, checker.checkCommentDirectives)
 	checker.walk(root, checker.checkSelector)
 	checker.walk(root, checker.checkLanguageConstruct)
+	checker.walk(root, checker.checkInterpolations)
 	checker.checkImportFallbacks()
 	sort.SliceStable(checker.diagnostics, func(i, j int) bool {
 		a, b := checker.diagnostics[i], checker.diagnostics[j]
@@ -290,11 +293,246 @@ func (c *sourceChecker) collectScriptAutoImports(root *gotreesitter.Node) {
 		}
 		// If the package was only referenced inside a template interpolation (no CST
 		// selector_expression), fail closed for filesystem/process/network policies.
-		if firstRef[alias] == nil && !ref.deny && c.config.FileRoots != nil && isFileSystemPackage(pkgPath) {
-			c.add(anchor, "filesystem", fmt.Sprintf("interpolated call to %q cannot be checked against file roots", pkgPath))
-			ref.used = true
+		if firstRef[alias] == nil && !ref.deny {
+			if c.config.FileRoots != nil && isFileSystemPackage(pkgPath) {
+				c.add(anchor, "filesystem", fmt.Sprintf("interpolated call to %q cannot be checked against file roots", pkgPath))
+				ref.used = true
+			}
+			if c.config.DenyProcess && isProcessPackage(pkgPath) {
+				c.add(anchor, "process", fmt.Sprintf("interpolated call to %q is denied", pkgPath))
+				ref.used = true
+			}
+			if c.config.DenyNetwork && networkImport(pkgPath) {
+				c.add(anchor, "network", fmt.Sprintf("interpolated call to %q is denied", pkgPath))
+				ref.used = true
+			}
 		}
 	}
+}
+
+func isProcessPackage(pkgPath string) bool {
+	switch pkgPath {
+	case "os/exec", "syscall", "os", "m31labs.dev/ferrous-wheel/ops":
+		return true
+	default:
+		return strings.HasPrefix(pkgPath, "golang.org/x/sys/")
+	}
+}
+
+func implicitConstructImports(kind string, node *gotreesitter.Node, lang *gotreesitter.Language, text func(*gotreesitter.Node) string) []string {
+	switch kind {
+	case "unsafe_cast", "arena_block":
+		return []string{"unsafe"}
+	case "packed_annotation":
+		return []string{"unsafe", "fmt"}
+	case "mmap_block":
+		return []string{"os", "syscall"}
+	case "pin_statement", "unpin_statement":
+		return []string{"runtime"}
+	case "sql_query":
+		return []string{"database/sql"}
+	case "gsx_template", "component_declaration":
+		return []string{"html", "io", "sort", "strings"}
+	case "selena_shader":
+		return []string{"encoding/binary", "math"}
+	case "flags_block":
+		return []string{"flag"}
+	case "log_config", "color_call":
+		return []string{"os", "log/slog"}
+	case "shell_command":
+		return []string{"os/exec", "os", "encoding/json", "bytes", "io"}
+	case "fn_declaration":
+		if node.Parent() != nil && node.Parent().Type(lang) != "source_file" {
+			return nil
+		}
+		if name := node.ChildByFieldName("name", lang); name != nil && text(name) == "main" {
+			if res := node.ChildByFieldName("result", lang); res != nil {
+				rt := strings.TrimSpace(text(res))
+				if rt == "error" || strings.Contains(rt, "!") {
+					return []string{"fmt", "os"}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (c *sourceChecker) addImplicitImport(node *gotreesitter.Node, pkgPath string) *sourceImport {
+	alias := path.Base(pkgPath)
+	if existing, ok := c.imports[alias]; ok && existing.path == pkgPath {
+		return existing
+	}
+	ref := &sourceImport{path: pkgPath, alias: alias, node: node}
+	c.allImports = append(c.allImports, ref)
+	if _, exists := c.imports[alias]; !exists {
+		c.imports[alias] = ref
+	}
+	return ref
+}
+
+func (c *sourceChecker) collectImplicitConstructImports(node *gotreesitter.Node) {
+	kind := node.Type(c.language)
+	imps := implicitConstructImports(kind, node, c.language, c.text)
+	for _, imp := range imps {
+		c.addImplicitImport(node, imp)
+	}
+}
+
+func (c *sourceChecker) checkCommentDirectives(node *gotreesitter.Node) {
+	if node.Type(c.language) != "comment" {
+		return
+	}
+	raw := strings.TrimSpace(c.text(node))
+	if strings.HasPrefix(raw, "//go:linkname ") || strings.HasPrefix(raw, "//go:linkname\t") || raw == "//go:linkname" {
+		c.add(node, "import", "compiler directive //go:linkname is denied by policy")
+		return
+	}
+	if c.config.FileRoots != nil && (strings.HasPrefix(raw, "//go:embed ") || strings.HasPrefix(raw, "//go:embed\t") || raw == "//go:embed") {
+		c.add(node, "filesystem", "compiler directive //go:embed cannot be checked against file roots")
+	}
+}
+
+func (c *sourceChecker) checkInterpolations(node *gotreesitter.Node) {
+	kind := node.Type(c.language)
+	if kind != "fstring" && kind != "shell_command" {
+		return
+	}
+	holes := extractTemplateHoles(c.text(node))
+	if len(holes) == 0 {
+		return
+	}
+	parser := gotreesitter.NewParser(c.language)
+	for _, hole := range holes {
+		hole = strings.TrimSpace(hole)
+		if hole == "" {
+			continue
+		}
+		wrapped := []byte("package main\nvar _ = " + hole + "\n")
+		tree, err := parser.Parse(wrapped)
+		if err != nil || tree == nil || tree.RootNode() == nil || tree.RootNode().HasError() {
+			c.add(node, "import", fmt.Sprintf("unparseable interpolation %q in %s cannot be checked by policy", hole, kind))
+			if tree != nil {
+				tree.Release()
+			}
+			continue
+		}
+		sub := sourceChecker{
+			source:     wrapped,
+			file:       c.file,
+			config:     c.config,
+			language:   c.language,
+			imports:    c.imports,
+			allImports: c.allImports,
+		}
+		subRoot := tree.RootNode()
+		sub.walk(subRoot, sub.checkSelector)
+		sub.walk(subRoot, sub.checkLanguageConstruct)
+		sub.walk(subRoot, sub.checkInterpolations)
+		tree.Release()
+		pt := node.StartPoint()
+		for _, d := range sub.diagnostics {
+			d.Line = int(pt.Row) + 1
+			d.Column = int(pt.Column) + 1
+			c.diagnostics = append(c.diagnostics, d)
+		}
+	}
+}
+
+func extractTemplateHoles(raw string) []string {
+	if len(raw) < 3 {
+		return nil
+	}
+	inner := raw[2 : len(raw)-1]
+	rawMode := raw[1] == '`'
+	var holes []string
+	for i := 0; i < len(inner); {
+		if !rawMode && inner[i] == '\\' && i+1 < len(inner) {
+			i += 2
+			continue
+		}
+		if inner[i] == '{' {
+			if i+1 < len(inner) && inner[i+1] == '{' {
+				i += 2
+				continue
+			}
+			end := findHoleEnd(inner, i+1, rawMode)
+			if end < 0 {
+				holes = append(holes, unescapeHole(inner[i+1:], rawMode))
+				break
+			}
+			holes = append(holes, unescapeHole(inner[i+1:end], rawMode))
+			i = end + 1
+			continue
+		}
+		i++
+	}
+	return holes
+}
+
+func unescapeHole(hole string, rawMode bool) string {
+	if rawMode || !strings.ContainsRune(hole, '\\') {
+		return hole
+	}
+	var b strings.Builder
+	b.Grow(len(hole))
+	for i := 0; i < len(hole); i++ {
+		if hole[i] == '\\' && i+1 < len(hole) && hole[i+1] == '"' {
+			b.WriteByte('"')
+			i++
+			continue
+		}
+		b.WriteByte(hole[i])
+	}
+	return b.String()
+}
+
+func findHoleEnd(s string, start int, rawMode bool) int {
+	depth := 1
+	for i := start; i < len(s); i++ {
+		if !rawMode && s[i] == '\\' && i+1 < len(s) && s[i+1] == '"' {
+			i += 2
+			for i < len(s) {
+				if s[i] == '\\' && i+1 < len(s) {
+					if s[i+1] == '"' {
+						i++
+						break
+					}
+					i += 2
+					continue
+				}
+				i++
+			}
+			continue
+		}
+		switch s[i] {
+		case '"', '\'':
+			q := s[i]
+			i++
+			for i < len(s) {
+				if s[i] == '\\' && i+1 < len(s) {
+					i += 2
+					continue
+				}
+				if s[i] == q {
+					break
+				}
+				i++
+			}
+		case '`':
+			i++
+			for i < len(s) && s[i] != '`' {
+				i++
+			}
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
 }
 
 func isFileSystemPackage(pkgPath string) bool {
@@ -306,14 +544,51 @@ func isFileSystemPackage(pkgPath string) bool {
 	}
 }
 
+func (c *sourceChecker) markImplicitHandled(pkgPath string) {
+	for _, ref := range c.allImports {
+		if ref.path == pkgPath {
+			ref.used = true
+		}
+	}
+}
+
 func (c *sourceChecker) checkLanguageConstruct(node *gotreesitter.Node) {
-	switch node.Type(c.language) {
+	kind := node.Type(c.language)
+	imps := implicitConstructImports(kind, node, c.language, c.text)
+	for _, imp := range imps {
+		if kind == "shell_command" && imp == "os/exec" {
+			continue
+		}
+		if c.config.AllowedImports != nil && !contains(c.config.AllowedImports, imp) {
+			c.add(node, "import", fmt.Sprintf("language construct requires implicit import %q which is not allowed", imp))
+			c.markImplicitDenied(imp)
+		}
+		if c.config.FileRoots != nil && rawSystemImport(imp) {
+			c.add(node, "filesystem", fmt.Sprintf("raw system import %q cannot be checked against file roots", imp))
+			c.markImplicitHandled(imp)
+		}
+		if c.config.DenyProcess && processOnlyImport(imp) && kind != "shell_command" {
+			c.add(node, "process", fmt.Sprintf("process-capable implicit import %q is denied", imp))
+			c.markImplicitHandled(imp)
+		}
+		if c.config.DenyNetwork && networkImport(imp) {
+			c.add(node, "network", fmt.Sprintf("network-capable implicit import %q is denied", imp))
+			c.markImplicitHandled(imp)
+		}
+		if c.config.DenyNetwork && rawSystemImport(imp) {
+			c.add(node, "network", fmt.Sprintf("raw system import %q can bypass network checks", imp))
+			c.markImplicitHandled(imp)
+		}
+	}
+	switch kind {
 	case "shell_command":
 		if c.config.DenyProcess {
 			c.add(node, "process", "command template executes a subprocess and is denied")
+			c.markImplicitHandled("os/exec")
 		}
 		if c.config.AllowedImports != nil && !contains(c.config.AllowedImports, "os/exec") {
 			c.add(node, "import", `command template requires implicit import "os/exec" which is not allowed`)
+			c.markImplicitDenied("os/exec")
 		}
 	case "mmap_block":
 		if c.config.FileRoots != nil {
@@ -324,12 +599,13 @@ func (c *sourceChecker) checkLanguageConstruct(node *gotreesitter.Node) {
 				c.checkPath(pathNode, "mmap file")
 			}
 		}
-		if c.config.AllowedImports != nil {
-			for _, imp := range []string{"os", "syscall"} {
-				if !contains(c.config.AllowedImports, imp) {
-					c.add(node, "import", fmt.Sprintf("mmap file requires implicit import %q which is not allowed", imp))
-				}
-			}
+	}
+}
+
+func (c *sourceChecker) markImplicitDenied(pkgPath string) {
+	for _, ref := range c.allImports {
+		if ref.path == pkgPath && ref.node != nil && ref.node.Type(c.language) != "import_spec" {
+			ref.deny = true
 		}
 	}
 }
@@ -353,11 +629,25 @@ func (c *sourceChecker) checkSelector(node *gotreesitter.Node) {
 		return
 	}
 	alias, method := c.text(operand), c.text(field)
+	call := c.directCall(node)
+	// Method-based .Static(prefix, dir) calls on web routers can serve arbitrary directories.
+	if c.config.FileRoots != nil && method == "Static" && c.hasImportPath("m31labs.dev/ferrous-wheel/web") {
+		if call == nil {
+			c.add(node, "filesystem", fmt.Sprintf("indirect filesystem call %s.%s cannot be checked", alias, method))
+			return
+		}
+		arguments := call.ChildByFieldName("arguments", c.language)
+		if arguments == nil || 1 >= arguments.NamedChildCount() {
+			c.add(node, "filesystem", fmt.Sprintf("filesystem call %s.%s has no path argument", alias, method))
+			return
+		}
+		c.checkPath(arguments.NamedChild(1), alias+"."+method)
+		return
+	}
 	ref := c.imports[alias]
 	if ref == nil || ref.deny {
 		return
 	}
-	call := c.directCall(node)
 	if c.config.DenyProcess && processSelector(ref.path, method) {
 		action := "use"
 		if call != nil {
@@ -402,6 +692,15 @@ func (c *sourceChecker) directCall(selector *gotreesitter.Node) *gotreesitter.No
 	return nil
 }
 
+func (c *sourceChecker) hasImportPath(pkgPath string) bool {
+	for _, ref := range c.allImports {
+		if ref.path == pkgPath && !ref.deny {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *sourceChecker) checkPath(node *gotreesitter.Node, call string) {
 	literal := c.text(node)
 	value, err := strconv.Unquote(literal)
@@ -410,6 +709,10 @@ func (c *sourceChecker) checkPath(node *gotreesitter.Node, call string) {
 		return
 	}
 	clean := filepath.Clean(value)
+	if clean != value {
+		c.add(node, "filesystem", fmt.Sprintf("filesystem path %q must be clean (got %q)", value, clean))
+		return
+	}
 	for _, root := range c.config.FileRoots {
 		if inside(clean, root) {
 			return
@@ -458,7 +761,7 @@ func processSelector(importPath, method string) bool {
 	case "syscall":
 		return method == "Exec" || method == "ForkExec" || method == "StartProcess" || method == "Syscall"
 	case "m31labs.dev/ferrous-wheel/ops":
-		return method == "Run"
+		return method == "Run" || method == "Output" || method == "JSON"
 	default:
 		return false
 	}
@@ -466,17 +769,20 @@ func processSelector(importPath, method string) bool {
 
 func processOnlyImport(importPath string) bool {
 	return importPath == "os/exec" || importPath == "syscall" ||
+		importPath == "C" || importPath == "plugin" || importPath == "runtime/cgo" ||
 		strings.HasPrefix(importPath, "golang.org/x/sys/")
 }
 
 func rawSystemImport(importPath string) bool {
-	return importPath == "syscall" || strings.HasPrefix(importPath, "golang.org/x/sys/")
+	return importPath == "unsafe" || importPath == "syscall" ||
+		importPath == "C" || importPath == "plugin" || importPath == "runtime/cgo" ||
+		strings.HasPrefix(importPath, "golang.org/x/sys/")
 }
 
 func networkImport(importPath string) bool {
 	return importPath == "net" || importPath == "net/http" || strings.HasPrefix(importPath, "net/http/") ||
 		importPath == "net/rpc" || strings.HasPrefix(importPath, "net/rpc/") || importPath == "net/smtp" ||
-		importPath == "crypto/tls" || importPath == "golang.org/x/net" ||
+		importPath == "net/textproto" || importPath == "crypto/tls" || importPath == "golang.org/x/net" ||
 		strings.HasPrefix(importPath, "golang.org/x/net/") || importPath == "google.golang.org/grpc" ||
 		strings.HasPrefix(importPath, "google.golang.org/grpc/") ||
 		importPath == "m31labs.dev/ferrous-wheel/web"
@@ -510,6 +816,17 @@ func filePathArgs(importPath, method string) ([]int, bool) {
 	case "m31labs.dev/ferrous-wheel/ops":
 		if method == "AppendFile" {
 			return []int{0}, true
+		}
+	case "m31labs.dev/ferrous-wheel/web":
+		if method == "Static" {
+			return []int{1}, true
+		}
+	case "net/http":
+		switch method {
+		case "Dir":
+			return []int{0}, true
+		case "ServeFile":
+			return []int{2}, true
 		}
 	}
 	return nil, false

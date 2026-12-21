@@ -346,7 +346,10 @@ func (r *Root) Walk(ctx context.Context, start string, limits Limits, visit func
 			return filepath.SkipAll
 		}
 		if errors.Is(err, filepath.SkipDir) {
-			return nil
+			if info.IsDir() {
+				return nil
+			}
+			return filepath.SkipDir
 		}
 		if err != nil {
 			return err
@@ -390,6 +393,9 @@ func (r *Root) Walk(ctx context.Context, start string, limits Limits, visit func
 						return childErr
 					}
 				} else if childErr := scan(current, childRel, depth+1, childInfo); childErr != nil {
+					if errors.Is(childErr, filepath.SkipDir) {
+						return nil
+					}
 					return childErr
 				}
 			}
@@ -399,7 +405,7 @@ func (r *Root) Walk(ctx context.Context, start string, limits Limits, visit func
 		}
 	}
 	err = scan(dir, filepath.Clean(start), 0, opened)
-	if errors.Is(err, filepath.SkipAll) {
+	if errors.Is(err, filepath.SkipAll) || errors.Is(err, filepath.SkipDir) {
 		return nil
 	}
 	return err
@@ -410,6 +416,7 @@ func (r *Root) Glob(ctx context.Context, pattern string, limits Limits) ([]strin
 	if err := local(pattern, false); err != nil {
 		return nil, err
 	}
+	pattern = filepath.Clean(pattern)
 	if _, err := filepath.Match(pattern, ""); err != nil {
 		return nil, err
 	}

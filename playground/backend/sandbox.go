@@ -1,16 +1,18 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
 )
+
+const maxSandboxOutputBytes = 64 << 10
 
 var (
 	unshareOnce sync.Once
@@ -30,6 +32,66 @@ func canUnshare() bool {
 	return unshareOK
 }
 
+type boundedBuffer struct {
+	mu        sync.Mutex
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func newBoundedBuffer(limit int) *boundedBuffer {
+	return &boundedBuffer{limit: limit}
+}
+
+func (b *boundedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	origLen := len(p)
+	remaining := b.limit - b.buf.Len()
+	if remaining <= 0 {
+		b.truncated = true
+		return origLen, nil
+	}
+	if len(p) > remaining {
+		b.buf.Write(p[:remaining])
+		b.truncated = true
+		return origLen, nil
+	}
+	b.buf.Write(p)
+	return origLen, nil
+}
+
+func (b *boundedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.truncated {
+		return b.buf.String() + "\n... (output truncated at 64 KiB)"
+	}
+	return b.buf.String()
+}
+
+func buildSandboxEnv(tmpDir, cacheDir, runTmpDir string) []string {
+	pathVal := os.Getenv("PATH")
+	if pathVal == "" {
+		pathVal = "/usr/local/go/bin:/usr/bin:/bin"
+	}
+	env := []string{
+		"PATH=" + pathVal,
+		"HOME=" + tmpDir,
+		"TMPDIR=" + runTmpDir,
+		"GOCACHE=" + cacheDir,
+		"GOPATH=" + filepath.Join(tmpDir, "gopath"),
+		"GOMODCACHE=" + filepath.Join(tmpDir, "gomodcache"),
+		"CGO_ENABLED=0",
+		"GOPROXY=off",
+		"GOFLAGS=-buildvcs=false",
+	}
+	if goroot := os.Getenv("GOROOT"); goroot != "" {
+		env = append(env, "GOROOT="+goroot)
+	}
+	return env
+}
+
 // SandboxResult holds the output from a sandbox execution.
 type SandboxResult struct {
 	Stdout string `json:"stdout"`
@@ -38,13 +100,27 @@ type SandboxResult struct {
 }
 
 func runSandbox(code string) (*SandboxResult, error) {
+	isolated := canUnshare()
+	if !isolated && os.Getenv("FW_PLAYGROUND_ALLOW_UNISOLATED") != "1" {
+		return nil, fmt.Errorf("sandbox isolation unavailable: set FW_PLAYGROUND_ALLOW_UNISOLATED=1 to allow unisolated local runs")
+	}
+
 	tmpDir, err := os.MkdirTemp("", "fw-playground-*")
 	if err != nil {
 		return nil, fmt.Errorf("create temp dir: %w", err)
 	}
 	defer os.RemoveAll(tmpDir)
 
-	goMod := "module fwplay\n\ngo 1.24.0\n"
+	cacheDir := filepath.Join(tmpDir, "gocache")
+	runTmpDir := filepath.Join(tmpDir, "tmp")
+	if err := os.MkdirAll(cacheDir, 0700); err != nil {
+		return nil, fmt.Errorf("create gocache dir: %w", err)
+	}
+	if err := os.MkdirAll(runTmpDir, 0700); err != nil {
+		return nil, fmt.Errorf("create tmp dir: %w", err)
+	}
+
+	goMod := "module fwplay\n\ngo 1.25.0\n"
 	if err := os.WriteFile(filepath.Join(tmpDir, "go.mod"), []byte(goMod), 0644); err != nil {
 		return nil, fmt.Errorf("write go.mod: %w", err)
 	}
@@ -59,18 +135,19 @@ func runSandbox(code string) (*SandboxResult, error) {
 	// it only kills the top-level process; "go run" spawns a child that
 	// would survive. Instead we manage the process group ourselves.
 	var cmd *exec.Cmd
-	if canUnshare() {
-		cmd = exec.Command("unshare", "--net", "go", "run", ".")
+	if isolated {
+		cmd = exec.Command("unshare", "--net", "go", "run", "-buildvcs=false", ".")
 	} else {
-		cmd = exec.Command("go", "run", ".")
+		cmd = exec.Command("go", "run", "-buildvcs=false", ".")
 	}
 	cmd.Dir = tmpDir
-	cmd.Env = append(os.Environ(), "GOPROXY=off")
+	cmd.Env = buildSandboxEnv(tmpDir, cacheDir, runTmpDir)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
-	var stdout, stderr strings.Builder
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	stdout := newBoundedBuffer(maxSandboxOutputBytes)
+	stderr := newBoundedBuffer(maxSandboxOutputBytes)
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start command: %w", err)

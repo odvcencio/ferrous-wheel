@@ -9,9 +9,11 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	gotreesitter "github.com/odvcencio/gotreesitter"
 	ferrouswheel "m31labs.dev/ferrous-wheel"
@@ -48,6 +50,8 @@ type serverCapabilities struct {
 	DefinitionProvider         bool `json:"definitionProvider"`
 	DocumentSymbolProvider     bool `json:"documentSymbolProvider"`
 	DocumentFormattingProvider bool `json:"documentFormattingProvider"`
+	CodeActionProvider         bool `json:"codeActionProvider"`
+	InlayHintProvider          bool `json:"inlayHintProvider"`
 }
 
 type textEdit struct {
@@ -112,15 +116,18 @@ type lspRange struct {
 // --- Document state ---
 
 type document struct {
-	uri   string
-	path  string
-	dir   string
-	text  string
-	env   *ferrouswheel.TypeEnv
-	tree  *gotreesitter.Tree
-	lang  *gotreesitter.Language
-	src   []byte
-	dirty bool
+	uri          string
+	path         string
+	dir          string
+	text         string
+	env          *ferrouswheel.TypeEnv
+	tree         *gotreesitter.Tree
+	lang         *gotreesitter.Language
+	src          []byte
+	dirty        bool
+	verifyReport *ferrouswheel.ProofReport
+	verifyText   string
+	verifyMode   string
 }
 
 type directoryState struct {
@@ -131,19 +138,21 @@ type directoryState struct {
 // --- Server ---
 
 type lspServer struct {
-	mu        sync.Mutex
-	docs      map[string]*document
-	dirs      map[string]*directoryState
-	writer    io.Writer
-	lastDiags map[string][]diagnostic
+	mu           sync.Mutex
+	docs         map[string]*document
+	dirs         map[string]*directoryState
+	writer       io.Writer
+	lastDiags    map[string][]diagnostic
+	overflowMode string
 }
 
 func newLSPServer(w io.Writer) *lspServer {
 	return &lspServer{
-		docs:      make(map[string]*document),
-		dirs:      make(map[string]*directoryState),
-		writer:    w,
-		lastDiags: make(map[string][]diagnostic),
+		docs:         make(map[string]*document),
+		dirs:         make(map[string]*directoryState),
+		writer:       w,
+		lastDiags:    make(map[string][]diagnostic),
+		overflowMode: "unbounded-Z",
 	}
 }
 
@@ -156,6 +165,8 @@ func (s *lspServer) handle(msg *jsonrpcMessage) *jsonrpcMessage {
 			DefinitionProvider:         true,
 			DocumentSymbolProvider:     true,
 			DocumentFormattingProvider: true,
+			CodeActionProvider:         true,
+			InlayHintProvider:          true,
 			CompletionProvider: &struct {
 				TriggerChars []string `json:"triggerCharacters,omitempty"`
 			}{TriggerChars: []string{"."}},
@@ -163,6 +174,40 @@ func (s *lspServer) handle(msg *jsonrpcMessage) *jsonrpcMessage {
 		return s.respond(msg.ID, initializeResult{Capabilities: caps})
 
 	case "initialized":
+		return nil
+
+	case "workspace/didChangeConfiguration":
+		var p struct {
+			Settings struct {
+				OverflowMode string `json:"overflowMode"`
+				FerrousWheel struct {
+					Verify struct {
+						OverflowMode string `json:"overflowMode"`
+					} `json:"verify"`
+				} `json:"ferrous-wheel"`
+			} `json:"settings"`
+		}
+		_ = json.Unmarshal(msg.Params, &p)
+		mode := p.Settings.FerrousWheel.Verify.OverflowMode
+		if mode == "" {
+			mode = p.Settings.OverflowMode
+		}
+		if mode == "unbounded-Z" || mode == "bv64" || mode == "checked" {
+			s.mu.Lock()
+			changed := s.overflowMode != mode
+			s.overflowMode = mode
+			var openURIs []string
+			if changed {
+				openURIs = make([]string, 0, len(s.docs))
+				for uri := range s.docs {
+					openURIs = append(openURIs, uri)
+				}
+			}
+			s.mu.Unlock()
+			for _, uri := range openURIs {
+				s.publishDiagnostics(uri)
+			}
+		}
 		return nil
 
 	case "shutdown":
@@ -176,13 +221,15 @@ func (s *lspServer) handle(msg *jsonrpcMessage) *jsonrpcMessage {
 		var p didOpenParams
 		json.Unmarshal(msg.Params, &p)
 		s.openDoc(p.TextDocument.URI, p.TextDocument.Text)
+		s.publishDiagnostics(p.TextDocument.URI)
 		return nil
 
 	case "textDocument/didChange":
 		var p didChangeParams
 		json.Unmarshal(msg.Params, &p)
 		if len(p.ContentChanges) > 0 {
-			s.updateDoc(p.TextDocument.URI, p.ContentChanges[0].Text)
+			s.updateDoc(p.TextDocument.URI, p.ContentChanges[len(p.ContentChanges)-1].Text)
+			s.publishDiagnostics(p.TextDocument.URI)
 		}
 		return nil
 
@@ -235,6 +282,22 @@ func (s *lspServer) handle(msg *jsonrpcMessage) *jsonrpcMessage {
 		json.Unmarshal(msg.Params, &p)
 		return s.formatting(msg.ID, p.TextDocument.URI)
 
+	case "textDocument/codeAction":
+		var p struct {
+			TextDocument struct{ URI string } `json:"textDocument"`
+			Range        *lspRange            `json:"range"`
+		}
+		json.Unmarshal(msg.Params, &p)
+		return s.codeAction(msg.ID, p.TextDocument.URI, p.Range)
+
+	case "textDocument/inlayHint":
+		var p struct {
+			TextDocument struct{ URI string } `json:"textDocument"`
+			Range        *lspRange            `json:"range"`
+		}
+		json.Unmarshal(msg.Params, &p)
+		return s.inlayHint(msg.ID, p.TextDocument.URI, p.Range)
+
 	default:
 		if msg.ID != nil {
 			return s.respondError(msg.ID, -32601, "method not found: "+msg.Method)
@@ -282,12 +345,31 @@ func (s *lspServer) saveDoc(uri string) {
 	s.publishDiagnostics(uri)
 }
 
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
 func filePathForURI(uri string) string {
 	parsed, err := url.Parse(uri)
 	if err != nil || parsed.Scheme != "file" {
 		return ""
 	}
-	return parsed.Path
+	p := parsed.Path
+	// Handle Windows drive-letter URIs like file:///C:/dir/file.fw (and %3A).
+	if len(p) >= 3 && p[0] == '/' && isASCIIAlpha(p[1]) && p[2] == ':' {
+		p = p[1:]
+		if runtime.GOOS == "windows" {
+			return filepath.FromSlash(p)
+		}
+		return p
+	}
+	if runtime.GOOS == "windows" {
+		if parsed.Host != "" {
+			return `\\` + parsed.Host + filepath.FromSlash(p)
+		}
+		return filepath.FromSlash(p)
+	}
+	return p
 }
 
 func dirForURI(uri string) string {
@@ -302,7 +384,18 @@ func uriForPath(path string) string {
 	if path == "" {
 		return ""
 	}
-	return (&url.URL{Scheme: "file", Path: path}).String()
+	slash := filepath.ToSlash(path)
+	if (len(path) >= 3 && isASCIIAlpha(path[0]) && path[1] == ':' && (path[2] == '\\' || path[2] == '/')) || strings.HasPrefix(path, `\\`) {
+		slash = strings.ReplaceAll(path, `\`, "/")
+	}
+	if len(slash) >= 2 && isASCIIAlpha(slash[0]) && slash[1] == ':' {
+		slash = "/" + slash
+	} else if strings.HasPrefix(slash, "//") {
+		rest := strings.TrimPrefix(slash, "//")
+		host, p, _ := strings.Cut(rest, "/")
+		return (&url.URL{Scheme: "file", Host: host, Path: "/" + p}).String()
+	}
+	return (&url.URL{Scheme: "file", Path: slash}).String()
 }
 
 func parseDocument(text string) (*gotreesitter.Tree, *gotreesitter.Language, []byte, error) {
@@ -361,6 +454,13 @@ func (s *lspServer) buildDirEnvLocked(dir string) *ferrouswheel.TypeEnv {
 	}
 	env, err := ferrouswheel.CollectTypesMulti(files)
 	if err != nil {
+		for _, doc := range s.docs {
+			if doc.dir == dir {
+				if fallback, fallbackErr := ferrouswheel.CollectTypes(doc.src); fallbackErr == nil {
+					return fallback
+				}
+			}
+		}
 		return ferrouswheel.NewTypeEnv()
 	}
 	moduleDir := ""
@@ -413,11 +513,275 @@ func (s *lspServer) closeDoc(uri string) {
 		delete(s.docs, uri)
 		s.markDirDirtyLocked(doc.dir)
 	}
+	delete(s.lastDiags, uri)
 	s.mu.Unlock()
+	s.notify("textDocument/publishDiagnostics", map[string]interface{}{
+		"uri":         uri,
+		"diagnostics": []diagnostic{},
+	})
+}
+
+func (s *lspServer) verifyDocLocked(doc *document) *ferrouswheel.ProofReport {
+	if doc == nil {
+		return nil
+	}
+	if doc.verifyText == doc.text && doc.verifyMode == s.overflowMode && doc.verifyReport != nil {
+		return doc.verifyReport
+	}
+	src := []byte(doc.text)
+	report, err := ferrouswheel.VerifySource(src, ferrouswheel.VerifyOptions{OverflowMode: s.overflowMode})
+	if err != nil {
+		return nil
+	}
+	doc.verifyReport = report
+	doc.verifyText = doc.text
+	doc.verifyMode = s.overflowMode
+	return report
+}
+
+func utf16Len(s string) int {
+	n := 0
+	for _, r := range s {
+		if r > 0xFFFF {
+			n += 2
+		} else {
+			n++
+		}
+	}
+	return n
+}
+
+func utf16ColToByteCol(line string, utf16Col int) int {
+	if utf16Col <= 0 {
+		return 0
+	}
+	units := 0
+	for i, r := range line {
+		if units >= utf16Col {
+			return i
+		}
+		if r > 0xFFFF {
+			units += 2
+		} else {
+			units++
+		}
+		if units > utf16Col {
+			return i
+		}
+	}
+	return len(line)
+}
+
+func byteColToUTF16Col(line string, byteCol int) int {
+	if byteCol <= 0 {
+		return 0
+	}
+	if byteCol > len(line) {
+		byteCol = len(line)
+	}
+	for byteCol > 0 && !utf8.RuneStart(line[byteCol]) {
+		byteCol--
+	}
+	return utf16Len(line[:byteCol])
+}
+
+func offsetToPositionUTF16(src []byte, offset uint32) position {
+	if int(offset) > len(src) {
+		offset = uint32(len(src))
+	}
+	line := 0
+	lineStart := 0
+	for i := uint32(0); i < offset; i++ {
+		if src[i] == '\n' {
+			line++
+			lineStart = int(i) + 1
+		}
+	}
+	seg := strings.TrimSuffix(string(src[lineStart:offset]), "\r")
+	return position{Line: line, Character: utf16Len(seg)}
+}
+
+func positionUTF16ToByteOffset(src []byte, pos position) int {
+	if pos.Line < 0 {
+		return 0
+	}
+	line := 0
+	lineStart := 0
+	for i := 0; i < len(src) && line < pos.Line; i++ {
+		if src[i] == '\n' {
+			line++
+			lineStart = i + 1
+		}
+	}
+	if line < pos.Line {
+		return len(src)
+	}
+	lineEnd := lineStart
+	for lineEnd < len(src) && src[lineEnd] != '\n' {
+		lineEnd++
+	}
+	lineStr := strings.TrimSuffix(string(src[lineStart:lineEnd]), "\r")
+	return lineStart + utf16ColToByteCol(lineStr, pos.Character)
+}
+
+func offsetToPosition(src []byte, offset uint32) position {
+	return offsetToPositionUTF16(src, offset)
+}
+
+func rangesOverlap(a, b lspRange) bool {
+	if a.End.Line < b.Start.Line || (a.End.Line == b.Start.Line && a.End.Character < b.Start.Character) {
+		return false
+	}
+	if b.End.Line < a.Start.Line || (b.End.Line == a.Start.Line && b.End.Character < a.Start.Character) {
+		return false
+	}
+	return true
+}
+
+type lspCodeAction struct {
+	Title string            `json:"title"`
+	Kind  string            `json:"kind,omitempty"`
+	Edit  *lspWorkspaceEdit `json:"edit,omitempty"`
+}
+
+type lspWorkspaceEdit struct {
+	Changes map[string][]textEdit `json:"changes,omitempty"`
+}
+
+func (s *lspServer) codeAction(id *json.RawMessage, uri string, reqRange *lspRange) *jsonrpcMessage {
+	s.mu.Lock()
+	doc, ok := s.docs[uri]
+	text := ""
+	if ok {
+		text = doc.text
+	}
+	s.mu.Unlock()
+	if !ok {
+		return s.respond(id, []lspCodeAction{})
+	}
+	src := []byte(text)
+	diags, err := ferrouswheel.Lint(src)
+	if err != nil {
+		return s.respond(id, []lspCodeAction{})
+	}
+	actions := make([]lspCodeAction, 0)
+	for _, d := range diags {
+		if d.Fix == nil || d.Fix.StartByte > d.Fix.EndByte || int(d.Fix.EndByte) > len(src) {
+			continue
+		}
+		editRange := lspRange{
+			Start: offsetToPosition(src, d.Fix.StartByte),
+			End:   offsetToPosition(src, d.Fix.EndByte),
+		}
+		if reqRange != nil && !rangesOverlap(editRange, *reqRange) {
+			continue
+		}
+		actions = append(actions, lspCodeAction{
+			Title: d.Fix.Title,
+			Kind:  "quickfix",
+			Edit: &lspWorkspaceEdit{
+				Changes: map[string][]textEdit{
+					uri: {{Range: editRange, NewText: d.Fix.Replacement}},
+				},
+			},
+		})
+	}
+	return s.respond(id, actions)
+}
+
+type lspInlayHint struct {
+	Position    position `json:"position"`
+	Label       string   `json:"label"`
+	Kind        int      `json:"kind,omitempty"`
+	PaddingLeft bool     `json:"paddingLeft,omitempty"`
+}
+
+func (s *lspServer) inlayHint(id *json.RawMessage, uri string, reqRange *lspRange) *jsonrpcMessage {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	doc, ok := s.ensureDocBuiltLocked(uri)
+	if !ok || doc.tree == nil || doc.lang == nil {
+		return s.respond(id, []lspInlayHint{})
+	}
+	hints := make([]lspInlayHint, 0)
+	lines := strings.Split(doc.text, "\n")
+	root := doc.tree.RootNode()
+	inRange := func(line int) bool {
+		if reqRange == nil {
+			return true
+		}
+		return line >= reqRange.Start.Line && line <= reqRange.End.Line
+	}
+	if doc.env != nil {
+		var walk func(n *gotreesitter.Node)
+		walk = func(n *gotreesitter.Node) {
+			if n == nil {
+				return
+			}
+			if n.Type(doc.lang) == "let_declaration" && n.ChildByFieldName("type_annotation", doc.lang) == nil {
+				nameNode := n.ChildByFieldName("name", doc.lang)
+				valNode := n.ChildByFieldName("value", doc.lang)
+				if nameNode != nil && valNode != nil {
+					pt := nameNode.EndPoint()
+					line := int(pt.Row)
+					if inRange(line) {
+						if typ, err := doc.env.ResolveAt(root, valNode, doc.lang, doc.src); err == nil && typ != nil {
+							label := strings.TrimPrefix(typ.String(), "untyped ")
+							char := int(pt.Column)
+							if line >= 0 && line < len(lines) {
+								lineStr := strings.TrimSuffix(lines[line], "\r")
+								char = byteColToUTF16Col(lineStr, int(pt.Column))
+							}
+							hints = append(hints, lspInlayHint{
+								Position: position{Line: line, Character: char},
+								Label:    ": " + label,
+								Kind:     1, // Type
+							})
+						}
+					}
+				}
+			}
+			for i := 0; i < int(n.NamedChildCount()); i++ {
+				walk(n.NamedChild(i))
+			}
+		}
+		walk(root)
+	}
+	if report := s.verifyDocLocked(doc); report != nil {
+		seenLine := make(map[int]bool)
+		for _, it := range report.Items {
+			line := it.Line - 1
+			if line < 0 || line >= len(lines) || seenLine[line] || !inRange(line) {
+				continue
+			}
+			var badge string
+			switch it.Status {
+			case ferrouswheel.ProofProved:
+				badge = "✓ proved"
+			case ferrouswheel.ProofBounded:
+				badge = "~ bounded"
+			case ferrouswheel.ProofRuntime:
+				badge = "• runtime"
+			case ferrouswheel.ProofDisproved:
+				badge = "✗ disproved"
+			default:
+				continue
+			}
+			seenLine[line] = true
+			lineStr := strings.TrimSuffix(lines[line], "\r")
+			hints = append(hints, lspInlayHint{
+				Position:    position{Line: line, Character: utf16Len(lineStr)},
+				Label:       badge,
+				Kind:        2,
+				PaddingLeft: true,
+			})
+		}
+	}
+	return s.respond(id, hints)
 }
 
 func (s *lspServer) publishDiagnostics(uri string) {
-	var diags []diagnostic
+	diags := make([]diagnostic, 0)
 	s.mu.Lock()
 	doc, ok := s.docs[uri]
 	if !ok {
@@ -488,7 +852,16 @@ func (s *lspServer) publishDiagnostics(uri string) {
 				Severity: 2,
 			})
 		}
-		if report, verr := ferrouswheel.VerifySource([]byte(text), ferrouswheel.VerifyOptions{}); verr == nil && report != nil {
+		var report *ferrouswheel.ProofReport
+		s.mu.Lock()
+		if doc, ok := s.docs[uri]; ok {
+			if len(doc.src) == 0 && text != "" {
+				doc.src = []byte(text)
+			}
+			report = s.verifyDocLocked(doc)
+		}
+		s.mu.Unlock()
+		if report != nil {
 			for _, it := range report.Items {
 				if it.Status != ferrouswheel.ProofRuntime && it.Status != ferrouswheel.ProofDisproved && it.Status != ferrouswheel.ProofBounded {
 					continue
@@ -546,7 +919,7 @@ func (s *lspServer) hover(id *json.RawMessage, p hoverParams) *jsonrpcMessage {
 	if doc.tree != nil {
 		root = doc.tree.RootNode()
 	}
-	node := nodeAtPosition(root, p.Position)
+	node := nodeAtPositionInSrc(root, doc.src, p.Position)
 	if node != nil && doc.lang != nil {
 		for cur := node; cur != nil; cur = cur.Parent() {
 			switch cur.Type(doc.lang) {
@@ -589,7 +962,7 @@ func (s *lspServer) hover(id *json.RawMessage, p hoverParams) *jsonrpcMessage {
 					}
 				}
 			case "theorem_declaration", "decreases_clause", "loop_invariant_clause", "invariant_statement":
-				if report, verr := ferrouswheel.VerifySource(doc.src, ferrouswheel.VerifyOptions{}); verr == nil && report != nil {
+				if report := s.verifyDocLocked(doc); report != nil {
 					if md := report.FormatHoverForLine(int(cur.StartPoint().Row) + 1); md != "" {
 						return s.respond(id, hoverResult{
 							Contents: markupContent{Kind: "markdown", Value: "### Proof Obligation\n\n" + md},
@@ -607,7 +980,7 @@ func (s *lspServer) hover(id *json.RawMessage, p hoverParams) *jsonrpcMessage {
 				label = nodeTextAt(doc.src, node)
 			}
 			val := fmt.Sprintf("```go\n%s %s\n```", label, typ.String())
-			if report, verr := ferrouswheel.VerifySource(doc.src, ferrouswheel.VerifyOptions{}); verr == nil && report != nil {
+			if report := s.verifyDocLocked(doc); report != nil {
 				if md := report.FormatHoverForLine(p.Position.Line + 1); md != "" {
 					val += "\n\n**Verification:**\n" + md
 				}
@@ -648,11 +1021,11 @@ func (s *lspServer) completion(id *json.RawMessage, uri string, pos position) *j
 	}
 
 	lines := strings.Split(doc.text, "\n")
-	if pos.Line >= len(lines) {
+	if pos.Line < 0 || pos.Character < 0 || pos.Line >= len(lines) {
 		return s.respond(id, []completionItem{})
 	}
-	line := lines[pos.Line]
-	col := pos.Character
+	line := strings.TrimSuffix(lines[pos.Line], "\r")
+	col := utf16ColToByteCol(line, pos.Character)
 
 	var items []completionItem
 
@@ -792,7 +1165,7 @@ func (s *lspServer) documentSymbols(id *json.RawMessage, uri string) *jsonrpcMes
 		return s.respond(id, []interface{}{})
 	}
 
-	var symbols []map[string]interface{}
+	symbols := make([]map[string]interface{}, 0)
 	if doc.env != nil {
 		for _, symbol := range doc.env.FindFileSymbols(doc.path) {
 			symbols = append(symbols, map[string]interface{}{
@@ -823,7 +1196,8 @@ func extractFuncName(line string) string {
 }
 
 func wordAtPosition(line string, col int) string {
-	if col >= len(line) {
+	line = strings.TrimSuffix(line, "\r")
+	if col < 0 || col >= len(line) {
 		return ""
 	}
 	start, end := col, col
@@ -841,14 +1215,39 @@ func wordAtPosition(line string, col int) string {
 
 func wordAt(text string, pos position) string {
 	lines := strings.Split(text, "\n")
-	if pos.Line < 0 || pos.Line >= len(lines) {
+	if pos.Line < 0 || pos.Character < 0 || pos.Line >= len(lines) {
 		return ""
 	}
-	return wordAtPosition(lines[pos.Line], pos.Character)
+	line := strings.TrimSuffix(lines[pos.Line], "\r")
+	return wordAtPosition(line, utf16ColToByteCol(line, pos.Character))
+}
+
+func nodeAtPositionInSrc(root *gotreesitter.Node, src []byte, pos position) *gotreesitter.Node {
+	if root == nil || pos.Line < 0 || pos.Character < 0 {
+		return nil
+	}
+	line := 0
+	lineStart := 0
+	for i := 0; i < len(src) && line < pos.Line; i++ {
+		if src[i] == '\n' {
+			line++
+			lineStart = i + 1
+		}
+	}
+	if line < pos.Line {
+		return nil
+	}
+	lineEnd := lineStart
+	for lineEnd < len(src) && src[lineEnd] != '\n' {
+		lineEnd++
+	}
+	lineStr := strings.TrimSuffix(string(src[lineStart:lineEnd]), "\r")
+	byteCol := utf16ColToByteCol(lineStr, pos.Character)
+	return nodeAtPosition(root, position{Line: pos.Line, Character: byteCol})
 }
 
 func nodeAtPosition(root *gotreesitter.Node, pos position) *gotreesitter.Node {
-	if root == nil {
+	if root == nil || pos.Line < 0 || pos.Character < 0 {
 		return nil
 	}
 	point := gotreesitter.Point{Row: uint32(pos.Line), Column: uint32(pos.Character)}
@@ -967,7 +1366,7 @@ func (s *lspServer) formatting(id *json.RawMessage, uri string) *jsonrpcMessage 
 	}
 	lines := strings.Split(text, "\n")
 	endLine := len(lines) - 1
-	endChar := len(lines[endLine])
+	endChar := utf16Len(strings.TrimSuffix(lines[endLine], "\r"))
 	return s.respond(id, []textEdit{{
 		Range: lspRange{
 			Start: position{Line: 0, Character: 0},
@@ -1023,7 +1422,7 @@ func fwCmdCompletionItems() []completionItem {
 		{"Stream", "func() error — stream stdout and stderr live"},
 		{"Tee", "func() (_fwCmdResult, error) — stream live and capture output"},
 		{"Combined", "func() (string, error) — capture trimmed stdout and stderr"},
-		{"JSON", "func() (map[string]any, error) — decode JSON stdout object"},
+		{"JSON", "func() (map[string]any, error) | func(dst any) error — decode JSON stdout (object or typed dst)"},
 		{"Dig", "func(path ...any) (any, error) — traverse JSON stdout path"},
 		{"DigString", "func(path ...any) (string, error) — extract string at JSON path"},
 		{"DigInt", "func(path ...any) (int, error) — extract integer at JSON path"},
@@ -1149,35 +1548,56 @@ func (s *lspServer) writeMessage(msg *jsonrpcMessage) {
 
 // --- Main loop ---
 
+const maxLSPContentLength = 16 << 20
+
+func readLSPMessage(reader *bufio.Reader) ([]byte, error) {
+	hasLength := false
+	contentLength := 0
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			return nil, err
+		}
+		line = strings.TrimSpace(line)
+		if line == "" {
+			break
+		}
+		if idx := strings.IndexByte(line, ':'); idx > 0 {
+			if strings.EqualFold(strings.TrimSpace(line[:idx]), "Content-Length") {
+				val := strings.TrimSpace(line[idx+1:])
+				n, convErr := strconv.Atoi(val)
+				if convErr != nil || n <= 0 || n > maxLSPContentLength {
+					return nil, fmt.Errorf("invalid Content-Length: %q", val)
+				}
+				contentLength = n
+				hasLength = true
+			}
+		}
+	}
+	if !hasLength {
+		return nil, nil
+	}
+	body := make([]byte, contentLength)
+	if _, err := io.ReadFull(reader, body); err != nil {
+		return nil, err
+	}
+	return body, nil
+}
+
 func runLSP() int {
 	srv := newLSPServer(os.Stdout)
 	reader := bufio.NewReader(os.Stdin)
 
 	for {
-		var contentLength int
-		for {
-			line, err := reader.ReadString('\n')
-			if err != nil {
+		body, err := readLSPMessage(reader)
+		if err != nil {
+			if err == io.EOF {
 				return 0
 			}
-			line = strings.TrimSpace(line)
-			if line == "" {
-				break
-			}
-			if strings.HasPrefix(line, "Content-Length:") {
-				val := strings.TrimSpace(strings.TrimPrefix(line, "Content-Length:"))
-				contentLength, _ = strconv.Atoi(val)
-			}
-		}
-
-		if contentLength == 0 {
-			continue
-		}
-
-		body := make([]byte, contentLength)
-		_, err := io.ReadFull(reader, body)
-		if err != nil {
 			return 1
+		}
+		if body == nil {
+			continue
 		}
 
 		var msg jsonrpcMessage

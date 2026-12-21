@@ -26,14 +26,24 @@ const (
 // PointerType represents *T.
 type PointerType struct{ Elem Type }
 
-func (p *PointerType) String() string { return "*" + p.Elem.String() }
-func (p *PointerType) typeTag()       {}
+func (p *PointerType) String() string {
+	if p == nil || p.Elem == nil {
+		return "*<nil>"
+	}
+	return "*" + p.Elem.String()
+}
+func (p *PointerType) typeTag() {}
 
 // SliceType represents []T.
 type SliceType struct{ Elem Type }
 
-func (s *SliceType) String() string { return "[]" + s.Elem.String() }
-func (s *SliceType) typeTag()       {}
+func (s *SliceType) String() string {
+	if s == nil || s.Elem == nil {
+		return "[]<nil>"
+	}
+	return "[]" + s.Elem.String()
+}
+func (s *SliceType) typeTag() {}
 
 // MapType represents map[K]V.
 type MapType struct {
@@ -41,8 +51,21 @@ type MapType struct {
 	Value Type
 }
 
-func (m *MapType) String() string { return "map[" + m.Key.String() + "]" + m.Value.String() }
-func (m *MapType) typeTag()       {}
+func (m *MapType) String() string {
+	if m == nil {
+		return "map[<nil>]<nil>"
+	}
+	k := "<nil>"
+	if m.Key != nil {
+		k = m.Key.String()
+	}
+	v := "<nil>"
+	if m.Value != nil {
+		v = m.Value.String()
+	}
+	return "map[" + k + "]" + v
+}
+func (m *MapType) typeTag() {}
 
 // ChanType represents chan T, <-chan T, or chan<- T.
 type ChanType struct {
@@ -51,13 +74,20 @@ type ChanType struct {
 }
 
 func (c *ChanType) String() string {
+	if c == nil {
+		return "chan <nil>"
+	}
+	elem := "<nil>"
+	if c.Elem != nil {
+		elem = c.Elem.String()
+	}
 	switch c.Dir {
 	case ChanRecv:
-		return "<-chan " + c.Elem.String()
+		return "<-chan " + elem
 	case ChanSend:
-		return "chan<- " + c.Elem.String()
+		return "chan<- " + elem
 	default:
-		return "chan " + c.Elem.String()
+		return "chan " + elem
 	}
 }
 func (c *ChanType) typeTag() {}
@@ -147,12 +177,19 @@ type GenericType struct {
 }
 
 func (g *GenericType) String() string {
+	if g == nil {
+		return "<nil>[]"
+	}
 	s := g.Name + "["
 	for i, tp := range g.TypeParams {
 		if i > 0 {
 			s += ", "
 		}
-		s += tp.String()
+		if tp == nil {
+			s += "<nil>"
+		} else {
+			s += tp.String()
+		}
 	}
 	return s + "]"
 }

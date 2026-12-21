@@ -1694,8 +1694,8 @@ func f() {
 	if !strings.Contains(goCode, "case msg := <-inbox") {
 		t.Error("expected channel receive case")
 	}
-	if !strings.Contains(goCode, "time.After") {
-		t.Error("expected time.After for timeout")
+	if !strings.Contains(goCode, "time.NewTimer(") || !strings.Contains(goCode, ".Stop()") {
+		t.Error("expected time.NewTimer with Stop() for timeout")
 	}
 }
 

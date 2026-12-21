@@ -317,11 +317,11 @@ func f() {
 	}
 	t.Logf("Go:\n%s", goCode)
 
-	if strings.Count(goCode, "_fwlogDepth++") != 2 {
+	if strings.Count(goCode, "_fwlogDepth.Add(1)") != 2 {
 		t.Error("expected two depth increments for nesting")
 	}
-	if strings.Count(goCode, "_fwlogDepth--") != 2 {
-		t.Error("expected two depth decrements for nesting")
+	if strings.Count(goCode, "_fwlogDepth.Add(-1)") != 4 {
+		t.Errorf("expected two guarded depth decrements (4 Add(-1) sites) for nesting, got %d", strings.Count(goCode, "_fwlogDepth.Add(-1)"))
 	}
 }
 
@@ -572,7 +572,7 @@ func deploy(env string, image string) error {
 	}
 
 	// Verify time block nesting (at least 4 time blocks: deploy, build, push, rollout, health_check)
-	depthIncrements := strings.Count(goCode, "_fwlogDepth++")
+	depthIncrements := strings.Count(goCode, "_fwlogDepth.Add(1)")
 	if depthIncrements < 4 {
 		t.Errorf("expected at least 4 depth increments for nested time blocks, got %d", depthIncrements)
 	}

@@ -97,11 +97,13 @@ func (t *fwTranspiler) tokenizeShellTemplate(inner string, rawMode bool) ([]shel
 	var cur []shellSeg
 	var lit strings.Builder
 	inToken := false
+	hasLitOrQuote := false
 
 	flushLit := func() {
 		if lit.Len() > 0 {
 			cur = append(cur, shellSeg{text: lit.String()})
 			lit.Reset()
+			hasLitOrQuote = true
 		}
 	}
 
@@ -114,16 +116,21 @@ func (t *fwTranspiler) tokenizeShellTemplate(inner string, rawMode bool) ([]shel
 			// Empty quoted argument like "" or ''
 			tokens = append(tokens, shellArgToken{expr: `""`})
 			inToken = false
+			hasLitOrQuote = false
 			return nil
 		}
 		if len(cur) == 1 && cur[0].isExpr {
 			if cur[0].isSpread {
+				if hasLitOrQuote {
+					return fmt.Errorf("spread interpolation {...expr} must be a standalone command argument")
+				}
 				tokens = append(tokens, shellArgToken{isSpread: true, expr: cur[0].text})
 			} else {
 				tokens = append(tokens, shellArgToken{expr: fmt.Sprintf("fmt.Sprint(%s)", cur[0].text)})
 			}
 			cur = nil
 			inToken = false
+			hasLitOrQuote = false
 			return nil
 		}
 		// Check that spread is not mixed with literal text inside one token
@@ -148,6 +155,7 @@ func (t *fwTranspiler) tokenizeShellTemplate(inner string, rawMode bool) ([]shel
 			tokens = append(tokens, shellArgToken{expr: strconv.Quote(combined.String())})
 			cur = nil
 			inToken = false
+			hasLitOrQuote = false
 			return nil
 		}
 		// Mixed literal + interpolations -> single fmt.Sprintf argument
@@ -166,6 +174,7 @@ func (t *fwTranspiler) tokenizeShellTemplate(inner string, rawMode bool) ([]shel
 		})
 		cur = nil
 		inToken = false
+		hasLitOrQuote = false
 		return nil
 	}
 
@@ -265,10 +274,12 @@ func (t *fwTranspiler) tokenizeShellTemplate(inner string, rawMode bool) ([]shel
 		case '\'':
 			inSQ = true
 			inToken = true
+			hasLitOrQuote = true
 			i++
 		case '"':
 			inDQ = true
 			inToken = true
+			hasLitOrQuote = true
 			i++
 		case '{':
 			inToken = true
@@ -545,6 +556,7 @@ func (t *fwTranspiler) emitFlagsBlock(n *gotreesitter.Node) string {
 
 	var b strings.Builder
 	var verboseBoolVar, quietBoolVar string
+	seenNames := make(map[string]bool)
 
 	for _, f := range fields {
 		nameNode := t.childByField(f, "name")
@@ -584,6 +596,10 @@ func (t *fwTranspiler) emitFlagsBlock(n *gotreesitter.Node) string {
 					continue
 				}
 				shortName = strings.TrimLeft(unquoted, "-")
+				if shortName == "" || strings.ContainsAny(shortName, "= \t\r\n") {
+					t.transpileErrors = append(t.transpileErrors, fmt.Errorf("invalid short flag name %q for %s", unquoted, varName))
+					continue
+				}
 			}
 		}
 
@@ -624,19 +640,35 @@ func (t *fwTranspiler) emitFlagsBlock(n *gotreesitter.Node) string {
 			continue
 		}
 
+		if seenNames[cliName] {
+			t.transpileErrors = append(t.transpileErrors, fmt.Errorf("duplicate flag name %q for %s", cliName, varName))
+			continue
+		}
+		seenNames[cliName] = true
+		fieldSeen := map[string]bool{cliName: true}
+
 		defExpr := zeroDef
 		if defNode != nil {
 			prevExp := t.expectedType
 			t.expectedType = goType
 			defExpr = t.emit(defNode)
 			t.expectedType = prevExp
+			if !isStringSlice && !isFlagLiteralDefault(t.nodeType(defNode)) {
+				defVar := t.nextTempName("FlagDef")
+				fmt.Fprintf(&b, "var %s %s = %s\n", defVar, typeText, defExpr)
+				defExpr = defVar
+			}
 		}
 
-		seenNames := map[string]bool{cliName: true}
 		registerAlias := func(alias string) {
-			if alias == "" || seenNames[alias] {
+			if alias == "" || fieldSeen[alias] {
 				return
 			}
+			if seenNames[alias] {
+				t.transpileErrors = append(t.transpileErrors, fmt.Errorf("duplicate flag alias %q for %s", alias, varName))
+				return
+			}
+			fieldSeen[alias] = true
 			seenNames[alias] = true
 			aliasUsage := fmt.Sprintf("%q", "alias for --"+cliName)
 			if isStringSlice {
@@ -654,15 +686,25 @@ func (t *fwTranspiler) emitFlagsBlock(n *gotreesitter.Node) string {
 			fmt.Fprintf(&b, "%s := &_fwStringSliceFlag{dst: &%s}\n", holder, varName)
 			fmt.Fprintf(&b, "flag.Var(%s, %q, %s)\n", holder, cliName, usage)
 			for _, alias := range cliAliases {
-				if alias == "" || seenNames[alias] {
+				if alias == "" || fieldSeen[alias] {
 					continue
 				}
+				if seenNames[alias] {
+					t.transpileErrors = append(t.transpileErrors, fmt.Errorf("duplicate flag alias %q for %s", alias, varName))
+					continue
+				}
+				fieldSeen[alias] = true
 				seenNames[alias] = true
 				fmt.Fprintf(&b, "flag.Var(%s, %q, %q)\n", holder, alias, "alias for --"+cliName)
 			}
-			if shortName != "" && !seenNames[shortName] {
-				seenNames[shortName] = true
-				fmt.Fprintf(&b, "flag.Var(%s, %q, %s)\n", holder, shortName, usage)
+			if shortName != "" && !fieldSeen[shortName] {
+				if seenNames[shortName] {
+					t.transpileErrors = append(t.transpileErrors, fmt.Errorf("duplicate short flag %q for %s", shortName, varName))
+				} else {
+					fieldSeen[shortName] = true
+					seenNames[shortName] = true
+					fmt.Fprintf(&b, "flag.Var(%s, %q, %s)\n", holder, shortName, usage)
+				}
 			}
 		} else {
 			fmt.Fprintf(&b, "var %s %s\n", varName, typeText)
@@ -670,9 +712,14 @@ func (t *fwTranspiler) emitFlagsBlock(n *gotreesitter.Node) string {
 			for _, alias := range cliAliases {
 				registerAlias(alias)
 			}
-			if shortName != "" && !seenNames[shortName] {
-				seenNames[shortName] = true
-				fmt.Fprintf(&b, "%s(&%s, %q, %s, %s)\n", regFn, varName, shortName, defExpr, usage)
+			if shortName != "" && !fieldSeen[shortName] {
+				if seenNames[shortName] {
+					t.transpileErrors = append(t.transpileErrors, fmt.Errorf("duplicate short flag %q for %s", shortName, varName))
+				} else {
+					fieldSeen[shortName] = true
+					seenNames[shortName] = true
+					fmt.Fprintf(&b, "%s(&%s, %q, %s, %s)\n", regFn, varName, shortName, defExpr, usage)
+				}
 			}
 		}
 
@@ -691,6 +738,14 @@ func (t *fwTranspiler) emitFlagsBlock(n *gotreesitter.Node) string {
 		}
 	}
 	return b.String()
+}
+
+func isFlagLiteralDefault(nodeType string) bool {
+	switch nodeType {
+	case "int_literal", "float_literal", "interpreted_string_literal", "raw_string_literal", "true", "false", "duration_literal":
+		return true
+	}
+	return false
 }
 
 // camelToKebab converts camelCase, PascalCase, and snake_case flag names to kebab-case.
@@ -1255,9 +1310,14 @@ func (t *fwTranspiler) emitGuardLet(n *gotreesitter.Node) string {
 	}
 	isMut := t.childByField(n, "mutable") != nil
 
-	elseBody := t.emit(body)
+	var elseBody string
 	if t.nodeType(body) != "block" {
-		elseBody = "{\n\t" + elseBody + "\n}"
+		inner := t.withStatementHoist(func() string {
+			return t.emit(body)
+		})
+		elseBody = "{\n\t" + strings.ReplaceAll(inner, "\n", "\n\t") + "\n}"
+	} else {
+		elseBody = t.emit(body)
 	}
 
 	valExpr := t.emit(value)
@@ -1267,7 +1327,16 @@ func (t *fwTranspiler) emitGuardLet(n *gotreesitter.Node) string {
 		if whereNode == nil {
 			return
 		}
-		fmt.Fprintf(b, "\nif !(%s) %s", t.emit(whereNode), elseBody)
+		t.hoistTryStack = append(t.hoistTryStack, nil)
+		whereExpr := t.emit(whereNode)
+		top := len(t.hoistTryStack) - 1
+		whereHoisted := t.hoistTryStack[top]
+		t.hoistTryStack = t.hoistTryStack[:top]
+		for _, h := range whereHoisted {
+			b.WriteByte('\n')
+			b.WriteString(h)
+		}
+		fmt.Fprintf(b, "\nif !(%s) %s", whereExpr, elseBody)
 	}
 
 	if t.nodeType(pattern) == "if_let_variant" {
@@ -1316,7 +1385,9 @@ func (t *fwTranspiler) emitGuardLet(n *gotreesitter.Node) string {
 
 	if isCommaBool {
 		okVar := t.nextTempName("GuardOk")
-		t.registerLetBinding(varName, okElemType, isMut)
+		if varName != "_" {
+			t.registerLetBinding(varName, okElemType, isMut)
+		}
 		var b strings.Builder
 		fmt.Fprintf(&b, "%s, %s := %s\nif !%s %s", varName, okVar, valExpr, okVar, elseBody)
 		appendWhereCheck(&b)
@@ -1326,19 +1397,27 @@ func (t *fwTranspiler) emitGuardLet(n *gotreesitter.Node) string {
 	// Identifier unwrap of Option[T]
 	if inner, isOpt := isOptionType(valType); isOpt {
 		tmpVar := t.nextTempName("GuardLet")
-		t.registerLetBinding(varName, inner, isMut)
 		var b strings.Builder
-		fmt.Fprintf(&b, "%s := %s\nif !%s.IsSome() %s\n%s := %s.Unwrap()",
-			tmpVar, valExpr, tmpVar, elseBody, varName, tmpVar)
+		fmt.Fprintf(&b, "%s := %s\nif !%s.IsSome() %s",
+			tmpVar, valExpr, tmpVar, elseBody)
+		if varName != "_" {
+			t.registerLetBinding(varName, inner, isMut)
+			fmt.Fprintf(&b, "\n%s := %s.Unwrap()", varName, tmpVar)
+		}
 		appendWhereCheck(&b)
 		return b.String()
 	}
 
-	t.registerLetBinding(varName, valType, isMut)
+	bindVar := varName
+	if varName == "_" {
+		bindVar = t.nextTempName("GuardDiscard")
+	} else {
+		t.registerLetBinding(varName, valType, isMut)
+	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s := %s", varName, valExpr)
+	fmt.Fprintf(&b, "%s := %s", bindVar, valExpr)
 	if whereNode == nil || isNilableType(valType) {
-		fmt.Fprintf(&b, "\nif %s == nil %s", varName, elseBody)
+		fmt.Fprintf(&b, "\nif %s == nil %s", bindVar, elseBody)
 	}
 	appendWhereCheck(&b)
 	return b.String()

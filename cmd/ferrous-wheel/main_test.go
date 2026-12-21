@@ -903,3 +903,138 @@ fmt.Println(dryRun)
 		t.Fatalf("verify help missing flags:\n%s", help)
 	}
 }
+
+func TestVersionOverrideAndEvalFlagsAndLintFixAndInit(t *testing.T) {
+	origVer := version
+	version = "v9.9.9-test"
+	defer func() { version = origVer }()
+	if got := versionLine(); !strings.Contains(got, "v9.9.9-test") {
+		t.Fatalf("expected stamped version in versionLine, got %q", got)
+	}
+
+	// -e shorthand honors --cwd and --policy
+	code, cwd, pol, args, err := evalArgs("-e", []string{"--cwd", "/tmp", "--policy", "p.json", `fmt.Println("ok")`, "a1"})
+	if err != nil || cwd != "/tmp" || pol != "p.json" || code != `fmt.Println("ok")` || len(args) != 1 || args[0] != "a1" {
+		t.Fatalf("unexpected evalArgs(-e): code=%q cwd=%q pol=%q args=%v err=%v", code, cwd, pol, args, err)
+	}
+
+	// lint --fix removes unused mut in place
+	lintDir := t.TempDir()
+	fixFile := writeFWFile(t, lintDir, "fixme.fw", "package main\n\nfunc f() int {\n\tlet mut x = 1\n\treturn x\n}\n")
+	var errBuf bytes.Buffer
+	if rc := runLint([]string{"--fix", fixFile}, &errBuf); rc != 0 {
+		t.Fatalf("lint --fix exited %d: %s", rc, errBuf.String())
+	}
+	gotSrc, readErr := os.ReadFile(fixFile)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if strings.Contains(string(gotSrc), "let mut x = 1") || !strings.Contains(string(gotSrc), "let x = 1") {
+		t.Fatalf("expected lint --fix to remove mut, got:\n%s", gotSrc)
+	}
+
+	// init creates starter files and refuses to overwrite
+	initDir := filepath.Join(t.TempDir(), "starter")
+	var outBuf bytes.Buffer
+	errBuf.Reset()
+	if rc := runInitCLI([]string{initDir}, &outBuf, &errBuf); rc != 0 {
+		t.Fatalf("init exited %d: %s", rc, errBuf.String())
+	}
+	for _, name := range []string{"main.fw", "main_test.fw", "policy.json"} {
+		if _, err := os.Stat(filepath.Join(initDir, name)); err != nil {
+			t.Fatalf("expected %s created: %v", name, err)
+		}
+	}
+	outBuf.Reset()
+	errBuf.Reset()
+	if rc := runInitCLI([]string{initDir}, &outBuf, &errBuf); rc == 0 {
+		t.Fatalf("expected init to refuse overwriting existing files")
+	}
+
+	// materializeEmbeddedRuntimePackages stages ops and hostfs offline
+	stageDir := t.TempDir()
+	extra, err := materializeEmbeddedRuntimePackages(stageDir, `import "m31labs.dev/ferrous-wheel/ops"; import "m31labs.dev/ferrous-wheel/hostfs"`)
+	if err != nil {
+		t.Fatalf("materializeEmbeddedRuntimePackages: %v", err)
+	}
+	if !strings.Contains(extra, "replace m31labs.dev/ferrous-wheel/ops => ./_fwops") ||
+		!strings.Contains(extra, "replace m31labs.dev/ferrous-wheel/hostfs => ./_fwhostfs") {
+		t.Fatalf("unexpected go.mod replacements:\n%s", extra)
+	}
+}
+
+func TestFmtAndLintPreserveModeAndDoubleDash(t *testing.T) {
+	dir := t.TempDir()
+	script := writeFWFile(t, dir, "exec.fw", "package main\n\nfunc f() int {\n\tlet   mut x   =   1\n\treturn x\n}\n")
+	if err := os.Chmod(script, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var errBuf bytes.Buffer
+	if rc := runFmt([]string{"-w", script}, &errBuf); rc != 0 {
+		t.Fatalf("fmt -w exited %d: %s", rc, errBuf.String())
+	}
+	info, err := os.Stat(script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o755 {
+		t.Fatalf("fmt -w clobbered mode: got %o, want 0755", info.Mode().Perm())
+	}
+
+	errBuf.Reset()
+	if rc := runLint([]string{"--fix", "--", script}, &errBuf); rc != 0 {
+		t.Fatalf("lint --fix -- file exited %d: %s", rc, errBuf.String())
+	}
+	info, err = os.Stat(script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o755 {
+		t.Fatalf("lint --fix clobbered mode: got %o, want 0755", info.Mode().Perm())
+	}
+	got, err := os.ReadFile(script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(got), "let mut x") {
+		t.Fatalf("expected lint --fix -- to fix unused mut, got:\n%s", got)
+	}
+}
+
+func TestCacheKeyHardening(t *testing.T) {
+	if _, ok := extractGoImports([]byte("package bad syntax {{{")); ok {
+		t.Fatal("expected extractGoImports to return ok=false on parse failure")
+	}
+	if _, ok := extractGoImports([]byte("package p\n//go:embed data.txt\nvar data string\n")); ok {
+		t.Fatal("expected extractGoImports to return ok=false on //go:embed")
+	}
+	imps, ok := extractGoImports([]byte("package p\nimport \"fmt\"\n"))
+	if !ok || len(imps) != 1 || imps[0] != "fmt" {
+		t.Fatalf("extractGoImports valid = (%v, %v), want ([fmt], true)", imps, ok)
+	}
+
+	t.Setenv("FW_NO_CACHE", "")
+	t.Setenv("FW_CACHE_DIR", t.TempDir())
+	if got := singleFileCachePath("package main\n//go:embed secret.txt\nvar s string\nfunc main(){}\n", ""); got != "" {
+		t.Fatalf("expected empty cache path for //go:embed, got %q", got)
+	}
+
+	baseCode := "package main\nfunc main(){}\n"
+	t.Setenv("GOWORK", "off")
+	t.Setenv("GOEXPERIMENT", "")
+	p1 := singleFileCachePath(baseCode, "")
+	if p1 == "" {
+		t.Fatal("expected non-empty cache path")
+	}
+	t.Setenv("GOWORK", "auto")
+	p2 := singleFileCachePath(baseCode, "")
+	if p1 == p2 {
+		t.Fatal("expected cache key to change when GOWORK changes")
+	}
+	t.Setenv("GOEXPERIMENT", "rangefunc")
+	p3 := singleFileCachePath(baseCode, "")
+	if p2 == p3 {
+		t.Fatal("expected cache key to change when GOEXPERIMENT changes")
+	}
+}

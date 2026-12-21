@@ -118,15 +118,18 @@ func parseSelenaSource(src string) (*selenaUnit, error) {
 					return nil, fmt.Errorf("material %s extends unknown material %q", mat.name, mat.extends)
 				}
 				var merged []selenaParam
-				seen := make(map[string]bool)
+				idxByName := make(map[string]int)
 				for _, bp := range base.params {
+					idxByName[bp.name] = len(merged)
 					merged = append(merged, bp)
-					seen[bp.name] = true
 				}
 				for _, cp := range mat.params {
-					if !seen[cp.name] {
+					if idx, exists := idxByName[cp.name]; exists {
+						// Child param declaration overrides parent default/metadata.
+						merged[idx] = cp
+					} else {
+						idxByName[cp.name] = len(merged)
 						merged = append(merged, cp)
-						seen[cp.name] = true
 					}
 				}
 				mat.params = merged
@@ -281,6 +284,24 @@ func (p *selenaParser) readBracedBlock() (string, error) {
 	depth := 1
 	p.pos++
 	for !p.eof() && depth > 0 {
+		if strings.HasPrefix(p.s[p.pos:], "//") {
+			nl := strings.IndexByte(p.s[p.pos:], '\n')
+			if nl < 0 {
+				p.pos = len(p.s)
+			} else {
+				p.pos += nl + 1
+			}
+			continue
+		}
+		if strings.HasPrefix(p.s[p.pos:], "/*") {
+			end := strings.Index(p.s[p.pos+2:], "*/")
+			if end < 0 {
+				p.pos = len(p.s)
+			} else {
+				p.pos += 2 + end + 2
+			}
+			continue
+		}
 		switch p.s[p.pos] {
 		case '{':
 			depth++
@@ -528,6 +549,50 @@ func selenaTypeToMetal(typ string) string {
 	}
 }
 
+func selenaTypeToMetalUniform(typ string) string {
+	switch strings.ToLower(strings.TrimSpace(typ)) {
+	case "bool":
+		return "uint"
+	case "vec3", "float3", "f32x3", "vec3<f32>":
+		return "packed_float3"
+	default:
+		return selenaTypeToMetal(typ)
+	}
+}
+
+func formatSelenaFnParams(params, target string) string {
+	trimmed := strings.TrimSpace(params)
+	if trimmed == "" {
+		return ""
+	}
+	parts := strings.Split(trimmed, ",")
+	out := make([]string, 0, len(parts))
+	for _, pt := range parts {
+		pt = strings.TrimSpace(pt)
+		if pt == "" {
+			continue
+		}
+		colon := strings.IndexByte(pt, ':')
+		if colon < 0 {
+			out = append(out, pt)
+			continue
+		}
+		name := strings.TrimSpace(pt[:colon])
+		typ := strings.TrimSpace(pt[colon+1:])
+		switch target {
+		case "wgsl":
+			out = append(out, name+" : "+selenaTypeToWGSL(typ))
+		case "glsl":
+			out = append(out, selenaTypeToGLSL(typ)+" "+name)
+		case "metal":
+			out = append(out, selenaTypeToMetal(typ)+" "+name)
+		default:
+			out = append(out, pt)
+		}
+	}
+	return strings.Join(out, ", ")
+}
+
 func translateSelenaBody(body string, params []selenaParam, prefix string, toWGSL, toMetal bool) string {
 	lines := strings.Split(body, "\n")
 	var out []string
@@ -599,7 +664,7 @@ func emitSelenaWGSL(m selenaMaterial) string {
 		if fn.returnType != "" {
 			ret = " -> " + selenaTypeToWGSL(fn.returnType)
 		}
-		fmt.Fprintf(&b, "fn %s(%s)%s {\n%s\n}\n\n", fn.name, fn.params, ret, translateSelenaBody(fn.body, m.params, "u.", true, false))
+		fmt.Fprintf(&b, "fn %s(%s)%s {\n%s\n}\n\n", fn.name, formatSelenaFnParams(fn.params, "wgsl"), ret, translateSelenaBody(fn.body, m.params, "u.", true, false))
 	}
 	if m.vertexBody != "" {
 		fmt.Fprintf(&b, "@vertex\nfn vs_main(@builtin(vertex_index) idx : u32) -> @builtin(position) vec4<f32> {\n%s\n}\n\n",
@@ -643,13 +708,24 @@ func emitSelenaGLSL(m selenaMaterial, gles bool) string {
 		if ret == "" {
 			ret = "void"
 		}
-		fmt.Fprintf(&b, "%s %s(%s) {\n%s\n}\n\n", ret, fn.name, fn.params, translateSelenaBody(fn.body, m.params, "u_", false, false))
+		fmt.Fprintf(&b, "%s %s(%s) {\n%s\n}\n\n", ret, fn.name, formatSelenaFnParams(fn.params, "glsl"), translateSelenaBody(fn.body, m.params, "u_", false, false))
 	}
 	body := "\tfragColor = vec4(1.0);\n"
 	if m.surfaceBody != "" {
 		tr := translateSelenaBody(m.surfaceBody, m.params, "u_", false, false)
-		tr = strings.Replace(tr, "return ", "fragColor = ", 1)
-		body = tr
+		trLines := strings.Split(tr, "\n")
+		for i, line := range trLines {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, "return ") {
+				indent := line[:strings.Index(line, trimmed)]
+				expr := strings.TrimSpace(strings.TrimPrefix(trimmed, "return "))
+				if !strings.HasSuffix(expr, ";") {
+					expr += ";"
+				}
+				trLines[i] = indent + "fragColor = " + expr + " return;"
+			}
+		}
+		body = strings.Join(trLines, "\n")
 	}
 	fmt.Fprintf(&b, "void main() {\n%s\n}\n", body)
 	return b.String()
@@ -666,10 +742,52 @@ func emitSelenaMetal(m selenaMaterial) string {
 	}
 	if len(uniforms) > 0 {
 		fmt.Fprintf(&b, "struct %sUniforms {\n", m.name)
+		cursor := 0
+		padIdx := 0
 		for _, p := range uniforms {
-			fmt.Fprintf(&b, "\t%s %s;\n", selenaTypeToMetal(p.typ), p.name)
+			if p.offset > cursor {
+				gap := p.offset - cursor
+				for gap >= 4 {
+					fmt.Fprintf(&b, "\tfloat _pad%d;\n", padIdx)
+					padIdx++
+					gap -= 4
+					cursor += 4
+				}
+				for gap > 0 {
+					fmt.Fprintf(&b, "\tuint8_t _padb%d;\n", padIdx)
+					padIdx++
+					gap--
+					cursor++
+				}
+			}
+			fmt.Fprintf(&b, "\t%s %s;\n", selenaTypeToMetalUniform(p.typ), p.name)
+			cursor += p.size
+		}
+		if m.uniformSize > cursor {
+			gap := m.uniformSize - cursor
+			for gap >= 4 {
+				fmt.Fprintf(&b, "\tfloat _pad%d;\n", padIdx)
+				padIdx++
+				gap -= 4
+				cursor += 4
+			}
 		}
 		b.WriteString("};\n\n")
+	}
+	for _, fn := range m.funcs {
+		ret := selenaTypeToMetal(fn.returnType)
+		if ret == "" {
+			ret = "void"
+		}
+		fmt.Fprintf(&b, "%s %s(%s) {\n%s\n}\n\n", ret, fn.name, formatSelenaFnParams(fn.params, "metal"), translateSelenaBody(fn.body, m.params, "u.", false, true))
+	}
+	if m.vertexBody != "" {
+		vBody := translateSelenaBody(m.vertexBody, m.params, "u.", false, true)
+		if len(uniforms) > 0 {
+			fmt.Fprintf(&b, "vertex float4 vs_main(uint idx [[vertex_id]], constant %sUniforms& u [[buffer(0)]]) {\n%s\n}\n\n", m.name, vBody)
+		} else {
+			fmt.Fprintf(&b, "vertex float4 vs_main(uint idx [[vertex_id]]) {\n%s\n}\n\n", vBody)
+		}
 	}
 	body := "\treturn float4(1.0, 1.0, 1.0, 1.0);"
 	if m.surfaceBody != "" {
@@ -791,7 +909,7 @@ func applySelenaSuperSurface(child *selenaMaterial, base selenaMaterial) {
 	helperName := "_super_" + base.name + "_surface"
 	argDecl := ""
 	if base.surfaceArg != "" {
-		argDecl = base.surfaceArg + " : vec3<f32>"
+		argDecl = base.surfaceArg + " : vec3"
 	}
 	child.funcs = append(child.funcs, selenaFn{
 		name:       helperName,

@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -295,5 +297,115 @@ func TestContextComponentStreaming(t *testing.T) {
 	}
 	if rec.Body.String() != "<h1>Hello</h1>" {
 		t.Fatalf("body = %q, want <h1>Hello</h1>", rec.Body.String())
+	}
+}
+
+func TestWebHardening(t *testing.T) {
+	app := New(WithoutLogging(), WithCORS("https://good.example"))
+	app.MaxBodyBytes = 32
+
+	app.Post("/bind", func(c *Context) error {
+		var dst map[string]any
+		if err := c.Bind(&dst); err != nil {
+			return err
+		}
+		return c.JSON(dst)
+	})
+	app.Post("/form", func(c *Context) error {
+		return c.Text(c.FormValue("k"))
+	})
+	app.Get("/badjson", func(c *Context) error {
+		return c.JSON(make(chan int))
+	})
+	app.Get("/abort", func(c *Context) error {
+		panic(http.ErrAbortHandler)
+	})
+	app.Get("/sse-crlf", func(c *Context) error {
+		return c.SSE(func(send func(event string, data any) error) error {
+			return send("msg", "a\r\nb\rc\nd")
+		})
+	})
+
+	// 1. Bind oversized -> 413
+	req := httptest.NewRequest(http.MethodPost, "/bind", strings.NewReader(`{"x":"`+strings.Repeat("a", 64)+`"}`))
+	rec := httptest.NewRecorder()
+	app.ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized bind status = %d, want 413", rec.Code)
+	}
+
+	// 2. Bind trailing JSON tokens -> 400
+	req = httptest.NewRequest(http.MethodPost, "/bind", strings.NewReader(`{"a":1}{"b":2}`))
+	rec = httptest.NewRecorder()
+	app.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("trailing json bind status = %d, want 400", rec.Code)
+	}
+
+	// 3. JSON marshal error returns 500 instead of swallowing after 200 header
+	req = httptest.NewRequest(http.MethodGet, "/badjson", nil)
+	rec = httptest.NewRecorder()
+	app.ServeHTTP(rec, req)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("badjson status = %d, want 500", rec.Code)
+	}
+
+	// 4. Vary: Origin set even when Origin is not allowed
+	req = httptest.NewRequest(http.MethodGet, "/badjson", nil)
+	req.Header.Set("Origin", "https://evil.example")
+	rec = httptest.NewRecorder()
+	app.ServeHTTP(rec, req)
+	if !strings.Contains(strings.Join(rec.Header().Values("Vary"), ","), "Origin") {
+		t.Fatalf("expected Vary: Origin for non-wildcard CORS, got %v", rec.Header())
+	}
+	if rec.Header().Get("Access-Control-Allow-Origin") != "" {
+		t.Fatalf("unexpected ACAO for disallowed origin: %q", rec.Header().Get("Access-Control-Allow-Origin"))
+	}
+
+	// 5. Recovery middleware re-panics http.ErrAbortHandler
+	func() {
+		defer func() {
+			if r := recover(); r != http.ErrAbortHandler {
+				t.Fatalf("expected http.ErrAbortHandler panic, got %v", r)
+			}
+		}()
+		req = httptest.NewRequest(http.MethodGet, "/abort", nil)
+		rec = httptest.NewRecorder()
+		app.ServeHTTP(rec, req)
+	}()
+
+	// 6. SSE normalizes CRLF and CR
+	req = httptest.NewRequest(http.MethodGet, "/sse-crlf", nil)
+	rec = httptest.NewRecorder()
+	app.ServeHTTP(rec, req)
+	wantSSE := "event: msg\ndata: a\ndata: b\ndata: c\ndata: d\n\n"
+	if rec.Body.String() != wantSSE {
+		t.Fatalf("sse-crlf body = %q, want %q", rec.Body.String(), wantSSE)
+	}
+
+	// 7. Static uses os.OpenRoot and blocks symlink escaping dir
+	rootDir := t.TempDir()
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("top-secret"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rootDir, "ok.txt"), []byte("public"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Symlink(outsideFile, filepath.Join(rootDir, "escape.txt"))
+	app.Static("/static", rootDir)
+
+	req = httptest.NewRequest(http.MethodGet, "/static/ok.txt", nil)
+	rec = httptest.NewRecorder()
+	app.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Body.String() != "public" {
+		t.Fatalf("static ok.txt = (%d, %q)", rec.Code, rec.Body.String())
+	}
+	req = httptest.NewRequest(http.MethodGet, "/static/escape.txt", nil)
+	rec = httptest.NewRecorder()
+	app.ServeHTTP(rec, req)
+	if rec.Code == http.StatusOK || strings.Contains(rec.Body.String(), "top-secret") {
+		t.Fatalf("static escape symlink leaked: (%d, %q)", rec.Code, rec.Body.String())
 	}
 }

@@ -3,6 +3,8 @@ package ferrouswheel
 import (
 	"context"
 	"fmt"
+	"math"
+	"math/big"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -53,10 +55,11 @@ func (r *ProofReport) CanEraseRequires(fnName string) bool {
 }
 
 type VerifyOptions struct {
-	Strict        bool
-	ProverCmd     string
-	OverflowMode  string
-	OverflowCheck bool
+	Strict                 bool
+	ProverCmd              string
+	OverflowMode           string
+	OverflowCheck          bool
+	DisableRequiresErasure bool
 }
 
 func (r *ProofReport) HasFailures() bool {
@@ -392,6 +395,7 @@ func verifyParsedSource(root *gotreesitter.Node, lang *gotreesitter.Language, sr
 	collect(root, "")
 
 	// 1. Verify all theorem declarations
+	var theorems []theoremSpec
 	var verifyTheorems func(n *gotreesitter.Node)
 	verifyTheorems = func(n *gotreesitter.Node) {
 		if n == nil {
@@ -399,6 +403,7 @@ func verifyParsedSource(root *gotreesitter.Node, lang *gotreesitter.Language, sr
 		}
 		if n.Type(lang) == "theorem_declaration" {
 			th := parseTheoremSpec(n, lang, src)
+			theorems = append(theorems, th)
 			report.Items = append(report.Items, verifyTheorem(th, pureFuncs, lang, src, opts))
 		}
 		for i := 0; i < int(n.NamedChildCount()); i++ {
@@ -458,6 +463,7 @@ func verifyParsedSource(root *gotreesitter.Node, lang *gotreesitter.Language, sr
 	}
 
 	// 2b. Verify SSA IR loop invariants & recursive termination (`decreases`)
+	mutuallyRecursive := detectMutualRecursion(pureFuncs, lang, src)
 	for _, sp := range append(append([]*fnContractSpec(nil), sortedFns...), irExtra...) {
 		hasDec := sp.node != nil && nodeTreeContainsType(sp.node.ChildByFieldName("contract", lang), lang, "decreases_clause")
 		hasInv := sp.body != nil && (nodeTreeContainsType(sp.body, lang, "loop_invariant_clause") || nodeTreeContainsType(sp.body, lang, "invariant_statement"))
@@ -465,17 +471,41 @@ func verifyParsedSource(root *gotreesitter.Node, lang *gotreesitter.Language, sr
 			continue
 		}
 		if irFn, err := LowerFnToIR(sp, lang, src); err == nil {
-			report.Items = append(report.Items, VerifyIRFunction(irFn, sp, lang, src)...)
+			irItems := VerifyIRFunction(irFn, sp, lang, src)
+			if hasDec && mutuallyRecursive[sp.name] {
+				replaced := false
+				for i := range irItems {
+					if irItems[i].Kind == "termination" {
+						irItems[i].Status = ProofRuntime
+						irItems[i].Detail = "function participates in mutual recursion cycle; termination cannot be statically proved"
+						replaced = true
+					}
+				}
+				if !replaced && irFn.Decreases != nil {
+					irItems = append(irItems, ProofItem{
+						Kind:   "termination",
+						Name:   sp.name,
+						Line:   irFn.DecreasesLine,
+						Col:    irFn.DecreasesCol,
+						Goal:   irText(irFn.Decreases, src),
+						Status: ProofRuntime,
+						Tactic: "decreases",
+						Detail: "function participates in mutual recursion cycle; termination cannot be statically proved",
+					})
+				}
+			}
+			report.Items = append(report.Items, irItems...)
 		}
 	}
 
-	// 2c. Machine-integer overflow checking across contract functions
-	for _, sp := range sortedFns {
-		obs := CheckFnOverflow(sp, lang, src)
+	// 2c. Machine-integer overflow checking across contract functions and theorems
+	overflowRiskByFn := make(map[string]bool)
+	recordOverflow := func(owner string, obs []OverflowObligation) {
 		for _, ob := range obs {
 			if ob.ProvenNoOverflow {
 				continue
 			}
+			overflowRiskByFn[owner] = true
 			report.OverflowRisks = append(report.OverflowRisks, ob)
 			if mode == OverflowBV64 || mode == OverflowChecked || opts.OverflowCheck {
 				st := ProofBounded
@@ -490,7 +520,7 @@ func verifyParsedSource(root *gotreesitter.Node, lang *gotreesitter.Language, sr
 				}
 				report.Items = append(report.Items, ProofItem{
 					Kind:           "overflow",
-					Name:           sp.name,
+					Name:           owner,
 					Line:           ob.Line,
 					Col:            ob.Col,
 					Goal:           ob.Expr,
@@ -502,9 +532,34 @@ func verifyParsedSource(root *gotreesitter.Node, lang *gotreesitter.Language, sr
 			}
 		}
 	}
+	for _, sp := range sortedFns {
+		recordOverflow(sp.name, CheckFnOverflow(sp, lang, src))
+	}
+	for _, th := range theorems {
+		thDom := newBoundsDomain()
+		for _, req := range th.requires {
+			thDom.assumeExpr(req, lang, src, true)
+		}
+		recordOverflow(th.name, CheckExprOverflow(th.goal, th.params, thDom, lang, src))
+	}
+
+	// Do not erase `ensures` checks when overflow obligations remain unproven under bv64/checked modes.
+	if mode == OverflowBV64 || mode == OverflowChecked {
+		for i := range report.Items {
+			it := &report.Items[i]
+			if it.Kind == "ensures" && it.Status == ProofProved && overflowRiskByFn[it.Name] {
+				it.Status = ProofRuntime
+				it.Tactic = string(mode)
+				it.Detail = "ensures runtime check retained because overflow obligations remain unproven under " + string(mode)
+			}
+		}
+	}
 
 	// 3. Verify call sites against `requires` contracts & struct composite literals against `where`/`invariant`
 	verifyCallAndStructSites(root, lang, src, fnContracts, structs, report)
+	if opts.DisableRequiresErasure {
+		report.ErasedRequires = nil
+	}
 
 	// 4. Inter-procedural locked deadlock-freedom analysis
 	if dlItems := verifyLockOrdering(root, lang, src); len(dlItems) > 0 {
@@ -625,7 +680,6 @@ func verifyTheorem(th theoremSpec, pureFuncs map[string]*fnContractSpec, lang *g
 		Name: th.name,
 		Line: int(pt.Row) + 1,
 		Col:  int(pt.Column) + 1,
-		Goal: string(src[th.goal.StartByte():th.goal.EndByte()]),
 	}
 	if th.goal == nil {
 		item.Status = ProofDisproved
@@ -633,6 +687,7 @@ func verifyTheorem(th theoremSpec, pureFuncs map[string]*fnContractSpec, lang *g
 		item.Detail = "missing goal expression"
 		return item
 	}
+	item.Goal = string(src[th.goal.StartByte():th.goal.EndByte()])
 
 	switch th.tactic {
 	case "truth_table":
@@ -916,7 +971,42 @@ func polyMulMono(a, b string) string {
 	return strings.Join(parts, "*")
 }
 
-func polyAdd(a, b intPoly, sign int64) intPoly {
+func checkedNeg64(a int64) (int64, bool) {
+	if a == math.MinInt64 {
+		return 0, false
+	}
+	return -a, true
+}
+
+func checkedAdd64(a, b int64) (int64, bool) {
+	if (b > 0 && a > math.MaxInt64-b) || (b < 0 && a < math.MinInt64-b) {
+		return 0, false
+	}
+	return a + b, true
+}
+
+func checkedSub64(a, b int64) (int64, bool) {
+	if (b > 0 && a < math.MinInt64+b) || (b < 0 && a > math.MaxInt64+b) {
+		return 0, false
+	}
+	return a - b, true
+}
+
+func checkedMul64(a, b int64) (int64, bool) {
+	if a == 0 || b == 0 {
+		return 0, true
+	}
+	if a == -1 && b == math.MinInt64 || b == -1 && a == math.MinInt64 {
+		return 0, false
+	}
+	r := a * b
+	if r/b != a {
+		return 0, false
+	}
+	return r, true
+}
+
+func polyAdd(a, b intPoly, sign int64) (intPoly, bool) {
 	out := make(map[string]int64, len(a.terms)+len(b.terms))
 	for k, v := range a.terms {
 		if v != 0 {
@@ -924,22 +1014,36 @@ func polyAdd(a, b intPoly, sign int64) intPoly {
 		}
 	}
 	for k, v := range b.terms {
-		nv := out[k] + sign*v
+		sv, ok := checkedMul64(sign, v)
+		if !ok {
+			return intPoly{}, false
+		}
+		nv, ok := checkedAdd64(out[k], sv)
+		if !ok {
+			return intPoly{}, false
+		}
 		if nv == 0 {
 			delete(out, k)
 		} else {
 			out[k] = nv
 		}
 	}
-	return intPoly{terms: out}
+	return intPoly{terms: out}, true
 }
 
-func polyMul(a, b intPoly) intPoly {
+func polyMul(a, b intPoly) (intPoly, bool) {
 	out := make(map[string]int64)
 	for ka, va := range a.terms {
 		for kb, vb := range b.terms {
 			k := polyMulMono(ka, kb)
-			nv := out[k] + va*vb
+			prod, ok := checkedMul64(va, vb)
+			if !ok {
+				return intPoly{}, false
+			}
+			nv, ok := checkedAdd64(out[k], prod)
+			if !ok {
+				return intPoly{}, false
+			}
 			if nv == 0 {
 				delete(out, k)
 			} else {
@@ -947,7 +1051,7 @@ func polyMul(a, b intPoly) intPoly {
 			}
 		}
 	}
-	return intPoly{terms: out}
+	return intPoly{terms: out}, true
 }
 
 func (p intPoly) isZero() bool { return len(p.terms) == 0 }
@@ -1013,8 +1117,13 @@ func (p intPoly) isNonNegOverZ() (string, bool) {
 			a := p.terms[vName+"^2"]
 			b := p.terms[vName]
 			c := p.terms[""]
-			if a > 0 && b*b-4*a*c <= 0 {
-				return fmt.Sprintf("univariate quadratic %d*%s^2 + %d*%s + %d has discriminant <= 0", a, vName, b, vName, c), true
+			if a > 0 {
+				ba := big.NewInt(b)
+				bb := new(big.Int).Mul(ba, ba)
+				fourAC := new(big.Int).Mul(big.NewInt(4), new(big.Int).Mul(big.NewInt(a), big.NewInt(c)))
+				if bb.Cmp(fourAC) <= 0 {
+					return fmt.Sprintf("univariate quadratic %d*%s^2 + %d*%s + %d has discriminant <= 0", a, vName, b, vName, c), true
+				}
 			}
 		}
 	}
@@ -1053,7 +1162,7 @@ func evalIntPoly(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte) 
 		case "+":
 			return inner, true
 		case "-":
-			return polyAdd(intPoly{}, inner, -1), true
+			return polyAdd(intPoly{}, inner, -1)
 		}
 	case "binary_expression":
 		op := n.ChildByFieldName("operator", lang)
@@ -1067,11 +1176,11 @@ func evalIntPoly(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte) 
 		}
 		switch string(src[op.StartByte():op.EndByte()]) {
 		case "+":
-			return polyAdd(l, r, 1), true
+			return polyAdd(l, r, 1)
 		case "-":
-			return polyAdd(l, r, -1), true
+			return polyAdd(l, r, -1)
 		case "*":
-			return polyMul(l, r), true
+			return polyMul(l, r)
 		}
 	}
 	return intPoly{}, false
@@ -1112,7 +1221,10 @@ func proveAlgebra(assumes []*gotreesitter.Node, goal *gotreesitter.Node, lang *g
 	}
 	switch op {
 	case "==":
-		diff := polyAdd(lp, rp, -1)
+		diff, ok := polyAdd(lp, rp, -1)
+		if !ok {
+			return out, false
+		}
 		if diff.isZero() {
 			out.status = ProofProved
 			out.detail = "polynomial identity holds identically over Z"
@@ -1125,7 +1237,10 @@ func proveAlgebra(assumes []*gotreesitter.Node, goal *gotreesitter.Node, lang *g
 			return out, true
 		}
 	case "!=":
-		diff := polyAdd(lp, rp, -1)
+		diff, ok := polyAdd(lp, rp, -1)
+		if !ok {
+			return out, false
+		}
 		if c, isC := diff.constOnly(); isC && c != 0 {
 			out.status = ProofProved
 			out.detail = "polynomials always differ by non-zero constant"
@@ -1139,28 +1254,42 @@ func proveAlgebra(assumes []*gotreesitter.Node, goal *gotreesitter.Node, lang *g
 		}
 	case ">=", ">", "<=", "<":
 		var norm intPoly
+		var ok bool
 		switch op {
 		case ">=":
-			norm = polyAdd(lp, rp, -1)
+			norm, ok = polyAdd(lp, rp, -1)
 		case ">":
-			norm = polyAdd(polyAdd(lp, rp, -1), newConstPoly(1), -1)
+			var d intPoly
+			if d, ok = polyAdd(lp, rp, -1); ok {
+				norm, ok = polyAdd(d, newConstPoly(1), -1)
+			}
 		case "<=":
-			norm = polyAdd(rp, lp, -1)
+			norm, ok = polyAdd(rp, lp, -1)
 		case "<":
-			norm = polyAdd(polyAdd(rp, lp, -1), newConstPoly(1), -1)
+			var d intPoly
+			if d, ok = polyAdd(rp, lp, -1); ok {
+				norm, ok = polyAdd(d, newConstPoly(1), -1)
+			}
+		}
+		if !ok {
+			return out, false
 		}
 		if reason, proved := norm.isNonNegOverZ(); proved {
 			out.status = ProofProved
 			out.detail = reason
 			return out, true
 		}
-		// Check negation for universal falsehood (e.g. x*x < 0 -> -x^2 - 1 >= 0? Actually check (-1)*norm - 1 >= 0)
-		negNorm := polyAdd(polyAdd(intPoly{}, norm, -1), newConstPoly(1), -1)
-		if _, alwaysFalse := negNorm.isNonNegOverZ(); alwaysFalse {
-			out.status = ProofDisproved
-			out.detail = "inequality is universally false over Z"
-			out.counterexample = "all integers"
-			return out, true
+		// Check negation for universal falsehood (e.g. x*x < 0 -> -x^2 - 1 >= 0)
+		neg, ok1 := polyAdd(intPoly{}, norm, -1)
+		if ok1 {
+			if negNorm, ok2 := polyAdd(neg, newConstPoly(1), -1); ok2 {
+				if _, alwaysFalse := negNorm.isNonNegOverZ(); alwaysFalse {
+					out.status = ProofDisproved
+					out.detail = "inequality is universally false over Z"
+					out.counterexample = "all integers"
+					return out, true
+				}
+			}
 		}
 	}
 	return out, false
@@ -1241,6 +1370,39 @@ func (d *boundsDomain) addDiff(u, v string, w int64) {
 	}
 }
 
+// forgetVar drops all difference edges, constant inequalities, and variable
+// disequalities touching name (and any selector subfields name.*) so stale bounds cannot survive mutation.
+func (d *boundsDomain) forgetVar(name string) {
+	if d == nil || name == "" {
+		return
+	}
+	prefix := name + "."
+	toDrop := make(map[int]bool)
+	for n, id := range d.nodes {
+		if n == name || strings.HasPrefix(n, prefix) {
+			toDrop[id] = true
+		}
+	}
+	if len(toDrop) > 0 {
+		for k := range d.edges {
+			if toDrop[k[0]] || toDrop[k[1]] {
+				delete(d.edges, k)
+			}
+		}
+	}
+	for n := range d.neqs {
+		if n == name || strings.HasPrefix(n, prefix) {
+			delete(d.neqs, n)
+		}
+	}
+	for k := range d.neqVar {
+		if k[0] == name || k[1] == name || strings.HasPrefix(k[0], prefix) || strings.HasPrefix(k[1], prefix) {
+			delete(d.neqVar, k)
+		}
+	}
+	d.closed = false
+}
+
 func (d *boundsDomain) addNeqConst(v string, c int64) {
 	if d.neqs[v] == nil {
 		d.neqs[v] = make(map[int64]bool)
@@ -1283,7 +1445,11 @@ func (d *boundsDomain) ensureClosed() {
 				if dist[k][j] >= boundsInf/2 {
 					continue
 				}
-				if nd := dist[i][k] + dist[k][j]; nd < dist[i][j] {
+				nd, ok := checkedAdd64(dist[i][k], dist[k][j])
+				if !ok || nd >= boundsInf/2 {
+					continue
+				}
+				if nd < dist[i][j] {
 					dist[i][j] = nd
 				}
 			}
@@ -1346,8 +1512,10 @@ func (d *boundsDomain) interval(n *gotreesitter.Node, lang *gotreesitter.Languag
 		var minV, maxV int64
 		var hasMin, hasMax bool
 		if u, ok := d.upperDiff(boundsZeroNode, name); ok {
-			minV = -u
-			hasMin = true
+			if neg, okN := checkedNeg64(u); okN {
+				minV = neg
+				hasMin = true
+			}
 		}
 		if u, ok := d.upperDiff(name, boundsZeroNode); ok {
 			maxV = u
@@ -1358,7 +1526,15 @@ func (d *boundsDomain) interval(n *gotreesitter.Node, lang *gotreesitter.Languag
 		op := n.ChildByFieldName("operator", lang)
 		if op != nil && string(src[op.StartByte():op.EndByte()]) == "-" {
 			mn, hasMn, mx, hasMx := d.interval(n.ChildByFieldName("operand", lang), lang, src)
-			return -mx, hasMx, -mn, hasMn
+			var outMin, outMax int64
+			var okMin, okMax bool
+			if hasMx {
+				outMin, okMin = checkedNeg64(mx)
+			}
+			if hasMn {
+				outMax, okMax = checkedNeg64(mn)
+			}
+			return outMin, okMin, outMax, okMax
 		}
 	case "call_expression":
 		fn := n.ChildByFieldName("function", lang)
@@ -1375,31 +1551,53 @@ func (d *boundsDomain) interval(n *gotreesitter.Node, lang *gotreesitter.Languag
 		rmin, hasRmin, rmax, hasRmax := d.interval(n.ChildByFieldName("right", lang), lang, src)
 		switch op {
 		case "+":
-			return lmin + rmin, hasLmin && hasRmin, lmax + rmax, hasLmax && hasRmax
+			var lo, hi int64
+			var okLo, okHi bool
+			if hasLmin && hasRmin {
+				lo, okLo = checkedAdd64(lmin, rmin)
+			}
+			if hasLmax && hasRmax {
+				hi, okHi = checkedAdd64(lmax, rmax)
+			}
+			return lo, okLo, hi, okHi
 		case "-":
-			return lmin - rmax, hasLmin && hasRmax, lmax - rmin, hasLmax && hasRmin
+			var lo, hi int64
+			var okLo, okHi bool
+			if hasLmin && hasRmax {
+				lo, okLo = checkedSub64(lmin, rmax)
+			}
+			if hasLmax && hasRmin {
+				hi, okHi = checkedSub64(lmax, rmin)
+			}
+			return lo, okLo, hi, okHi
 		case "*":
 			if hasLmin && hasRmin && lmin >= 0 && rmin >= 0 {
+				lo, okLo := checkedMul64(lmin, rmin)
 				var maxOut int64
 				hasMaxOut := false
 				if hasLmax && hasRmax {
-					maxOut = lmax * rmax
-					hasMaxOut = true
+					maxOut, hasMaxOut = checkedMul64(lmax, rmax)
 				}
-				return lmin * rmin, true, maxOut, hasMaxOut
+				return lo, okLo, maxOut, hasMaxOut
 			}
 			if hasLmin && hasLmax && hasRmin && hasRmax {
-				cands := []int64{lmin * rmin, lmin * rmax, lmax * rmin, lmax * rmax}
-				mn, mx := cands[0], cands[0]
-				for _, c := range cands[1:] {
-					if c < mn {
-						mn = c
+				p1, ok1 := checkedMul64(lmin, rmin)
+				p2, ok2 := checkedMul64(lmin, rmax)
+				p3, ok3 := checkedMul64(lmax, rmin)
+				p4, ok4 := checkedMul64(lmax, rmax)
+				if ok1 && ok2 && ok3 && ok4 {
+					cands := []int64{p1, p2, p3, p4}
+					mn, mx := cands[0], cands[0]
+					for _, c := range cands[1:] {
+						if c < mn {
+							mn = c
+						}
+						if c > mx {
+							mx = c
+						}
 					}
-					if c > mx {
-						mx = c
-					}
+					return mn, true, mx, true
 				}
-				return mn, true, mx, true
 			}
 		}
 	}
@@ -1425,7 +1623,9 @@ func extractAffine(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte
 		if op != nil && string(src[op.StartByte():op.EndByte()]) == "-" {
 			vn, c, ok := extractAffine(n.ChildByFieldName("operand", lang), lang, src)
 			if ok && vn == "" {
-				return "", -c, true
+				if nc, okN := checkedNeg64(c); okN {
+					return "", nc, true
+				}
 			}
 		}
 	case "binary_expression":
@@ -1440,21 +1640,29 @@ func extractAffine(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte
 		}
 		switch string(src[op.StartByte():op.EndByte()]) {
 		case "+":
+			sum, okSum := checkedAdd64(c1, c2)
+			if !okSum {
+				return "", 0, false
+			}
 			if v1 == "" && v2 == "" {
-				return "", c1 + c2, true
+				return "", sum, true
 			}
 			if v2 == "" {
-				return v1, c1 + c2, true
+				return v1, sum, true
 			}
 			if v1 == "" {
-				return v2, c1 + c2, true
+				return v2, sum, true
 			}
 		case "-":
+			diff, okDiff := checkedSub64(c1, c2)
+			if !okDiff {
+				return "", 0, false
+			}
 			if v1 == "" && v2 == "" {
-				return "", c1 - c2, true
+				return "", diff, true
 			}
 			if v2 == "" {
-				return v1, c1 - c2, true
+				return v1, diff, true
 			}
 		}
 	}
@@ -1507,24 +1715,39 @@ func (d *boundsDomain) assumeExpr(n *gotreesitter.Node, lang *gotreesitter.Langu
 			v = boundsZeroNode
 		}
 		// (v1 + c1) op (v2 + c2)  ==>  u - v op (c2 - c1)
-		rhs := c2 - c1
+		rhs, okRhs := checkedSub64(c2, c1)
+		if !okRhs {
+			return
+		}
 		switch op {
 		case "<=":
 			d.addDiff(u, v, rhs)
 		case "<":
-			d.addDiff(u, v, rhs-1)
+			if r, ok := checkedSub64(rhs, 1); ok {
+				d.addDiff(u, v, r)
+			}
 		case ">=":
-			d.addDiff(v, u, -rhs)
+			if nr, ok := checkedNeg64(rhs); ok {
+				d.addDiff(v, u, nr)
+			}
 		case ">":
-			d.addDiff(v, u, -rhs-1)
+			if nr, ok := checkedNeg64(rhs); ok {
+				if r, ok2 := checkedSub64(nr, 1); ok2 {
+					d.addDiff(v, u, r)
+				}
+			}
 		case "==":
-			d.addDiff(u, v, rhs)
-			d.addDiff(v, u, -rhs)
+			if nr, ok := checkedNeg64(rhs); ok {
+				d.addDiff(u, v, rhs)
+				d.addDiff(v, u, nr)
+			}
 		case "!=":
 			if v2 == "" {
 				d.addNeqConst(u, rhs)
 			} else if v1 == "" {
-				d.addNeqConst(v, -rhs)
+				if nr, ok := checkedNeg64(rhs); ok {
+					d.addNeqConst(v, nr)
+				}
 			} else if c1 == c2 {
 				d.addNeqVar(u, v)
 			}
@@ -1618,32 +1841,43 @@ func (d *boundsDomain) checkExpr(n *gotreesitter.Node, lang *gotreesitter.Langua
 		if v == "" {
 			v = boundsZeroNode
 		}
-		rhs := c2 - c1
+		rhs, okRhs := checkedSub64(c2, c1)
+		if !okRhs {
+			return ProofRuntime, "", ""
+		}
 		switch op {
 		case "<=":
 			if ub, ok := d.upperDiff(u, v); ok && ub <= rhs {
 				return ProofProved, fmt.Sprintf("difference bound %s - %s <= %d <= %d", u, v, ub, rhs), ""
 			}
-			if lb, ok := d.upperDiff(v, u); ok && -lb > rhs {
-				return ProofDisproved, fmt.Sprintf("violated: %s - %s >= %d > %d", u, v, -lb, rhs), fmt.Sprintf("%s=%d", v1, -lb)
+			if lb, ok := d.upperDiff(v, u); ok {
+				if nlb, okN := checkedNeg64(lb); okN && nlb > rhs {
+					return ProofDisproved, fmt.Sprintf("violated: %s - %s >= %d > %d", u, v, nlb, rhs), fmt.Sprintf("%s=%d", v1, nlb)
+				}
 			}
 		case "<":
 			if ub, ok := d.upperDiff(u, v); ok && ub < rhs {
 				return ProofProved, fmt.Sprintf("difference bound %s - %s <= %d < %d", u, v, ub, rhs), ""
 			}
-			if lb, ok := d.upperDiff(v, u); ok && -lb >= rhs {
-				return ProofDisproved, fmt.Sprintf("violated: %s - %s >= %d >= %d", u, v, -lb, rhs), fmt.Sprintf("%s=%d", v1, -lb)
+			if lb, ok := d.upperDiff(v, u); ok {
+				if nlb, okN := checkedNeg64(lb); okN && nlb >= rhs {
+					return ProofDisproved, fmt.Sprintf("violated: %s - %s >= %d >= %d", u, v, nlb, rhs), fmt.Sprintf("%s=%d", v1, nlb)
+				}
 			}
 		case ">=":
-			if ub, ok := d.upperDiff(v, u); ok && -ub >= rhs {
-				return ProofProved, fmt.Sprintf("difference bound %s - %s >= %d >= %d", u, v, -ub, rhs), ""
+			if ub, ok := d.upperDiff(v, u); ok {
+				if nub, okN := checkedNeg64(ub); okN && nub >= rhs {
+					return ProofProved, fmt.Sprintf("difference bound %s - %s >= %d >= %d", u, v, nub, rhs), ""
+				}
 			}
 			if lb, ok := d.upperDiff(u, v); ok && lb < rhs {
 				return ProofDisproved, fmt.Sprintf("violated: %s - %s <= %d < %d", u, v, lb, rhs), fmt.Sprintf("%s=%d", v1, lb)
 			}
 		case ">":
-			if ub, ok := d.upperDiff(v, u); ok && -ub > rhs {
-				return ProofProved, fmt.Sprintf("difference bound %s - %s >= %d > %d", u, v, -ub, rhs), ""
+			if ub, ok := d.upperDiff(v, u); ok {
+				if nub, okN := checkedNeg64(ub); okN && nub > rhs {
+					return ProofProved, fmt.Sprintf("difference bound %s - %s >= %d > %d", u, v, nub, rhs), ""
+				}
 			}
 			if lb, ok := d.upperDiff(u, v); ok && lb <= rhs {
 				return ProofDisproved, fmt.Sprintf("violated: %s - %s <= %d <= %d", u, v, lb, rhs), fmt.Sprintf("%s=%d", v1, lb)
@@ -1651,31 +1885,38 @@ func (d *boundsDomain) checkExpr(n *gotreesitter.Node, lang *gotreesitter.Langua
 		case "==":
 			ub, okU := d.upperDiff(u, v)
 			lbNeg, okL := d.upperDiff(v, u)
-			if okU && okL && ub <= rhs && -lbNeg >= rhs {
+			nlb, okN := checkedNeg64(lbNeg)
+			if okU && okL && okN && ub <= rhs && nlb >= rhs {
 				return ProofProved, "bounds squeeze equality", ""
 			}
-			if (okU && ub < rhs) || (okL && -lbNeg > rhs) {
+			if (okU && ub < rhs) || (okL && okN && nlb > rhs) {
 				return ProofDisproved, "equality contradicts interval bounds", ""
 			}
 		case "!=":
 			if ub, ok := d.upperDiff(u, v); ok && ub < rhs {
 				return ProofProved, "strict upper bound excludes equality", ""
 			}
-			if ub, ok := d.upperDiff(v, u); ok && -ub > rhs {
-				return ProofProved, "strict lower bound excludes equality", ""
+			if ub, ok := d.upperDiff(v, u); ok {
+				if nub, okN := checkedNeg64(ub); okN && nub > rhs {
+					return ProofProved, "strict lower bound excludes equality", ""
+				}
 			}
 			if v2 == "" && d.neqs[u] != nil && d.neqs[u][rhs] {
 				return ProofProved, fmt.Sprintf("%s != %d holds from path conditions", u, rhs), ""
 			}
-			if v1 == "" && d.neqs[v] != nil && d.neqs[v][-rhs] {
-				return ProofProved, fmt.Sprintf("%s != %d holds from path conditions", v, -rhs), ""
+			if v1 == "" {
+				if nrhs, okN := checkedNeg64(rhs); okN && d.neqs[v] != nil && d.neqs[v][nrhs] {
+					return ProofProved, fmt.Sprintf("%s != %d holds from path conditions", v, nrhs), ""
+				}
 			}
 			if c1 == c2 && d.neqVar[[2]string{u, v}] {
 				return ProofProved, fmt.Sprintf("%s != %s holds from path conditions", u, v), ""
 			}
 			if ub, okU := d.upperDiff(u, v); okU {
-				if lbNeg, okL := d.upperDiff(v, u); okL && ub == rhs && -lbNeg == rhs {
-					return ProofDisproved, fmt.Sprintf("value forced to %d, violating !=", rhs), fmt.Sprintf("%s=%d", v1, rhs)
+				if lbNeg, okL := d.upperDiff(v, u); okL {
+					if nlb, okN := checkedNeg64(lbNeg); okN && ub == rhs && nlb == rhs {
+						return ProofDisproved, fmt.Sprintf("value forced to %d, violating !=", rhs), fmt.Sprintf("%s=%d", v1, rhs)
+					}
 				}
 			}
 		}
@@ -1746,6 +1987,170 @@ func proveBounds(assumes []*gotreesitter.Node, goal *gotreesitter.Node, lang *go
 
 // ---------- Function Ensures Path-Sensitive Verification ----------
 
+func hasUnmodeledEnsuresConstruct(body *gotreesitter.Node, lang *gotreesitter.Language, src []byte) (bool, string) {
+	if body == nil || lang == nil {
+		return false, ""
+	}
+	var walk func(n *gotreesitter.Node, inLoop bool) (bool, string)
+	walk = func(n *gotreesitter.Node, inLoop bool) (bool, string) {
+		if n == nil {
+			return false, ""
+		}
+		typ := n.Type(lang)
+		switch typ {
+		case "switch_statement", "expression_switch_statement", "type_switch_statement",
+			"select_statement", "defer_statement", "labeled_statement", "goto_statement", "go_statement":
+			return true, "unmodeled control-flow construct: " + typ
+		case "block":
+			// Nested standalone block statement inside a statement_list (not attached to if/for/guard).
+			if par := n.Parent(); par != nil && par.Type(lang) == "statement_list" {
+				return true, "unmodeled nested block statement"
+			}
+		case "for_statement", "for_in_statement", "for_in_index_statement":
+			for i := 0; i < int(n.NamedChildCount()); i++ {
+				if bad, why := walk(n.NamedChild(i), true); bad {
+					return true, why
+				}
+			}
+			return false, ""
+		case "return_statement":
+			if inLoop {
+				return true, "unmodeled return inside loop"
+			}
+		case "unary_expression":
+			if op := n.ChildByFieldName("operator", lang); op != nil && string(src[op.StartByte():op.EndByte()]) == "&" {
+				return true, "address-taking expression (&) disables static contract proof"
+			}
+		case "assignment_statement":
+			left := n.ChildByFieldName("left", lang)
+			if left != nil {
+				checkLHS := func(el *gotreesitter.Node) bool {
+					el = unwrapParensNode(el, lang)
+					return el != nil && el.Type(lang) == "unary_expression" &&
+						el.ChildByFieldName("operator", lang) != nil &&
+						string(src[el.ChildByFieldName("operator", lang).StartByte():el.ChildByFieldName("operator", lang).EndByte()]) == "*"
+				}
+				if left.Type(lang) == "expression_list" {
+					for i := 0; i < int(left.NamedChildCount()); i++ {
+						if checkLHS(left.NamedChild(i)) {
+							return true, "pointer dereference write disables static contract proof"
+						}
+					}
+				} else if checkLHS(left) {
+					return true, "pointer dereference write disables static contract proof"
+				}
+			}
+		}
+		for i := 0; i < int(n.NamedChildCount()); i++ {
+			if bad, why := walk(n.NamedChild(i), inLoop); bad {
+				return true, why
+			}
+		}
+		return false, ""
+	}
+	return walk(body, false)
+}
+
+func detectMutualRecursion(pureFuncs map[string]*fnContractSpec, lang *gotreesitter.Language, src []byte) map[string]bool {
+	out := make(map[string]bool)
+	adj := make(map[string][]string)
+	seenFn := make(map[string]bool)
+	for key, sp := range pureFuncs {
+		if sp == nil || sp.body == nil || key != sp.name || seenFn[sp.name] {
+			continue
+		}
+		seenFn[sp.name] = true
+		seenEdge := make(map[string]bool)
+		var walk func(n *gotreesitter.Node)
+		walk = func(n *gotreesitter.Node) {
+			if n == nil {
+				return
+			}
+			if n.Type(lang) == "call_expression" {
+				if fnNode := n.ChildByFieldName("function", lang); fnNode != nil {
+					callee := string(src[fnNode.StartByte():fnNode.EndByte()])
+					if target, ok := pureFuncs[callee]; ok && target != nil && target.name != sp.name && !seenEdge[target.name] {
+						seenEdge[target.name] = true
+						adj[sp.name] = append(adj[sp.name], target.name)
+					}
+				}
+			}
+			for i := 0; i < int(n.NamedChildCount()); i++ {
+				walk(n.NamedChild(i))
+			}
+		}
+		walk(sp.body)
+	}
+	// Mark any node that lies on a directed cycle of length >= 2.
+	for start := range seenFn {
+		visited := make(map[string]bool)
+		var dfs func(u string) bool
+		dfs = func(u string) bool {
+			for _, v := range adj[u] {
+				if v == start {
+					return true
+				}
+				if !visited[v] {
+					visited[v] = true
+					if dfs(v) {
+						return true
+					}
+				}
+			}
+			return false
+		}
+		if dfs(start) {
+			out[start] = true
+		}
+	}
+	return out
+}
+
+func bindVarFromRHS(dom *boundsDomain, name string, rhs *gotreesitter.Node, lang *gotreesitter.Language, src []byte) {
+	if dom == nil || name == "" || rhs == nil {
+		return
+	}
+	selfRef := nodeReferencesIdent(rhs, name, lang, src)
+	if selfRef {
+		// Compute bounds against pre-assignment domain before forgetting old name to prevent UNSAT.
+		mn, hasMn, mx, hasMx := dom.interval(rhs, lang, src)
+		dom.forgetVar(name)
+		if hasMn {
+			if neg, ok := checkedNeg64(mn); ok {
+				dom.addDiff(boundsZeroNode, name, neg)
+			}
+		}
+		if hasMx {
+			dom.addDiff(name, boundsZeroNode, mx)
+		}
+		return
+	}
+	dom.forgetVar(name)
+	if affV, affC, ok := extractAffine(rhs, lang, src); ok {
+		if affV == "" {
+			dom.addDiff(name, boundsZeroNode, affC)
+			if neg, okN := checkedNeg64(affC); okN {
+				dom.addDiff(boundsZeroNode, name, neg)
+			}
+		} else {
+			dom.addDiff(name, affV, affC)
+			if neg, okN := checkedNeg64(affC); okN {
+				dom.addDiff(affV, name, neg)
+			}
+		}
+		return
+	}
+	mn, hasMn, mx, hasMx := dom.interval(rhs, lang, src)
+	if hasMn {
+		if neg, ok := checkedNeg64(mn); ok {
+			dom.addDiff(boundsZeroNode, name, neg)
+		}
+	}
+	if hasMx {
+		dom.addDiff(name, boundsZeroNode, mx)
+	}
+}
+
 func verifyFnEnsures(sp *fnContractSpec, ensuresNode *gotreesitter.Node, pureFuncs map[string]*fnContractSpec, lang *gotreesitter.Language, src []byte) ProofItem {
 	pt := ensuresNode.StartPoint()
 	goalText := string(src[ensuresNode.StartByte():ensuresNode.EndByte()])
@@ -1761,6 +2166,12 @@ func verifyFnEnsures(sp *fnContractSpec, ensuresNode *gotreesitter.Node, pureFun
 	if sp.body == nil {
 		item.Status = ProofRuntime
 		item.Tactic = "bounds"
+		return item
+	}
+	if unmodeled, why := hasUnmodeledEnsuresConstruct(sp.body, lang, src); unmodeled {
+		item.Status = ProofRuntime
+		item.Tactic = "runtime"
+		item.Detail = why
 		return item
 	}
 
@@ -1812,6 +2223,64 @@ func verifyFnEnsures(sp *fnContractSpec, ensuresNode *gotreesitter.Node, pureFun
 	}
 
 	var walkBlock func(dom *boundsDomain, blk *gotreesitter.Node) (terminated bool)
+	var walkIf func(dom *boundsDomain, ifNode *gotreesitter.Node) bool
+	walkIf = func(dom *boundsDomain, ifNode *gotreesitter.Node) bool {
+		if init := ifNode.ChildByFieldName("initializer", lang); init != nil {
+			for name := range collectMutatedVars(init, lang, src) {
+				dom.forgetVar(name)
+			}
+			if init.Type(lang) == "short_var_declaration" {
+				left := init.ChildByFieldName("left", lang)
+				right := init.ChildByFieldName("right", lang)
+				if left != nil && left.Type(lang) == "expression_list" && left.NamedChildCount() == 1 &&
+					right != nil && right.Type(lang) == "expression_list" && right.NamedChildCount() == 1 {
+					lhs := left.NamedChild(0)
+					rhs := right.NamedChild(0)
+					if lhs != nil && lhs.Type(lang) == "identifier" {
+						bindVarFromRHS(dom, string(src[lhs.StartByte():lhs.EndByte()]), rhs, lang, src)
+					}
+				}
+			}
+		}
+		cond := ifNode.ChildByFieldName("condition", lang)
+		cons := ifNode.ChildByFieldName("consequence", lang)
+		alt := ifNode.ChildByFieldName("alternative", lang)
+		tDom := dom.clone()
+		tDom.assumeExpr(cond, lang, src, true)
+		tTerm := walkBlock(tDom, cons)
+		fTerm := false
+		if alt != nil {
+			fDom := dom.clone()
+			fDom.assumeExpr(cond, lang, src, false)
+			if alt.Type(lang) == "if_statement" {
+				fTerm = walkIf(fDom, alt)
+			} else {
+				fTerm = walkBlock(fDom, alt)
+			}
+			if tTerm && fTerm {
+				return true
+			}
+		}
+		if tTerm && !fTerm {
+			if alt != nil {
+				for name := range collectMutatedVars(alt, lang, src) {
+					dom.forgetVar(name)
+				}
+			}
+			dom.assumeExpr(cond, lang, src, false)
+		} else if !tTerm && fTerm {
+			for name := range collectMutatedVars(cons, lang, src) {
+				dom.forgetVar(name)
+			}
+			dom.assumeExpr(cond, lang, src, true)
+		} else {
+			// Branch may have mutated variables without returning; conservatively forget mutated vars.
+			for name := range collectMutatedVars(ifNode, lang, src) {
+				dom.forgetVar(name)
+			}
+		}
+		return false
+	}
 	walkBlock = func(dom *boundsDomain, blk *gotreesitter.Node) bool {
 		if blk == nil {
 			return false
@@ -1879,93 +2348,108 @@ func verifyFnEnsures(sp *fnContractSpec, ensuresNode *gotreesitter.Node, pureFun
 					dom.assumeExpr(wn, lang, src, true)
 				}
 			case "if_statement":
-				cond := st.ChildByFieldName("condition", lang)
-				cons := st.ChildByFieldName("consequence", lang)
-				alt := st.ChildByFieldName("alternative", lang)
-				tDom := dom.clone()
-				tDom.assumeExpr(cond, lang, src, true)
-				tTerm := walkBlock(tDom, cons)
-				if alt != nil {
-					fDom := dom.clone()
-					fDom.assumeExpr(cond, lang, src, false)
-					var fTerm bool
-					if alt.Type(lang) == "if_statement" {
-						// wrap nested if
-						fDom.assumeExpr(alt.ChildByFieldName("condition", lang), lang, src, true)
-						walkBlock(fDom, alt.ChildByFieldName("consequence", lang))
-						fTerm = false
+				if walkIf(dom, st) {
+					return true
+				}
+			case "assignment_statement":
+				left := st.ChildByFieldName("left", lang)
+				right := st.ChildByFieldName("right", lang)
+				opNode := st.ChildByFieldName("operator", lang)
+				op := "="
+				if opNode != nil {
+					op = string(src[opNode.StartByte():opNode.EndByte()])
+				}
+				if left != nil {
+					var lhsItems []*gotreesitter.Node
+					if left.Type(lang) == "expression_list" {
+						for k := 0; k < int(left.NamedChildCount()); k++ {
+							lhsItems = append(lhsItems, left.NamedChild(k))
+						}
 					} else {
-						fTerm = walkBlock(fDom, alt)
+						lhsItems = append(lhsItems, left)
 					}
-					if tTerm && fTerm {
-						return true
+					if op == "=" && len(lhsItems) == 1 && lhsItems[0] != nil &&
+						(lhsItems[0].Type(lang) == "identifier" || lhsItems[0].Type(lang) == "selector_expression") && right != nil {
+						name := string(src[lhsItems[0].StartByte():lhsItems[0].EndByte()])
+						rEl := right
+						if rEl.Type(lang) == "expression_list" && rEl.NamedChildCount() == 1 {
+							rEl = rEl.NamedChild(0)
+						}
+						if rEl != nil && rEl.Type(lang) != "expression_list" {
+							bindVarFromRHS(dom, name, rEl, lang, src)
+						} else {
+							dom.forgetVar(name)
+						}
+					} else {
+						for _, lhsEl := range lhsItems {
+							if lhsEl != nil && (lhsEl.Type(lang) == "identifier" || lhsEl.Type(lang) == "selector_expression") {
+								dom.forgetVar(string(src[lhsEl.StartByte():lhsEl.EndByte()]))
+							}
+						}
 					}
 				}
-				if tTerm {
-					dom.assumeExpr(cond, lang, src, false)
+			case "inc_statement", "dec_statement":
+				if st.NamedChildCount() > 0 {
+					target := st.NamedChild(0)
+					if target != nil && (target.Type(lang) == "identifier" || target.Type(lang) == "selector_expression") {
+						dom.forgetVar(string(src[target.StartByte():target.EndByte()]))
+					}
+				}
+			case "for_statement", "for_in_statement", "for_in_index_statement":
+				for name := range collectMutatedVars(st, lang, src) {
+					dom.forgetVar(name)
 				}
 			case "let_declaration":
 				nn := st.ChildByFieldName("name", lang)
 				vn := st.ChildByFieldName("value", lang)
-				if nn != nil && vn != nil {
+				if nn != nil {
 					name := string(src[nn.StartByte():nn.EndByte()])
+					if vn == nil {
+						dom.forgetVar(name)
+						break
+					}
 					unwrapped := unwrapParensNode(vn, lang)
 					if unwrapped != nil && unwrapped.Type(lang) == "call_expression" {
 						if disproved, detail, ce := applyCalleeContract(dom, unwrapped, name, pureFuncs, lang, src); disproved {
 							outcomes = append(outcomes, pathOutcome{status: ProofDisproved, detail: detail, ce: ce})
 							return true
 						}
-					} else if affV, affC, ok := extractAffine(vn, lang, src); ok {
-						if affV == "" {
-							dom.addDiff(name, boundsZeroNode, affC)
-							dom.addDiff(boundsZeroNode, name, -affC)
-						} else {
-							dom.addDiff(name, affV, affC)
-							dom.addDiff(affV, name, -affC)
-						}
 					} else {
-						mn, hasMn, mx, hasMx := dom.interval(vn, lang, src)
-						if hasMn {
-							dom.addDiff(boundsZeroNode, name, -mn)
-						}
-						if hasMx {
-							dom.addDiff(name, boundsZeroNode, mx)
-						}
+						bindVarFromRHS(dom, name, vn, lang, src)
 					}
 				}
 			case "short_var_declaration":
 				left := st.ChildByFieldName("left", lang)
 				right := st.ChildByFieldName("right", lang)
+				if left != nil && left.Type(lang) == "expression_list" && left.NamedChildCount() > 1 {
+					for k := 0; k < int(left.NamedChildCount()); k++ {
+						el := left.NamedChild(k)
+						if el != nil && el.Type(lang) == "identifier" {
+							dom.forgetVar(string(src[el.StartByte():el.EndByte()]))
+						}
+					}
+					break
+				}
 				if left != nil && left.Type(lang) == "expression_list" && left.NamedChildCount() > 0 {
 					left = left.NamedChild(0)
 				}
 				if right != nil && right.Type(lang) == "expression_list" && right.NamedChildCount() > 0 {
 					right = right.NamedChild(0)
 				}
-				if left != nil && right != nil && left.Type(lang) == "identifier" {
+				if left != nil && left.Type(lang) == "identifier" {
 					name := string(src[left.StartByte():left.EndByte()])
+					if right == nil {
+						dom.forgetVar(name)
+						break
+					}
 					unwrapped := unwrapParensNode(right, lang)
 					if unwrapped != nil && unwrapped.Type(lang) == "call_expression" {
 						if disproved, detail, ce := applyCalleeContract(dom, unwrapped, name, pureFuncs, lang, src); disproved {
 							outcomes = append(outcomes, pathOutcome{status: ProofDisproved, detail: detail, ce: ce})
 							return true
 						}
-					} else if affV, affC, ok := extractAffine(right, lang, src); ok {
-						if affV == "" {
-							dom.addDiff(name, boundsZeroNode, affC)
-							dom.addDiff(boundsZeroNode, name, -affC)
-						} else {
-							dom.addDiff(name, affV, affC)
-							dom.addDiff(affV, name, -affC)
-						}
 					} else {
-						mn, hasMn, mx, hasMx := dom.interval(right, lang, src)
-						if hasMn {
-							dom.addDiff(boundsZeroNode, name, -mn)
-						}
-						if hasMx {
-							dom.addDiff(name, boundsZeroNode, mx)
-						}
+						bindVarFromRHS(dom, name, right, lang, src)
 					}
 				}
 			default:
@@ -2039,21 +2523,22 @@ func isUnexportedTopLevelFn(name string) bool {
 func projectCallArgsDomain(dom *boundsDomain, sp *fnContractSpec, args []*gotreesitter.Node, lang *gotreesitter.Language, src []byte) *boundsDomain {
 	callDom := newBoundsDomain()
 	for idx, param := range sp.params {
-		if idx >= len(args) {
-			break
-		}
-		arg := args[idx]
-		if arg != nil && arg.Type(lang) == "named_argument" {
-			arg = arg.ChildByFieldName("value", lang)
+		arg := matchCallArgForParam(args, sp.params, idx, lang, src)
+		if arg == nil {
+			continue
 		}
 		if affV, affC, ok := extractAffine(arg, lang, src); ok {
 			if affV == "" {
 				callDom.addDiff(param.name, boundsZeroNode, affC)
-				callDom.addDiff(boundsZeroNode, param.name, -affC)
+				if neg, okN := checkedNeg64(affC); okN {
+					callDom.addDiff(boundsZeroNode, param.name, neg)
+				}
 			} else {
 				if mn, hasMn, mx, hasMx := dom.interval(arg, lang, src); hasMn || hasMx {
 					if hasMn {
-						callDom.addDiff(boundsZeroNode, param.name, -mn)
+						if neg, okN := checkedNeg64(mn); okN {
+							callDom.addDiff(boundsZeroNode, param.name, neg)
+						}
 					}
 					if hasMx {
 						callDom.addDiff(param.name, boundsZeroNode, mx)
@@ -2068,7 +2553,9 @@ func projectCallArgsDomain(dom *boundsDomain, sp *fnContractSpec, args []*gotree
 		} else {
 			mn, hasMn, mx, hasMx := dom.interval(arg, lang, src)
 			if hasMn {
-				callDom.addDiff(boundsZeroNode, param.name, -mn)
+				if neg, okN := checkedNeg64(mn); okN {
+					callDom.addDiff(boundsZeroNode, param.name, neg)
+				}
 			}
 			if hasMx {
 				callDom.addDiff(param.name, boundsZeroNode, mx)
@@ -2092,6 +2579,7 @@ func applyCalleeContract(dom *boundsDomain, callNode *gotreesitter.Node, destVar
 	callee := string(src[fnNode.StartByte():fnNode.EndByte()])
 	sp, ok := pureFuncs[callee]
 	if !ok || (len(sp.requires) == 0 && len(sp.ensures) == 0) {
+		dom.forgetVar(destVar)
 		return false, "", ""
 	}
 	args := collectArgNodes(argsNode)
@@ -2102,6 +2590,21 @@ func applyCalleeContract(dom *boundsDomain, callNode *gotreesitter.Node, destVar
 			return true, fmt.Sprintf("call to %s violates precondition %s (%s)", callee, string(src[req.StartByte():req.EndByte()]), d), c
 		}
 	}
+	selfRef := false
+	for _, a := range args {
+		if nodeReferencesIdent(a, destVar, lang, src) {
+			selfRef = true
+			break
+		}
+	}
+	targetDom := dom
+	tmpDest := destVar
+	if selfRef {
+		targetDom = dom.clone()
+		tmpDest = "__FW_CALL_RESULT__"
+	} else {
+		dom.forgetVar(destVar)
+	}
 	// Map callee param names -> caller affine (baseVar, offset)
 	type affMap struct {
 		base string
@@ -2110,12 +2613,9 @@ func applyCalleeContract(dom *boundsDomain, callNode *gotreesitter.Node, destVar
 	}
 	pmap := make(map[string]affMap, len(sp.params))
 	for idx, param := range sp.params {
-		if idx >= len(args) {
-			break
-		}
-		arg := args[idx]
-		if arg != nil && arg.Type(lang) == "named_argument" {
-			arg = arg.ChildByFieldName("value", lang)
+		arg := matchCallArgForParam(args, sp.params, idx, lang, src)
+		if arg == nil {
+			continue
 		}
 		if v, c, aok := extractAffine(arg, lang, src); aok {
 			pmap[param.name] = affMap{base: v, off: c, ok: true}
@@ -2130,13 +2630,17 @@ func applyCalleeContract(dom *boundsDomain, callNode *gotreesitter.Node, destVar
 			return boundsZeroNode, c, true
 		}
 		if v == "result" || (sp.retName != "" && v == sp.retName) {
-			return destVar, c, true
+			return tmpDest, c, true
 		}
 		if pm, found := pmap[v]; found && pm.ok {
-			if pm.base == "" {
-				return boundsZeroNode, pm.off + c, true
+			sum, okSum := checkedAdd64(pm.off, c)
+			if !okSum {
+				return "", 0, false
 			}
-			return pm.base, pm.off + c, true
+			if pm.base == "" {
+				return boundsZeroNode, sum, true
+			}
+			return pm.base, sum, true
 		}
 		return "", 0, false
 	}
@@ -2166,23 +2670,48 @@ func applyCalleeContract(dom *boundsDomain, callNode *gotreesitter.Node, destVar
 		// (lv + lc) op (rv + rc)
 		switch op {
 		case ">=":
-			// lv + lc >= rv + rc  =>  rv - lv <= lc - rc
-			dom.addDiff(rv, lv, lc-rc)
+			if d, ok := checkedSub64(lc, rc); ok {
+				targetDom.addDiff(rv, lv, d)
+			}
 		case ">":
-			// rv - lv <= lc - rc - 1
-			dom.addDiff(rv, lv, lc-rc-1)
+			if d, ok := checkedSub64(lc, rc); ok {
+				if d2, ok2 := checkedSub64(d, 1); ok2 {
+					targetDom.addDiff(rv, lv, d2)
+				}
+			}
 		case "<=":
-			// lv - rv <= rc - lc
-			dom.addDiff(lv, rv, rc-lc)
+			if d, ok := checkedSub64(rc, lc); ok {
+				targetDom.addDiff(lv, rv, d)
+			}
 		case "<":
-			dom.addDiff(lv, rv, rc-lc-1)
+			if d, ok := checkedSub64(rc, lc); ok {
+				if d2, ok2 := checkedSub64(d, 1); ok2 {
+					targetDom.addDiff(lv, rv, d2)
+				}
+			}
 		case "==":
-			dom.addDiff(lv, rv, rc-lc)
-			dom.addDiff(rv, lv, lc-rc)
+			if d1, ok1 := checkedSub64(rc, lc); ok1 {
+				if d2, ok2 := checkedSub64(lc, rc); ok2 {
+					targetDom.addDiff(lv, rv, d1)
+					targetDom.addDiff(rv, lv, d2)
+				}
+			}
 		}
 	}
 	for _, ens := range sp.ensures {
 		assumeEns(ens)
+	}
+	if selfRef {
+		mn, hasMn, mx, hasMx := targetDom.intervalIdent(tmpDest)
+		dom.forgetVar(destVar)
+		if hasMn {
+			if neg, ok := checkedNeg64(mn); ok {
+				dom.addDiff(boundsZeroNode, destVar, neg)
+			}
+		}
+		if hasMx {
+			dom.addDiff(destVar, boundsZeroNode, mx)
+		}
 	}
 	return false, "", ""
 }
@@ -2224,11 +2753,21 @@ func verifyCallAndStructSites(root *gotreesitter.Node, lang *gotreesitter.Langua
 				}
 			}
 			return
+		case "func_literal", "lambda_expression":
+			// Reset domain inside closures so outer assumptions cannot leak in.
+			closureDom := newBoundsDomain()
+			for i := 0; i < int(n.NamedChildCount()); i++ {
+				walk(n.NamedChild(i), closureDom)
+			}
+			return
 		case "fn_declaration", "function_declaration":
 			bodyDom := newBoundsDomain()
 			if cn := n.ChildByFieldName("contract", lang); cn != nil {
 				for i := 0; i < int(cn.NamedChildCount()); i++ {
 					cl := cn.NamedChild(i)
+					if cl != nil {
+						walk(cl, bodyDom)
+					}
 					if cl != nil && cl.Type(lang) == "requires_clause" {
 						bodyDom.assumeExpr(cl.ChildByFieldName("cond", lang), lang, src, true)
 					}
@@ -2257,33 +2796,82 @@ func verifyCallAndStructSites(root *gotreesitter.Node, lang *gotreesitter.Langua
 					case "let_declaration":
 						nn := ch.ChildByFieldName("name", lang)
 						vn := ch.ChildByFieldName("value", lang)
-						if nn != nil && vn != nil {
-							if v, c, ok := extractAffine(vn, lang, src); ok {
-								name := string(src[nn.StartByte():nn.EndByte()])
-								if v == "" {
-									curDom.addDiff(name, boundsZeroNode, c)
-									curDom.addDiff(boundsZeroNode, name, -c)
-								} else {
-									curDom.addDiff(name, v, c)
-									curDom.addDiff(v, name, -c)
+						if nn != nil {
+							name := string(src[nn.StartByte():nn.EndByte()])
+							if vn != nil {
+								bindVarFromRHS(curDom, name, vn, lang, src)
+							} else {
+								curDom.forgetVar(name)
+							}
+						}
+					case "assignment_statement", "short_var_declaration", "inc_statement", "dec_statement":
+						for name := range collectMutatedVars(ch, lang, src) {
+							curDom.forgetVar(name)
+						}
+						if ch.Type(lang) == "assignment_statement" || ch.Type(lang) == "short_var_declaration" {
+							op := "="
+							if ch.Type(lang) == "assignment_statement" {
+								if opN := ch.ChildByFieldName("operator", lang); opN != nil {
+									op = string(src[opN.StartByte():opN.EndByte()])
 								}
 							}
+							if op == "=" {
+								left := ch.ChildByFieldName("left", lang)
+								right := ch.ChildByFieldName("right", lang)
+								if left != nil && right != nil && left.Type(lang) == "expression_list" && left.NamedChildCount() == 1 &&
+									right.Type(lang) == "expression_list" && right.NamedChildCount() == 1 {
+									lhs := left.NamedChild(0)
+									rhs := right.NamedChild(0)
+									if lhs != nil && (lhs.Type(lang) == "identifier" || lhs.Type(lang) == "selector_expression") {
+										bindVarFromRHS(curDom, string(src[lhs.StartByte():lhs.EndByte()]), rhs, lang, src)
+									}
+								}
+							}
+						}
+					case "for_statement", "for_in_statement", "for_in_index_statement":
+						for name := range collectMutatedVars(ch, lang, src) {
+							curDom.forgetVar(name)
 						}
 					}
 				}
 			}
 			return
 		case "if_statement":
+			initDom := dom.clone()
+			if init := n.ChildByFieldName("initializer", lang); init != nil {
+				walk(init, initDom)
+				for name := range collectMutatedVars(init, lang, src) {
+					initDom.forgetVar(name)
+				}
+				if init.Type(lang) == "short_var_declaration" {
+					left := init.ChildByFieldName("left", lang)
+					right := init.ChildByFieldName("right", lang)
+					if left != nil && left.Type(lang) == "expression_list" && left.NamedChildCount() == 1 &&
+						right != nil && right.Type(lang) == "expression_list" && right.NamedChildCount() == 1 {
+						lhs := left.NamedChild(0)
+						rhs := right.NamedChild(0)
+						if lhs != nil && lhs.Type(lang) == "identifier" {
+							bindVarFromRHS(initDom, string(src[lhs.StartByte():lhs.EndByte()]), rhs, lang, src)
+						}
+					}
+				}
+			}
 			cond := n.ChildByFieldName("condition", lang)
+			if cond != nil {
+				walk(cond, initDom)
+			}
 			cons := n.ChildByFieldName("consequence", lang)
 			alt := n.ChildByFieldName("alternative", lang)
-			tDom := dom.clone()
+			tDom := initDom.clone()
 			tDom.assumeExpr(cond, lang, src, true)
 			walk(cons, tDom)
 			if alt != nil {
-				fDom := dom.clone()
+				fDom := initDom.clone()
 				fDom.assumeExpr(cond, lang, src, false)
 				walk(alt, fDom)
+			}
+			for name := range collectMutatedVars(n, lang, src) {
+				dom.forgetVar(name)
 			}
 			return
 		case "call_expression":
@@ -2749,9 +3337,10 @@ func evalCSTNode(n *gotreesitter.Node, env map[string]evalVal, fns map[string]*f
 			return evalVal{}, false
 		}
 		cEnv := make(map[string]evalVal, len(sp.params))
-		for i, a := range args {
-			if a != nil && a.Type(lang) == "named_argument" {
-				a = a.ChildByFieldName("value", lang)
+		for i := range sp.params {
+			a := matchCallArgForParam(args, sp.params, i, lang, src)
+			if a == nil {
+				return evalVal{}, false
 			}
 			av, aok := evalCSTNode(a, env, fns, lang, src, budget)
 			if !aok {
@@ -2846,7 +3435,7 @@ func evalCSTBlock(blk *gotreesitter.Node, env map[string]evalVal, fns map[string
 				}
 			}
 		default:
-			if isLast {
+			if isLast && (st.Type(lang) == "expression_statement" || isValueExprNodeType(st.Type(lang))) {
 				target := st
 				if st.Type(lang) == "expression_statement" && st.NamedChildCount() > 0 {
 					target = st.NamedChild(0)
@@ -2854,6 +3443,7 @@ func evalCSTBlock(blk *gotreesitter.Node, env map[string]evalVal, fns map[string
 				v, ok := evalCSTNode(target, env, fns, lang, src, budget)
 				return v, true, ok
 			}
+			return evalVal{}, false, false
 		}
 	}
 	return evalVal{}, false, true
@@ -2862,17 +3452,19 @@ func evalCSTBlock(blk *gotreesitter.Node, env map[string]evalVal, fns map[string
 // ---------- Inter-Procedural Locked Deadlock-Freedom Prover ----------
 
 func verifyLockOrdering(root *gotreesitter.Node, lang *gotreesitter.Language, src []byte) []ProofItem {
-	type lockTarget struct {
-		id   string
-		line int
-		col  int
-		node *gotreesitter.Node
+	type fnTarget struct {
+		id     string
+		line   int
+		col    int
+		locked bool
+		node   *gotreesitter.Node
 	}
-	lockedNodes := make(map[string]lockTarget)
+	allFuncs := make(map[string]fnTarget)
+	lockedNodes := make(map[string]fnTarget)
 	var ordered []string
 
-	var collectLocks func(n *gotreesitter.Node, implType string, implLocked bool)
-	collectLocks = func(n *gotreesitter.Node, implType string, implLocked bool) {
+	var collectFuncs func(n *gotreesitter.Node, implType string, implLocked bool)
+	collectFuncs = func(n *gotreesitter.Node, implType string, implLocked bool) {
 		if n == nil {
 			return
 		}
@@ -2885,43 +3477,66 @@ func verifyLockOrdering(root *gotreesitter.Node, lang *gotreesitter.Language, sr
 			}
 			lk := n.ChildByFieldName("locked", lang) != nil
 			for _, item := range implBodyItems(n, lang) {
-				collectLocks(item, recv, lk)
+				collectFuncs(item, recv, lk)
 			}
 			return
-		case "fn_declaration":
+		case "fn_declaration", "function_declaration":
 			nn := n.ChildByFieldName("name", lang)
 			if nn == nil {
 				break
 			}
 			fn := string(src[nn.StartByte():nn.EndByte()])
-			if implLocked || n.ChildByFieldName("locked", lang) != nil {
-				id := fn
-				if implType != "" {
-					id = implType + "." + fn
-				}
-				pt := n.StartPoint()
-				lockedNodes[id] = lockTarget{id: id, line: int(pt.Row) + 1, col: int(pt.Column) + 1, node: n}
+			id := fn
+			if implType != "" {
+				id = implType + "." + fn
+			}
+			isLocked := implLocked || n.ChildByFieldName("locked", lang) != nil
+			pt := n.StartPoint()
+			ft := fnTarget{id: id, line: int(pt.Row) + 1, col: int(pt.Column) + 1, locked: isLocked, node: n}
+			allFuncs[id] = ft
+			if isLocked {
+				lockedNodes[id] = ft
 				ordered = append(ordered, id)
 			}
 		}
 		for i := 0; i < int(n.NamedChildCount()); i++ {
-			collectLocks(n.NamedChild(i), implType, implLocked)
+			collectFuncs(n.NamedChild(i), implType, implLocked)
 		}
 	}
-	collectLocks(root, "", false)
+	collectFuncs(root, "", false)
 
-	if len(ordered) < 2 {
+	if len(ordered) == 0 {
 		return nil
 	}
 
-	// Build edges from locked fn/method to other locked fn/methods it calls.
-	adj := make(map[string][]string)
-	for _, srcID := range ordered {
-		lt := lockedNodes[srcID]
+	fullAdj := make(map[string][]string)
+	hasIndirectOrExternal := false
+	resolveTarget := func(srcID, ft string) (string, bool) {
 		srcRecv := ""
 		if idx := strings.IndexByte(srcID, '.'); idx >= 0 {
 			srcRecv = srcID[:idx]
 		}
+		if _, ok := allFuncs[ft]; ok {
+			return ft, true
+		}
+		if idx := strings.LastIndexByte(ft, '.'); idx >= 0 {
+			methodName := ft[idx+1:]
+			if srcRecv != "" && strings.HasPrefix(ft, "self.") {
+				cand := srcRecv + "." + methodName
+				if _, ok := allFuncs[cand]; ok {
+					return cand, true
+				}
+			}
+			for cand := range allFuncs {
+				if strings.HasSuffix(cand, "."+methodName) {
+					return cand, true
+				}
+			}
+		}
+		return "", false
+	}
+
+	for srcID, ft := range allFuncs {
 		seenEdge := make(map[string]bool)
 		var walkCalls func(cur *gotreesitter.Node)
 		walkCalls = func(cur *gotreesitter.Node) {
@@ -2930,27 +3545,14 @@ func verifyLockOrdering(root *gotreesitter.Node, lang *gotreesitter.Language, sr
 			}
 			if cur.Type(lang) == "call_expression" {
 				if fn := cur.ChildByFieldName("function", lang); fn != nil {
-					ft := string(src[fn.StartByte():fn.EndByte()])
-					targetID := ""
-					if _, ok := lockedNodes[ft]; ok {
-						targetID = ft
-					} else if idx := strings.LastIndexByte(ft, '.'); idx >= 0 {
-						methodName := ft[idx+1:]
-						// Match receiverless or cross-type method call (exclude self.foo which preScan handles)
-						if srcRecv != "" && strings.HasPrefix(ft, "self.") {
-							targetID = srcRecv + "." + methodName
-						} else {
-							for _, cand := range ordered {
-								if strings.HasSuffix(cand, "."+methodName) {
-									targetID = cand
-									break
-								}
-							}
+					callText := string(src[fn.StartByte():fn.EndByte()])
+					if targetID, ok := resolveTarget(srcID, callText); ok {
+						if !seenEdge[targetID] {
+							seenEdge[targetID] = true
+							fullAdj[srcID] = append(fullAdj[srcID], targetID)
 						}
-					}
-					if targetID != "" && targetID != srcID && !seenEdge[targetID] {
-						seenEdge[targetID] = true
-						adj[srcID] = append(adj[srcID], targetID)
+					} else if ft.locked {
+						hasIndirectOrExternal = true
 					}
 				}
 			}
@@ -2958,10 +3560,56 @@ func verifyLockOrdering(root *gotreesitter.Node, lang *gotreesitter.Language, sr
 				walkCalls(cur.NamedChild(i))
 			}
 		}
-		walkCalls(lt.node.ChildByFieldName("body", lang))
+		walkCalls(ft.node.ChildByFieldName("body", lang))
 	}
 
-	// DFS for cycle
+	adj := make(map[string][]string)
+	for _, srcID := range ordered {
+		seenLocked := make(map[string]bool)
+		visited := make(map[string]bool)
+		var reach func(u string)
+		reach = func(u string) {
+			for _, v := range fullAdj[u] {
+				if _, isLocked := lockedNodes[v]; isLocked {
+					if !seenLocked[v] {
+						seenLocked[v] = true
+						adj[srcID] = append(adj[srcID], v)
+					}
+					continue
+				}
+				if !visited[v] {
+					visited[v] = true
+					reach(v)
+				}
+			}
+		}
+		reach(srcID)
+	}
+
+	sort.Strings(ordered)
+	for _, u := range ordered {
+		for _, v := range adj[u] {
+			if v == u {
+				lt := lockedNodes[u]
+				return []ProofItem{{
+					Kind:           "lock-order",
+					Name:           u,
+					Line:           lt.line,
+					Col:            lt.col,
+					Goal:           "acyclic lock acquisition order",
+					Status:         ProofDisproved,
+					Tactic:         "call_graph",
+					Detail:         "non-reentrant lock self-deadlock: " + u + " -> " + u,
+					Counterexample: u + " -> " + u,
+				}}
+			}
+		}
+	}
+
+	if len(ordered) < 2 {
+		return nil
+	}
+
 	state := make(map[string]int) // 0=unvisited, 1=visiting, 2=done
 	var stack []string
 	var cycle []string
@@ -2990,7 +3638,6 @@ func verifyLockOrdering(root *gotreesitter.Node, lang *gotreesitter.Language, sr
 		return false
 	}
 
-	sort.Strings(ordered)
 	for _, u := range ordered {
 		if state[u] == 0 {
 			if dfs(u) {
@@ -3011,6 +3658,18 @@ func verifyLockOrdering(root *gotreesitter.Node, lang *gotreesitter.Language, sr
 	}
 
 	first := lockedNodes[ordered[0]]
+	if hasIndirectOrExternal {
+		return []ProofItem{{
+			Kind:   "lock-order",
+			Name:   fmt.Sprintf("%d locked targets", len(ordered)),
+			Line:   first.line,
+			Col:    first.col,
+			Goal:   "acyclic lock acquisition order",
+			Status: ProofRuntime,
+			Tactic: "call_graph",
+			Detail: fmt.Sprintf("no cycle detected across %d locked functions/methods, but indirect/external calls exist", len(ordered)),
+		}}
+	}
 	return []ProofItem{{
 		Kind:   "lock-order",
 		Name:   fmt.Sprintf("%d locked targets", len(ordered)),
@@ -3027,24 +3686,21 @@ func verifyLockOrdering(root *gotreesitter.Node, lang *gotreesitter.Language, sr
 
 func ExportLean4(th theoremSpec, src []byte) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "theorem %s", th.name)
+	fmt.Fprintf(&b, "theorem %s", safeProofName(th.name))
 	for _, p := range th.params {
-		lt := "Int"
-		switch p.typ {
-		case "bool":
-			lt = "Bool"
-		case "string":
-			lt = "String"
-		}
-		fmt.Fprintf(&b, " (%s : %s)", p.name, lt)
+		fmt.Fprintf(&b, " (%s : %s)", safeProofName(p.name), exportLeanType(p.typ))
 	}
 	b.WriteString(" : ")
 	if len(th.requires) > 0 {
 		for _, r := range th.requires {
-			fmt.Fprintf(&b, "(%s) -> ", string(src[r.StartByte():r.EndByte()]))
+			fmt.Fprintf(&b, "(%s) → ", exportLeanExpr(string(src[r.StartByte():r.EndByte()])))
 		}
 	}
-	b.WriteString(string(src[th.goal.StartByte():th.goal.EndByte()]))
+	if th.goal == nil {
+		b.WriteString("False")
+	} else {
+		b.WriteString(exportLeanExpr(string(src[th.goal.StartByte():th.goal.EndByte()])))
+	}
 	b.WriteString(" := by\n  omega\n")
 	return b.String()
 }
@@ -3069,45 +3725,77 @@ func ExportSMTLIB2(th theoremSpec, lang *gotreesitter.Language, src []byte) stri
 	return b.String()
 }
 
+func smtEscapeString(s string) string {
+	return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
+}
+
 func exprToSMTLIB2(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte) string {
-	if n == nil {
-		return "true"
+	if n == nil || lang == nil {
+		return "(unsupported_expr)"
 	}
 	n = unwrapParensNode(n, lang)
+	if n == nil {
+		return "(unsupported_expr)"
+	}
 	switch n.Type(lang) {
-	case "true", "false", "int_literal", "identifier":
+	case "true", "false", "identifier":
 		return string(src[n.StartByte():n.EndByte()])
+	case "int_literal":
+		raw := strings.ReplaceAll(string(src[n.StartByte():n.EndByte()]), "_", "")
+		if v, ok := new(big.Int).SetString(raw, 0); ok {
+			if v.Sign() < 0 {
+				return "(- " + new(big.Int).Abs(v).String() + ")"
+			}
+			return v.String()
+		}
+		return "(unsupported_expr)"
+	case "interpreted_string_literal", "raw_string_literal":
+		s, err := strconv.Unquote(string(src[n.StartByte():n.EndByte()]))
+		if err != nil {
+			return "(unsupported_expr)"
+		}
+		return smtEscapeString(s)
 	case "unary_expression":
 		op := n.ChildByFieldName("operator", lang)
-		if op != nil && string(src[op.StartByte():op.EndByte()]) == "!" {
+		if op == nil {
+			return "(unsupported_expr)"
+		}
+		switch string(src[op.StartByte():op.EndByte()]) {
+		case "!":
 			return "(not " + exprToSMTLIB2(n.ChildByFieldName("operand", lang), lang, src) + ")"
-		}
-		if op != nil && string(src[op.StartByte():op.EndByte()]) == "-" {
+		case "-":
 			return "(- " + exprToSMTLIB2(n.ChildByFieldName("operand", lang), lang, src) + ")"
+		case "+":
+			return exprToSMTLIB2(n.ChildByFieldName("operand", lang), lang, src)
 		}
+		return "(unsupported_expr)"
 	case "binary_expression":
 		opNode := n.ChildByFieldName("operator", lang)
-		if opNode != nil {
-			op := string(src[opNode.StartByte():opNode.EndByte()])
-			smtOp := op
-			switch op {
-			case "&&":
-				smtOp = "and"
-			case "||":
-				smtOp = "or"
-			case "==":
-				smtOp = "="
-			case "!=":
-				return fmt.Sprintf("(distinct %s %s)",
-					exprToSMTLIB2(n.ChildByFieldName("left", lang), lang, src),
-					exprToSMTLIB2(n.ChildByFieldName("right", lang), lang, src))
-			}
-			return fmt.Sprintf("(%s %s %s)", smtOp,
-				exprToSMTLIB2(n.ChildByFieldName("left", lang), lang, src),
-				exprToSMTLIB2(n.ChildByFieldName("right", lang), lang, src))
+		if opNode == nil {
+			return "(unsupported_expr)"
 		}
+		op := string(src[opNode.StartByte():opNode.EndByte()])
+		l := exprToSMTLIB2(n.ChildByFieldName("left", lang), lang, src)
+		r := exprToSMTLIB2(n.ChildByFieldName("right", lang), lang, src)
+		switch op {
+		case "&&":
+			return fmt.Sprintf("(and %s %s)", l, r)
+		case "||":
+			return fmt.Sprintf("(or %s %s)", l, r)
+		case "==":
+			return fmt.Sprintf("(= %s %s)", l, r)
+		case "!=":
+			return fmt.Sprintf("(distinct %s %s)", l, r)
+		case "+", "-", "*", "<", "<=", ">", ">=":
+			return fmt.Sprintf("(%s %s %s)", op, l, r)
+		case "/":
+			return fmt.Sprintf("(ite (or (= %s 0) (and (>= %s 0) (> %s 0))) (div %s %s) (unsupported_expr))", r, l, r, l, r)
+		case "%":
+			return fmt.Sprintf("(ite (or (= %s 0) (and (>= %s 0) (> %s 0))) (mod %s %s) (unsupported_expr))", r, l, r, l, r)
+		}
+		return "(unsupported_expr)"
 	}
-	return string(src[n.StartByte():n.EndByte()])
+	return "(unsupported_expr)"
 }
 
 func verifyWithExternalProver(item ProofItem, th theoremSpec, opts VerifyOptions, lang *gotreesitter.Language, src []byte) ProofItem {
@@ -3134,10 +3822,20 @@ func verifyWithExternalProver(item ProofItem, th theoremSpec, opts VerifyOptions
 	}
 	defer os.RemoveAll(tmpDir)
 
+	isSMT := th.tactic == "z3" || strings.Contains(filepath.Base(resolved), "z3")
 	var filePath, content string
-	if th.tactic == "z3" || strings.Contains(filepath.Base(resolved), "z3") {
+	if isSMT {
 		filePath = filepath.Join(tmpDir, "goal.smt2")
-		content = ExportSMTLIB2(th, lang, src)
+		if opts.OverflowMode == string(OverflowBV64) {
+			content = exportTheoremSMTLIB2BV(th, lang, src)
+		} else {
+			content = ExportSMTLIB2(th, lang, src)
+		}
+		if strings.Contains(content, "unsupported_expr") || strings.Contains(content, "overflow_literal") {
+			item.Status = ProofSkipped
+			item.Detail = "goal contains expression or out-of-range literal unsupported by SMT-LIB2 export"
+			return item
+		}
 	} else {
 		filePath = filepath.Join(tmpDir, "Goal.lean")
 		content = ExportLean4(th, src)
@@ -3151,7 +3849,7 @@ func verifyWithExternalProver(item ProofItem, th theoremSpec, opts VerifyOptions
 	defer cancel()
 	outBytes, runErr := exec.CommandContext(ctx, resolved, filePath).CombinedOutput()
 	outStr := strings.TrimSpace(string(outBytes))
-	if th.tactic == "z3" {
+	if isSMT {
 		if runErr == nil && strings.HasPrefix(outStr, "unsat") {
 			item.Status = ProofProved
 			item.Detail = "proved unsat by external Z3 sidecar"

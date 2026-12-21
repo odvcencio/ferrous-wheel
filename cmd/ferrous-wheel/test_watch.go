@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"syscall"
@@ -42,16 +44,22 @@ func goTestFlagTakesValue(flag string) bool {
 }
 
 func parseTestArgs(args []string) (target string, goTestFlags []string, showHelp bool) {
+	target, goTestFlags, testBinArgs, showHelp := parseTestArgsSplit(args)
+	goTestFlags = append(goTestFlags, testBinArgs...)
+	return target, goTestFlags, showHelp
+}
+
+func parseTestArgsSplit(args []string) (target string, goTestFlags []string, testBinArgs []string, showHelp bool) {
 	target = "."
 	targetSet := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--" {
-			goTestFlags = append(goTestFlags, args[i+1:]...)
+			testBinArgs = append(testBinArgs, args[i+1:]...)
 			break
 		}
 		if isHelpFlag(arg) {
-			return "", nil, true
+			return "", nil, nil, true
 		}
 		if strings.HasPrefix(arg, "-") {
 			goTestFlags = append(goTestFlags, arg)
@@ -68,7 +76,7 @@ func parseTestArgs(args []string) (target string, goTestFlags []string, showHelp
 		}
 		goTestFlags = append(goTestFlags, arg)
 	}
-	return target, goTestFlags, false
+	return target, goTestFlags, testBinArgs, false
 }
 
 // runTestCLI implements `ferrous-wheel test [go test flags...] [dir|file_test.fw] [-- go test flags...]`.
@@ -76,13 +84,13 @@ func parseTestArgs(args []string) (target string, goTestFlags []string, showHelp
 // (mapping `foo_test.fw` -> `foo_fw_test.go` so `go test` recognizes test files)
 // and invokes `go test` with exact exit-code passthrough.
 func runTestCLI(args []string, stderr io.Writer) int {
-	target, goTestFlags, showHelp := parseTestArgs(args)
+	target, goTestFlags, testBinArgs, showHelp := parseTestArgsSplit(args)
 	if showHelp {
 		msg, _ := helpForCommand("test")
 		fmt.Fprint(os.Stdout, msg)
 		return 0
 	}
-	if err := runFWTest(target, goTestFlags); err != nil {
+	if err := runFWTest(target, goTestFlags, testBinArgs); err != nil {
 		var status *exitStatusError
 		if errors.As(err, &status) {
 			return status.code
@@ -93,7 +101,7 @@ func runTestCLI(args []string, stderr io.Writer) int {
 	return 0
 }
 
-func runFWTest(target string, goTestFlags []string) error {
+func runFWTest(target string, goTestFlags, testBinArgs []string) error {
 	signals := make(chan os.Signal, 2)
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(signals)
@@ -163,6 +171,23 @@ func runFWTest(target string, goTestFlags []string) error {
 			}
 		}
 	}
+	// Discover local .fw packages imported by *_test.fw files (which discoverFWPackage skips).
+	var testFiles []fwPackageFile
+	for _, f := range fwFiles {
+		if strings.HasSuffix(f.path, "_test.fw") {
+			testFiles = append(testFiles, f)
+		}
+	}
+	for _, tf := range testFiles {
+		if pkg, discoverErr := discoverFWImports(tf.path, tf.source, gobuild.Default); discoverErr == nil && pkg != nil {
+			for _, f := range pkg.files {
+				if !seenPaths[f.path] {
+					fwFiles = append(fwFiles, f)
+					seenPaths[f.path] = true
+				}
+			}
+		}
+	}
 
 	if len(fwFiles) == 0 {
 		return fmt.Errorf("no .fw files found in %s", target)
@@ -195,7 +220,17 @@ func runFWTest(target string, goTestFlags []string) error {
 		}
 	}
 
-	resultDefined, optionDefined := false, false
+	var combinedGo strings.Builder
+	type generics struct{ result, option bool }
+	defined := make(map[string]generics)
+	dirCounts := make(map[string]int, len(fwFiles))
+	for _, file := range fwFiles {
+		dirCounts[filepath.Dir(file.path)]++
+	}
+	multiFile := make(map[string]bool, len(dirCounts))
+	for d, count := range dirCounts {
+		multiFile[d] = len(fwFiles) > 1 || dirHasMultipleSourceFiles(d, count)
+	}
 	for i, file := range fwFiles {
 		isTestFile := strings.HasSuffix(file.path, "_test.fw")
 		var virtual string
@@ -215,9 +250,12 @@ func runFWTest(target string, goTestFlags []string) error {
 			}
 		}
 
+		fileDir := filepath.Dir(file.path)
+		have := defined[fileDir]
 		goCode, warnings, err := transpileSourceWithOptions(file.path, file.source, ferrouswheel.TranspileOptions{
-			OmitResultType: resultDefined,
-			OmitOptionType: optionDefined,
+			OmitResultType:   have.result,
+			OmitOptionType:   have.option,
+			MultiFilePackage: multiFile[fileDir],
 		})
 		if err != nil {
 			return err
@@ -226,9 +264,10 @@ func runFWTest(target string, goTestFlags []string) error {
 		if err != nil {
 			return fmt.Errorf("inspect generated Go for %s: %w", file.path, err)
 		}
-		resultDefined = resultDefined || res
-		optionDefined = optionDefined || opt
+		defined[fileDir] = generics{result: have.result || res, option: have.option || opt}
 		goCode = namespaceFWHelpers(goCode, i)
+		combinedGo.WriteString(goCode)
+		combinedGo.WriteByte('\n')
 		printWarnings(os.Stderr, warnings)
 
 		backing := filepath.Join(backingDir, fmt.Sprintf("test-src-%04d.go", i))
@@ -236,6 +275,17 @@ func runFWTest(target string, goTestFlags []string) error {
 			return fmt.Errorf("write generated Go for %s: %w", file.path, err)
 		}
 		replacements[virtual] = backing
+	}
+	if modulePath == "" {
+		extraMod, err := materializeEmbeddedRuntimePackages(stageDir, combinedGo.String())
+		if err != nil {
+			return err
+		}
+		if extraMod != "" {
+			if err := os.WriteFile(filepath.Join(stageDir, "go.mod"), []byte("module fwtest\n\ngo 1.25.0\n"+extraMod), 0o644); err != nil {
+				return fmt.Errorf("write temporary go.mod: %w", err)
+			}
+		}
 	}
 
 	overlayData, err := json.Marshal(struct {
@@ -252,6 +302,7 @@ func runFWTest(target string, goTestFlags []string) error {
 	cmdArgs := []string{"test", "-buildvcs=false", "-overlay=" + overlayPath}
 	cmdArgs = append(cmdArgs, goTestFlags...)
 	cmdArgs = append(cmdArgs, ".")
+	cmdArgs = append(cmdArgs, testBinArgs...)
 	cmd := exec.Command("go", cmdArgs...)
 	cmd.Dir = buildDir
 	cmd.Env = append(os.Environ(), "GOWORK=off")
@@ -282,8 +333,23 @@ func snapshotFWPath(path string) map[string]fileStamp {
 	if err != nil {
 		return stamps
 	}
+	isWatched := func(name string) bool {
+		return strings.HasSuffix(name, ".fw") || strings.HasSuffix(name, ".go")
+	}
 	if !info.IsDir() {
 		stamps[path] = fileStamp{modTime: info.ModTime().UnixNano(), size: info.Size()}
+		dir := filepath.Dir(path)
+		if entries, readErr := os.ReadDir(dir); readErr == nil {
+			for _, d := range entries {
+				if d.IsDir() || strings.HasPrefix(d.Name(), ".") || !isWatched(d.Name()) {
+					continue
+				}
+				p := filepath.Join(dir, d.Name())
+				if fi, statErr := d.Info(); statErr == nil {
+					stamps[p] = fileStamp{modTime: fi.ModTime().UnixNano(), size: fi.Size()}
+				}
+			}
+		}
 		return stamps
 	}
 	_ = filepath.WalkDir(path, func(p string, d os.DirEntry, err error) error {
@@ -296,7 +362,7 @@ func snapshotFWPath(path string) map[string]fileStamp {
 			}
 			return nil
 		}
-		if strings.HasSuffix(d.Name(), ".fw") {
+		if isWatched(d.Name()) {
 			if fi, statErr := d.Info(); statErr == nil {
 				stamps[p] = fileStamp{modTime: fi.ModTime().UnixNano(), size: fi.Size()}
 			}
@@ -318,8 +384,36 @@ func stampsChanged(prev, next map[string]fileStamp) bool {
 	return false
 }
 
-// runWatchWithPolicy runs a script or package immediately and re-runs whenever
-// any watched .fw file changes, until interrupted by SIGINT or SIGTERM.
+func runWatchCommand(ctx context.Context, cmd *exec.Cmd) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	prepareProcessGroup(cmd)
+	cmd.WaitDelay = 2 * time.Second
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	if err := postStartProcessGroup(cmd); err != nil {
+		killErr := cmd.Process.Kill()
+		waitErr := cmd.Wait()
+		return errors.Join(fmt.Errorf("attach process group: %w", err), killErr, waitErr)
+	}
+	defer func() {
+		_ = releaseProcessGroup(cmd)
+	}()
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		_ = killProcessGroup(cmd)
+		return <-done
+	}
+}
+
+// runWatchWithPolicy runs a script or package immediately and restarts whenever
+// any watched .fw or .go file changes, terminating any active run cleanly.
 func runWatchWithPolicy(path, cwd string, scriptArgs []string, check *loadedPolicy, stderr io.Writer) error {
 	if path == "-" {
 		return fmt.Errorf("--watch cannot be used with stdin (-)")
@@ -328,14 +422,73 @@ func runWatchWithPolicy(path, cwd string, scriptArgs []string, check *loadedPoli
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(signals)
 
-	execOnce := func() {
-		if err := runScriptWithPolicy(path, cwd, scriptArgs, check); err != nil {
-			printCommandError(stderr, err)
+	var activeCancel context.CancelFunc
+	var activeDone chan struct{}
+	stopActive := func() {
+		if activeCancel != nil {
+			activeCancel()
+			activeCancel = nil
 		}
+		if activeDone != nil {
+			<-activeDone
+			activeDone = nil
+		}
+	}
+	startRun := func() {
+		stopActive()
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		activeCancel = cancel
+		activeDone = done
+		go func() {
+			defer close(done)
+			staged, err := stageCLIInputWithPolicy(path, gobuild.Default, check)
+			if err != nil {
+				printCommandError(stderr, err)
+				return
+			}
+			defer staged.cleanup()
+			if err := staged.ensureBuildDir(); err != nil {
+				printCommandError(stderr, err)
+				return
+			}
+			bin := filepath.Join(staged.stageDir, "fwwatch")
+			if runtime.GOOS == "windows" {
+				bin += ".exe"
+			}
+			buildArgs := []string{"build", "-buildvcs=false"}
+			if staged.overlayPath != "" {
+				buildArgs = append(buildArgs, "-overlay="+staged.overlayPath)
+			}
+			buildArgs = append(buildArgs, "-o", bin, staged.targetBuildInput())
+			buildCmd := exec.Command("go", buildArgs...)
+			buildCmd.Dir = staged.buildDir
+			if staged.fwSourcePackage != nil {
+				buildCmd.Env = append(os.Environ(), "GOWORK=off")
+			}
+			buildCmd.Stdout = os.Stdout
+			buildCmd.Stderr = stderr
+			if err := runWatchCommand(ctx, buildCmd); err != nil {
+				if ctx.Err() == nil {
+					printCommandError(stderr, fmt.Errorf("go build: %w", err))
+				}
+				return
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			cmd := exec.Command(bin, scriptArgs...)
+			cmd.Dir = cwd
+			cmd.Stdout = os.Stdout
+			cmd.Stderr = stderr
+			if err := runWatchCommand(ctx, cmd); err != nil && ctx.Err() == nil {
+				printCommandError(stderr, scriptRunError(err))
+			}
+		}()
 	}
 
 	prev := snapshotFWPath(path)
-	execOnce()
+	startRun()
 
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
@@ -343,13 +496,15 @@ func runWatchWithPolicy(path, cwd string, scriptArgs []string, check *loadedPoli
 	for {
 		select {
 		case <-signals:
+			stopActive()
 			return nil
 		case <-ticker.C:
 			next := snapshotFWPath(path)
 			if stampsChanged(prev, next) {
 				prev = next
+				stopActive()
 				fmt.Fprintf(stderr, "[watch] change detected, re-running %s...\n", filepath.Base(path))
-				execOnce()
+				startRun()
 			}
 		}
 	}

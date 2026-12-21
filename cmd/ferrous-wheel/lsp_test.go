@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
 	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -701,5 +703,216 @@ theorem sample_int(x: int) requires x >= 0 proves double(x) >= 0 by decide
 	})
 	if hoverResp == nil || !strings.Contains(string(hoverResp.Result), "bounded-tested") {
 		t.Fatalf("expected bounded-tested hover badge, got %v", hoverResp)
+	}
+}
+
+func TestLSPCodeActionInlayHintAndJSONCompletion(t *testing.T) {
+	srv := newTestServer()
+	src := `package main
+
+fn double(x: int) -> int => x + x
+theorem sample_int(x: int) requires x >= 0 proves double(x) >= 0 by decide
+
+func demo() {
+	let mut count = 42
+	_ = count
+}
+`
+	uri := fileURI(filepath.Join(t.TempDir(), "actions.fw"))
+	srv.openDoc(uri, src)
+
+	// codeAction should offer "Remove unused mut" when range omits filter or covers line 6
+	caResp := srv.send("textDocument/codeAction", 201, map[string]interface{}{
+		"textDocument": map[string]string{"uri": uri},
+	})
+	if caResp == nil || !strings.Contains(string(caResp.Result), "Remove unused mut") {
+		t.Fatalf("expected Remove unused mut code action with omitted range, got %v", caResp)
+	}
+	caLineResp := srv.send("textDocument/codeAction", 203, map[string]interface{}{
+		"textDocument": map[string]string{"uri": uri},
+		"range": map[string]interface{}{
+			"start": map[string]int{"line": 6, "character": 0},
+			"end":   map[string]int{"line": 6, "character": 20},
+		},
+	})
+	if caLineResp == nil || !strings.Contains(string(caLineResp.Result), "Remove unused mut") {
+		t.Fatalf("expected Remove unused mut code action on line 6, got %v", caLineResp)
+	}
+	// Cursor at 0:0 must NOT dump line-6 actions
+	caZeroResp := srv.send("textDocument/codeAction", 204, map[string]interface{}{
+		"textDocument": map[string]string{"uri": uri},
+		"range": map[string]interface{}{
+			"start": map[string]int{"line": 0, "character": 0},
+			"end":   map[string]int{"line": 0, "character": 0},
+		},
+	})
+	if caZeroResp == nil || strings.Contains(string(caZeroResp.Result), "Remove unused mut") {
+		t.Fatalf("expected 0:0 range not to include line-6 code action, got %s", string(caZeroResp.Result))
+	}
+
+	// inlayHint should include inferred type for `count` and proof badge for `sample_int`
+	ihResp := srv.send("textDocument/inlayHint", 202, map[string]interface{}{
+		"textDocument": map[string]string{"uri": uri},
+		"range": map[string]interface{}{
+			"start": map[string]int{"line": 0, "character": 0},
+			"end":   map[string]int{"line": 10, "character": 0},
+		},
+	})
+	if ihResp == nil {
+		t.Fatal("nil inlayHint response")
+	}
+	ihStr := string(ihResp.Result)
+	if !strings.Contains(ihStr, ": int") || !strings.Contains(ihStr, "bounded") {
+		t.Fatalf("expected type and proof inlay hints, got %s", ihStr)
+	}
+
+	// cmd completion should document JSON(&dst) overload
+	foundJSON := false
+	for _, it := range fwCmdCompletionItems() {
+		if it.Label == "JSON" && strings.Contains(it.Detail, "dst any") {
+			foundJSON = true
+		}
+	}
+	if !foundJSON {
+		t.Fatalf("expected JSON(&dst) overload in fwCmdCompletionItems")
+	}
+}
+
+func TestLSPHardeningRegressions(t *testing.T) {
+	// 1. readLSPMessage: case-insensitive Content-Length and bounds checking.
+	body, err := readLSPMessage(bufio.NewReader(strings.NewReader("content-length: 2\r\n\r\n{}")))
+	if err != nil || string(body) != "{}" {
+		t.Fatalf("case-insensitive readLSPMessage = (%q, %v)", body, err)
+	}
+	for _, bad := range []string{
+		"Content-Length: 0\r\n\r\n",
+		"Content-Length: -4\r\n\r\n",
+		"Content-Length: abc\r\n\r\n",
+		fmt.Sprintf("Content-Length: %d\r\n\r\n", maxLSPContentLength+1),
+	} {
+		if _, err := readLSPMessage(bufio.NewReader(strings.NewReader(bad))); err == nil {
+			t.Fatalf("expected error for %q", bad)
+		}
+	}
+
+	// 2. UTF-16 <-> UTF-8 conversion and CRLF handling.
+	src := []byte("let s = \"😀\"; foo\r\nbar\r\n")
+	fooByte := uint32(strings.Index(string(src), "foo"))
+	pos := offsetToPositionUTF16(src, fooByte)
+	// "let s = \"" (9) + 😀 (2 UTF-16 units) + "\"; " (3) = 14
+	if pos.Line != 0 || pos.Character != 14 {
+		t.Fatalf("offsetToPositionUTF16 = %+v, want {Line:0 Character:14}", pos)
+	}
+	if back := positionUTF16ToByteOffset(src, pos); uint32(back) != fooByte {
+		t.Fatalf("positionUTF16ToByteOffset = %d, want %d", back, fooByte)
+	}
+	if got := wordAt(string(src), pos); got != "foo" {
+		t.Fatalf("wordAt UTF-16 pos = %q, want foo", got)
+	}
+	if got := wordAtPosition("abc\r", -1); got != "" {
+		t.Fatalf("expected negative col to return empty string, got %q", got)
+	}
+	if got := wordAt(string(src), position{Line: -1, Character: 0}); got != "" {
+		t.Fatalf("expected negative line to return empty string, got %q", got)
+	}
+	if got := nodeAtPosition(nil, position{Line: -1, Character: -1}); got != nil {
+		t.Fatalf("expected nil for negative nodeAtPosition")
+	}
+
+	// 3. Windows URI round-trip.
+	if got := uriForPath("C:\\work\\main.fw"); got != "file:///C:/work/main.fw" {
+		t.Fatalf("uriForPath windows = %q", got)
+	}
+	wantPath := "C:/work/main.fw"
+	if runtime.GOOS == "windows" {
+		wantPath = `C:\work\main.fw`
+	}
+	if got := filePathForURI("file:///C:/work/main.fw"); got != wantPath {
+		t.Fatalf("filePathForURI = %q, want %q", got, wantPath)
+	}
+	if got := filePathForURI("file:///c%3A/work/main.fw"); strings.ToLower(got) != strings.ToLower(wantPath) {
+		t.Fatalf("filePathForURI encoded = %q, want %q", got, wantPath)
+	}
+
+	// 4. Clean didOpen emits [] (not null), didClose clears diagnostics & lastDiags,
+	//    didChange uses last ContentChanges entry, and didChangeConfiguration accepts nested form.
+	var wire strings.Builder
+	srv := newLSPServer(&wire)
+	uri := "file:///clean.fw"
+	srv.handle(&jsonrpcMessage{
+		JSONRPC: "2.0",
+		Method:  "textDocument/didOpen",
+		Params:  json.RawMessage(fmt.Sprintf(`{"textDocument":{"uri":%q,"text":"package main\nfunc main(){}\n"}}`, uri)),
+	})
+	if strings.Contains(wire.String(), `"diagnostics":null`) || !strings.Contains(wire.String(), `"diagnostics":[]`) {
+		t.Fatalf("expected empty diagnostics array (never null), got: %s", wire.String())
+	}
+
+	// didChange with multiple entries uses the last one.
+	srv.handle(&jsonrpcMessage{
+		JSONRPC: "2.0",
+		Method:  "textDocument/didChange",
+		Params:  json.RawMessage(fmt.Sprintf(`{"textDocument":{"uri":%q},"contentChanges":[{"text":"BROKEN {{{"},{"text":"package main\nfunc ok(){}\n"}]}`, uri)),
+	})
+	srv.mu.Lock()
+	docText := srv.docs[uri].text
+	srv.mu.Unlock()
+	if !strings.Contains(docText, "func ok()") {
+		t.Fatalf("expected didChange to apply last entry, got %q", docText)
+	}
+
+	// Nested workspace/didChangeConfiguration updates mode and republishes open docs.
+	wire.Reset()
+	srv.handle(&jsonrpcMessage{
+		JSONRPC: "2.0",
+		Method:  "workspace/didChangeConfiguration",
+		Params:  json.RawMessage(`{"settings":{"ferrous-wheel":{"verify":{"overflowMode":"bv64"}}}}`),
+	})
+	srv.mu.Lock()
+	mode := srv.overflowMode
+	srv.mu.Unlock()
+	if mode != "bv64" {
+		t.Fatalf("expected overflowMode=bv64 from nested settings, got %q", mode)
+	}
+	if !strings.Contains(wire.String(), "textDocument/publishDiagnostics") {
+		t.Fatalf("expected diagnostics republished on config change, got %s", wire.String())
+	}
+
+	// Legacy flat settings.overflowMode also works.
+	srv.handle(&jsonrpcMessage{
+		JSONRPC: "2.0",
+		Method:  "workspace/didChangeConfiguration",
+		Params:  json.RawMessage(`{"settings":{"overflowMode":"checked"}}`),
+	})
+	srv.mu.Lock()
+	mode = srv.overflowMode
+	srv.mu.Unlock()
+	if mode != "checked" {
+		t.Fatalf("expected overflowMode=checked from flat settings, got %q", mode)
+	}
+
+	// didClose deletes lastDiags and emits empty diagnostics notification.
+	wire.Reset()
+	srv.handle(&jsonrpcMessage{
+		JSONRPC: "2.0",
+		Method:  "textDocument/didClose",
+		Params:  json.RawMessage(fmt.Sprintf(`{"textDocument":{"uri":%q}}`, uri)),
+	})
+	srv.mu.Lock()
+	_, hasDiag := srv.lastDiags[uri]
+	srv.mu.Unlock()
+	if hasDiag {
+		t.Fatal("expected lastDiags entry deleted on didClose")
+	}
+	if !strings.Contains(wire.String(), `"diagnostics":[]`) {
+		t.Fatalf("expected clear diagnostics notification on didClose, got %s", wire.String())
+	}
+
+	// Completion with negative line/col returns empty list safely.
+	id := json.RawMessage("300")
+	srv.openDoc(uri, "package main\n")
+	cResp := srv.completion(&id, uri, position{Line: -1, Character: -1})
+	if cResp == nil || string(cResp.Result) != "[]" {
+		t.Fatalf("expected [] for negative completion pos, got %+v", cResp)
 	}
 }

@@ -2,6 +2,7 @@ package ferrouswheel
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 
 	gotreesitter "github.com/odvcencio/gotreesitter"
@@ -61,21 +62,28 @@ type IRBlock struct {
 
 // IRFunc is a lowered SSA representation of a Ferrous Wheel function body.
 type IRFunc struct {
-	Name          string
-	Params        []proofParam
-	RetName       string
-	RetType       string
-	Blocks        []*IRBlock
-	Entry         int
-	Pure          bool
-	HasLoops      bool
-	HasRecursion  bool
-	Decreases     *gotreesitter.Node
-	DecreasesLine int
-	DecreasesCol  int
+	Name            string
+	Params          []proofParam
+	RetName         string
+	RetType         string
+	Blocks          []*IRBlock
+	Entry           int
+	Pure            bool
+	HasLoops        bool
+	HasRecursion    bool
+	HasIndirectCall bool
+	HasUnmodeled    bool
+	Decreases       *gotreesitter.Node
+	DecreasesLine   int
+	DecreasesCol    int
 	// internal metadata for loop/termination verification
 	loopMeta map[int]irLoopMeta
 	recCalls []irRecCall
+}
+
+type irGuard struct {
+	cond     *gotreesitter.Node
+	positive bool
 }
 
 type irLoopMeta struct {
@@ -93,7 +101,7 @@ type irRecCall struct {
 	args []*gotreesitter.Node
 	line int
 	col  int
-	path []*gotreesitter.Node // branch assumptions guarding the call
+	path []irGuard // branch assumptions guarding the call
 }
 
 func irText(n *gotreesitter.Node, src []byte) string {
@@ -306,30 +314,41 @@ func LowerFnToIR(sp *fnContractSpec, lang *gotreesitter.Language, src []byte) (*
 	}
 
 	calleeName := irBaseFnName(sp.name)
-	var scanRecCalls func(n *gotreesitter.Node, guards []*gotreesitter.Node)
-	scanRecCalls = func(n *gotreesitter.Node, guards []*gotreesitter.Node) {
+	paramNames := make(map[string]bool, len(sp.params))
+	for _, p := range sp.params {
+		paramNames[p.name] = true
+	}
+	var scanRecCalls func(n *gotreesitter.Node, guards []irGuard)
+	scanRecCalls = func(n *gotreesitter.Node, guards []irGuard) {
 		if n == nil {
 			return
 		}
 		if n.Type(lang) == "call_expression" {
 			fNode := n.ChildByFieldName("function", lang)
 			aNode := n.ChildByFieldName("arguments", lang)
-			if fNode != nil && irText(fNode, src) == calleeName {
-				fn.HasRecursion = true
-				pt := n.StartPoint()
-				var args []*gotreesitter.Node
-				if aNode != nil {
-					args = collectArgNodes(aNode)
+			if fNode != nil {
+				ft := irText(fNode, src)
+				if ft == calleeName {
+					fn.HasRecursion = true
+					pt := n.StartPoint()
+					var args []*gotreesitter.Node
+					if aNode != nil {
+						args = collectArgNodes(aNode)
+					}
+					cp := make([]irGuard, len(guards))
+					copy(cp, guards)
+					fn.recCalls = append(fn.recCalls, irRecCall{
+						node: n,
+						args: args,
+						line: int(pt.Row) + 1,
+						col:  int(pt.Column) + 1,
+						path: cp,
+					})
+				} else if fNode.Type(lang) == "identifier" && paramNames[ft] {
+					fn.HasIndirectCall = true
+				} else if fNode.Type(lang) == "selector_expression" || fNode.Type(lang) == "func_literal" {
+					fn.HasIndirectCall = true
 				}
-				cp := make([]*gotreesitter.Node, len(guards))
-				copy(cp, guards)
-				fn.recCalls = append(fn.recCalls, irRecCall{
-					node: n,
-					args: args,
-					line: int(pt.Row) + 1,
-					col:  int(pt.Column) + 1,
-					path: cp,
-				})
 			}
 		}
 		for i := 0; i < int(n.NamedChildCount()); i++ {
@@ -337,7 +356,24 @@ func LowerFnToIR(sp *fnContractSpec, lang *gotreesitter.Language, src []byte) (*
 		}
 	}
 
-	emitAssign := func(blk *IRBlock, env map[string]IRVal, name string, rhs *gotreesitter.Node, node *gotreesitter.Node) {
+	emitUnknown := func(blk *IRBlock, env map[string]IRVal, name string, node *gotreesitter.Node) {
+		if name == "" {
+			return
+		}
+		pt := node.StartPoint()
+		val := fresh(name)
+		blk.Insts = append(blk.Insts, IRInst{
+			Kind: IRCopy,
+			Dest: val,
+			Node: node,
+			Line: int(pt.Row) + 1,
+			Col:  int(pt.Column) + 1,
+			Note: irText(node, src),
+		})
+		env[name] = val
+	}
+
+	emitAssign := func(blk *IRBlock, env map[string]IRVal, name string, op string, rhs *gotreesitter.Node, node *gotreesitter.Node) {
 		if name == "" {
 			return
 		}
@@ -347,7 +383,34 @@ func LowerFnToIR(sp *fnContractSpec, lang *gotreesitter.Language, src []byte) (*
 		var args []string
 		var imm int64
 		hasImm := false
-		if v, c, ok := extractAffine(rhs, lang, src); ok {
+		if op == "+=" || op == "-=" {
+			if v, c, ok := extractAffine(rhs, lang, src); ok && v == "" {
+				if prev, hasPrev := env[name]; hasPrev {
+					if op == "-=" {
+						c = -c
+					}
+					if c == 0 {
+						kind = IRCopy
+						args = []string{prev.Name}
+					} else if c > 0 {
+						kind = IRAdd
+						args = []string{prev.Name, fmt.Sprintf("%d", c)}
+						imm = c
+						hasImm = true
+					} else {
+						kind = IRSub
+						if neg, okNeg := checkedNeg64(c); okNeg {
+							args = []string{prev.Name, fmt.Sprintf("%d", neg)}
+							imm = neg
+							hasImm = true
+						}
+					}
+				}
+			}
+		} else if op != "=" && op != ":=" {
+			// Unknown compound operator (*=, /=, %=, <<=, >>=, etc.): emit fresh unknown SSA version.
+			args = nil
+		} else if v, c, ok := extractAffine(rhs, lang, src); ok {
 			if v == "" {
 				kind = IRConst
 				imm = c
@@ -367,9 +430,13 @@ func LowerFnToIR(sp *fnContractSpec, lang *gotreesitter.Language, src []byte) (*
 					hasImm = true
 				} else {
 					kind = IRSub
-					args = []string{srcVal, fmt.Sprintf("%d", -c)}
-					imm = -c
-					hasImm = true
+					if neg, okNeg := checkedNeg64(c); okNeg {
+						args = []string{srcVal, fmt.Sprintf("%d", neg)}
+						imm = neg
+						hasImm = true
+					} else {
+						kind = IRCopy
+					}
 				}
 			}
 		} else if rhs != nil {
@@ -389,10 +456,13 @@ func LowerFnToIR(sp *fnContractSpec, lang *gotreesitter.Language, src []byte) (*
 		env[name] = val
 	}
 
-	var lowerBlock func(cur *IRBlock, env map[string]IRVal, node *gotreesitter.Node, guards []*gotreesitter.Node) (*IRBlock, map[string]IRVal, bool)
-	lowerBlock = func(cur *IRBlock, env map[string]IRVal, node *gotreesitter.Node, guards []*gotreesitter.Node) (*IRBlock, map[string]IRVal, bool) {
+	var lowerStmtList func(cur *IRBlock, env map[string]IRVal, stmts []*gotreesitter.Node, guards []irGuard) (*IRBlock, map[string]IRVal, bool)
+	lowerBlock := func(cur *IRBlock, env map[string]IRVal, node *gotreesitter.Node, guards []irGuard) (*IRBlock, map[string]IRVal, bool) {
 		if node == nil {
 			return cur, env, false
+		}
+		if node.Type(lang) == "if_statement" {
+			return lowerStmtList(cur, env, []*gotreesitter.Node{node}, guards)
 		}
 		if node.Type(lang) != "block" && node.Type(lang) != "statement_list" {
 			scanRecCalls(node, guards)
@@ -406,8 +476,9 @@ func LowerFnToIR(sp *fnContractSpec, lang *gotreesitter.Language, src []byte) (*
 			})
 			return cur, env, true
 		}
-
-		stmts := irFirstStmtList(node, lang)
+		return lowerStmtList(cur, env, irFirstStmtList(node, lang), guards)
+	}
+	lowerStmtList = func(cur *IRBlock, env map[string]IRVal, stmts []*gotreesitter.Node, guards []irGuard) (*IRBlock, map[string]IRVal, bool) {
 		for idx, st := range stmts {
 			isLast := idx == len(stmts)-1
 			switch st.Type(lang) {
@@ -421,16 +492,39 @@ func LowerFnToIR(sp *fnContractSpec, lang *gotreesitter.Language, src []byte) (*
 					scanRecCalls(vn, guards)
 				}
 				if nn != nil && vn != nil {
-					emitAssign(cur, env, irText(nn, src), vn, st)
+					emitAssign(cur, env, irText(nn, src), ":=", vn, st)
 				}
 			case "short_var_declaration", "assignment_statement":
-				left := irExtractFirstExpr(st.ChildByFieldName("left", lang), lang)
-				right := irExtractFirstExpr(st.ChildByFieldName("right", lang), lang)
-				if right != nil {
-					scanRecCalls(right, guards)
+				op := "="
+				if st.Type(lang) == "short_var_declaration" {
+					op = ":="
+				} else if opNode := st.ChildByFieldName("operator", lang); opNode != nil {
+					op = irText(opNode, src)
 				}
-				if left != nil && right != nil && left.Type(lang) == "identifier" {
-					emitAssign(cur, env, irText(left, src), right, st)
+				leftList := st.ChildByFieldName("left", lang)
+				right := irExtractFirstExpr(st.ChildByFieldName("right", lang), lang)
+				if st.ChildByFieldName("right", lang) != nil {
+					scanRecCalls(st.ChildByFieldName("right", lang), guards)
+				}
+				multiLHS := leftList != nil && leftList.Type(lang) == "expression_list" && leftList.NamedChildCount() > 1
+				if multiLHS {
+					fn.HasUnmodeled = true
+					for k := 0; k < int(leftList.NamedChildCount()); k++ {
+						el := leftList.NamedChild(k)
+						if el != nil && el.Type(lang) == "identifier" {
+							emitUnknown(cur, env, irText(el, src), st)
+						}
+					}
+					continue
+				}
+				left := irExtractFirstExpr(leftList, lang)
+				if left != nil && left.Type(lang) == "identifier" && right != nil {
+					emitAssign(cur, env, irText(left, src), op, right, st)
+				} else if left != nil {
+					fn.HasUnmodeled = true
+					if left.Type(lang) == "selector_expression" {
+						emitUnknown(cur, env, irText(left, src), st)
+					}
 				}
 			case "return_statement":
 				var expr *gotreesitter.Node
@@ -473,14 +567,20 @@ func LowerFnToIR(sp *fnContractSpec, lang *gotreesitter.Language, src []byte) (*
 					Note: irText(cond, src),
 				})
 				failEnv := irCopyEnv(env)
-				failBlk.Insts = append(failBlk.Insts, IRInst{Kind: IRAssume, Cond: cond, Note: "!( " + irText(cond, src) + " )"})
-				failGuards := append(append([]*gotreesitter.Node(nil), guards...), cond)
+				failBlk.Insts = append(failBlk.Insts, IRInst{Kind: IRAssume, Cond: cond, Note: "!(" + irText(cond, src) + ")"})
+				failGuards := append(append([]irGuard(nil), guards...), irGuard{cond: cond, positive: false})
 				lowerBlock(failBlk, failEnv, body, failGuards)
 
 				okBlk.Insts = append(okBlk.Insts, IRInst{Kind: IRAssume, Cond: cond, Note: irText(cond, src)})
-				guards = append(append([]*gotreesitter.Node(nil), guards...), cond)
+				guards = append(append([]irGuard(nil), guards...), irGuard{cond: cond, positive: true})
 				cur = okBlk
 			case "if_statement":
+				if init := st.ChildByFieldName("initializer", lang); init != nil {
+					fn.HasUnmodeled = true
+					for name := range collectMutatedVars(init, lang, src) {
+						emitUnknown(cur, env, name, init)
+					}
+				}
 				cond := st.ChildByFieldName("condition", lang)
 				cons := st.ChildByFieldName("consequence", lang)
 				alt := st.ChildByFieldName("alternative", lang)
@@ -504,22 +604,24 @@ func LowerFnToIR(sp *fnContractSpec, lang *gotreesitter.Language, src []byte) (*
 
 				thenEnv := irCopyEnv(env)
 				thenBlk.Insts = append(thenBlk.Insts, IRInst{Kind: IRAssume, Cond: cond, Note: irText(cond, src)})
-				thenEnd, thenOutEnv, thenTerm := lowerBlock(thenBlk, thenEnv, cons, append(append([]*gotreesitter.Node(nil), guards...), cond))
+				thenGuards := append(append([]irGuard(nil), guards...), irGuard{cond: cond, positive: true})
+				thenEnd, thenOutEnv, thenTerm := lowerBlock(thenBlk, thenEnv, cons, thenGuards)
 				if !thenTerm {
 					irConnect(thenEnd, joinBlk)
 				}
 
 				elseEnv := irCopyEnv(env)
-				var elseEnd *IRBlock = elseBlk
-				var elseOutEnv map[string]IRVal = elseEnv
+				elseBlk.Insts = append(elseBlk.Insts, IRInst{Kind: IRAssume, Cond: cond, Note: "!(" + irText(cond, src) + ")"})
+				elseGuards := append(append([]irGuard(nil), guards...), irGuard{cond: cond, positive: false})
+				elseEnd := elseBlk
+				elseOutEnv := elseEnv
 				elseTerm := false
 				if alt != nil {
-					elseBlk.Insts = append(elseBlk.Insts, IRInst{Kind: IRAssume, Cond: cond, Note: "!(" + irText(cond, src) + ")"})
 					if alt.Type(lang) == "if_statement" {
-						// Lower chained else-if inside elseBlk.
-						elseEnd, elseOutEnv, elseTerm = lowerBlock(elseBlk, elseEnv, alt, guards)
+						// Wrap single if_statement as a statement list so lowerBlock processes it cleanly.
+						elseEnd, elseOutEnv, elseTerm = lowerBlock(elseBlk, elseEnv, alt, elseGuards)
 					} else {
-						elseEnd, elseOutEnv, elseTerm = lowerBlock(elseBlk, elseEnv, alt, guards)
+						elseEnd, elseOutEnv, elseTerm = lowerBlock(elseBlk, elseEnv, alt, elseGuards)
 					}
 				}
 				if !elseTerm {
@@ -532,7 +634,13 @@ func LowerFnToIR(sp *fnContractSpec, lang *gotreesitter.Language, src []byte) (*
 				// Insert phi nodes for variables modified in either branch.
 				nextEnv := irCopyEnv(env)
 				if !thenTerm && !elseTerm {
-					for name, tv := range thenOutEnv {
+					names := make([]string, 0, len(thenOutEnv))
+					for name := range thenOutEnv {
+						names = append(names, name)
+					}
+					sort.Strings(names)
+					for _, name := range names {
+						tv := thenOutEnv[name]
 						ev, inElse := elseOutEnv[name]
 						if !inElse {
 							continue
@@ -552,8 +660,10 @@ func LowerFnToIR(sp *fnContractSpec, lang *gotreesitter.Language, src []byte) (*
 					}
 				} else if !thenTerm {
 					nextEnv = thenOutEnv
+					guards = thenGuards
 				} else {
 					nextEnv = elseOutEnv
+					guards = elseGuards
 				}
 				cur = joinBlk
 				env = nextEnv
@@ -579,8 +689,7 @@ func LowerFnToIR(sp *fnContractSpec, lang *gotreesitter.Language, src []byte) (*
 				if iterNode != nil && iterNode.Type(lang) == "range_expression" {
 					meta.startExpr = iterNode.ChildByFieldName("start", lang)
 					meta.endExpr = iterNode.ChildByFieldName("end", lang)
-					opTxt := irText(iterNode, src)
-					meta.inclusive = strings.Contains(opTxt, "..=")
+					meta.inclusive = rangeUpperOp(iterNode, lang, src) == "<="
 				}
 				fn.loopMeta[hdr.ID] = meta
 				for _, inv := range invs {
@@ -599,6 +708,9 @@ func LowerFnToIR(sp *fnContractSpec, lang *gotreesitter.Language, src []byte) (*
 					bodyEnv[meta.loopVar] = fresh(meta.loopVar)
 				}
 				lowerBlock(bodyBlk, bodyEnv, bodyNode, guards)
+				for name := range collectMutatedVars(bodyNode, lang, src) {
+					emitUnknown(exitBlk, env, name, st)
+				}
 				cur = exitBlk
 			case "for_statement":
 				fn.HasLoops = true
@@ -624,19 +736,28 @@ func LowerFnToIR(sp *fnContractSpec, lang *gotreesitter.Language, src []byte) (*
 					if ch == nil || ch.Type(lang) != "for_clause" {
 						continue
 					}
+					var initVar string
+					var initStart *gotreesitter.Node
 					if init := ch.ChildByFieldName("initializer", lang); init != nil && init.Type(lang) == "short_var_declaration" {
 						lhs := irExtractFirstExpr(init.ChildByFieldName("left", lang), lang)
 						rhs := irExtractFirstExpr(init.ChildByFieldName("right", lang), lang)
-						if lhs != nil && rhs != nil {
-							meta.loopVar = irText(lhs, src)
-							meta.startExpr = rhs
+						if lhs != nil && rhs != nil && lhs.Type(lang) == "identifier" {
+							initVar = irText(lhs, src)
+							initStart = rhs
 						}
 					}
-					if cond := ch.ChildByFieldName("condition", lang); cond != nil && cond.Type(lang) == "binary_expression" {
-						op := irText(cond.ChildByFieldName("operator", lang), src)
-						if op == "<" || op == "<=" {
-							meta.endExpr = cond.ChildByFieldName("right", lang)
-							meta.inclusive = op == "<="
+					meta.loopVar = initVar
+					upd := ch.ChildByFieldName("update", lang)
+					nonDecreasing := isNonDecreasingUpdate(upd, initVar, lang, src)
+					if initVar != "" && nonDecreasing {
+						meta.startExpr = initStart
+						if cond := ch.ChildByFieldName("condition", lang); cond != nil && cond.Type(lang) == "binary_expression" {
+							left := unwrapParensNode(cond.ChildByFieldName("left", lang), lang)
+							op := irText(cond.ChildByFieldName("operator", lang), src)
+							if left != nil && left.Type(lang) == "identifier" && irText(left, src) == initVar && (op == "<" || op == "<=") {
+								meta.endExpr = cond.ChildByFieldName("right", lang)
+								meta.inclusive = op == "<="
+							}
 						}
 					}
 				}
@@ -653,10 +774,25 @@ func LowerFnToIR(sp *fnContractSpec, lang *gotreesitter.Language, src []byte) (*
 					})
 				}
 				lowerBlock(bodyBlk, irCopyEnv(env), bodyNode, guards)
+				for name := range collectMutatedVars(bodyNode, lang, src) {
+					emitUnknown(exitBlk, env, name, st)
+				}
 				cur = exitBlk
+			case "break_statement", "continue_statement", "empty_statement":
+				fn.HasUnmodeled = true
+			case "inc_statement", "dec_statement":
+				fn.HasUnmodeled = true
+				for name := range collectMutatedVars(st, lang, src) {
+					emitUnknown(cur, env, name, st)
+				}
+			case "switch_statement", "expression_switch_statement", "type_switch_statement",
+				"select_statement", "defer_statement", "go_statement", "send_statement",
+				"labeled_statement", "goto_statement", "block":
+				fn.HasUnmodeled = true
+				scanRecCalls(st, guards)
 			default:
 				scanRecCalls(st, guards)
-				if isLast {
+				if isLast && (st.Type(lang) == "expression_statement" || isValueExprNodeType(st.Type(lang))) {
 					expr := st
 					if st.Type(lang) == "expression_statement" && st.NamedChildCount() > 0 {
 						expr = st.NamedChild(0)
@@ -722,12 +858,12 @@ func irBuildLoopDomain(sp *fnContractSpec, meta irLoopMeta, lang *gotreesitter.L
 	for _, req := range sp.requires {
 		entryDom.assumeExpr(req, lang, src, true)
 	}
-	if meta.loopVar != "" && meta.startExpr != nil {
-		irAssumeAffine(entryDom, meta.loopVar, meta.startExpr, lang, src)
-	}
+	// Build bodyDom independently so it never inherits entryDom's `loopVar == startExpr`.
 	bodyDom = entryDom.clone()
 	if meta.loopVar != "" && meta.startExpr != nil {
+		irAssumeAffine(entryDom, meta.loopVar, meta.startExpr, lang, src)
 		if sv, sc, ok := extractAffine(meta.startExpr, lang, src); ok {
+			// loopVar >= sv + sc  =>  sv - loopVar <= -sc
 			if sv == "" {
 				bodyDom.addDiff(boundsZeroNode, meta.loopVar, -sc)
 			} else {
@@ -748,7 +884,172 @@ func irBuildLoopDomain(sp *fnContractSpec, meta irLoopMeta, lang *gotreesitter.L
 			}
 		}
 	}
+	// Forget any variable mutated inside the loop body (other than the bounded loopVar).
+	for name := range collectMutatedVars(meta.body, lang, src) {
+		if name != meta.loopVar {
+			bodyDom.forgetVar(name)
+		}
+	}
 	return entryDom, bodyDom
+}
+
+func isNonDecreasingUpdate(upd *gotreesitter.Node, loopVar string, lang *gotreesitter.Language, src []byte) bool {
+	if upd == nil || loopVar == "" {
+		return false
+	}
+	switch upd.Type(lang) {
+	case "inc_statement":
+		if upd.NamedChildCount() > 0 {
+			el := upd.NamedChild(0)
+			return el != nil && el.Type(lang) == "identifier" && irText(el, src) == loopVar
+		}
+	case "assignment_statement":
+		lhs := irExtractFirstExpr(upd.ChildByFieldName("left", lang), lang)
+		rhs := irExtractFirstExpr(upd.ChildByFieldName("right", lang), lang)
+		op := irText(upd.ChildByFieldName("operator", lang), src)
+		if lhs == nil || lhs.Type(lang) != "identifier" || irText(lhs, src) != loopVar {
+			return false
+		}
+		if op == "+=" {
+			if v, c, ok := extractAffine(rhs, lang, src); ok && v == "" && c > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isValueExprNodeType(t string) bool {
+	switch t {
+	case "identifier", "int_literal", "true", "false", "binary_expression", "unary_expression",
+		"parenthesized_expression", "call_expression", "ternary_expression", "selector_expression",
+		"interpreted_string_literal", "raw_string_literal":
+		return true
+	}
+	return false
+}
+
+func hasPointerWriteOrAddrOf(root *gotreesitter.Node, lang *gotreesitter.Language, src []byte) bool {
+	found := false
+	var walk func(n *gotreesitter.Node)
+	walk = func(n *gotreesitter.Node) {
+		if n == nil || found {
+			return
+		}
+		switch n.Type(lang) {
+		case "unary_expression":
+			op := irText(n.ChildByFieldName("operator", lang), src)
+			if op == "&" {
+				found = true
+				return
+			}
+		case "assignment_statement":
+			left := n.ChildByFieldName("left", lang)
+			if left != nil {
+				for i := 0; i < int(left.NamedChildCount()); i++ {
+					el := unwrapParensNode(left.NamedChild(i), lang)
+					if el != nil && el.Type(lang) == "unary_expression" && irText(el.ChildByFieldName("operator", lang), src) == "*" {
+						found = true
+						return
+					}
+				}
+				ul := unwrapParensNode(left, lang)
+				if ul != nil && ul.Type(lang) == "unary_expression" && irText(ul.ChildByFieldName("operator", lang), src) == "*" {
+					found = true
+					return
+				}
+			}
+		}
+		for i := 0; i < int(n.NamedChildCount()); i++ {
+			walk(n.NamedChild(i))
+		}
+	}
+	walk(root)
+	return found
+}
+
+func collectMutatedVars(root *gotreesitter.Node, lang *gotreesitter.Language, src []byte) map[string]bool {
+	out := make(map[string]bool)
+	recordLHS := func(el *gotreesitter.Node) {
+		if el == nil {
+			return
+		}
+		el = unwrapParensNode(el, lang)
+		if el == nil {
+			return
+		}
+		switch el.Type(lang) {
+		case "identifier", "selector_expression":
+			out[irText(el, src)] = true
+		}
+	}
+	var walk func(n *gotreesitter.Node)
+	walk = func(n *gotreesitter.Node) {
+		if n == nil {
+			return
+		}
+		switch n.Type(lang) {
+		case "assignment_statement":
+			left := n.ChildByFieldName("left", lang)
+			if left != nil {
+				if left.Type(lang) == "expression_list" {
+					for i := 0; i < int(left.NamedChildCount()); i++ {
+						recordLHS(left.NamedChild(i))
+					}
+				} else {
+					recordLHS(left)
+				}
+			}
+		case "short_var_declaration":
+			left := n.ChildByFieldName("left", lang)
+			if left != nil {
+				if left.Type(lang) == "expression_list" {
+					for i := 0; i < int(left.NamedChildCount()); i++ {
+						recordLHS(left.NamedChild(i))
+					}
+				} else {
+					recordLHS(left)
+				}
+			}
+		case "inc_statement", "dec_statement":
+			if n.NamedChildCount() > 0 {
+				recordLHS(n.NamedChild(0))
+			}
+		}
+		for i := 0; i < int(n.NamedChildCount()); i++ {
+			walk(n.NamedChild(i))
+		}
+	}
+	walk(root)
+	return out
+}
+
+func collectReferencedIdents(n *gotreesitter.Node, lang *gotreesitter.Language, src []byte, out map[string]bool) {
+	if n == nil {
+		return
+	}
+	if n.Type(lang) == "identifier" {
+		out[irText(n, src)] = true
+		return
+	}
+	for i := 0; i < int(n.NamedChildCount()); i++ {
+		collectReferencedIdents(n.NamedChild(i), lang, src, out)
+	}
+}
+
+func nodeReferencesIdent(n *gotreesitter.Node, target string, lang *gotreesitter.Language, src []byte) bool {
+	if n == nil || target == "" {
+		return false
+	}
+	if n.Type(lang) == "identifier" && irText(n, src) == target {
+		return true
+	}
+	for i := 0; i < int(n.NamedChildCount()); i++ {
+		if nodeReferencesIdent(n.NamedChild(i), target, lang, src) {
+			return true
+		}
+	}
+	return false
 }
 
 // VerifyIRFunction checks loop invariants and recursive termination (decreases) clauses via boundsDomain.
@@ -758,13 +1059,26 @@ func VerifyIRFunction(fn *IRFunc, sp *fnContractSpec, lang *gotreesitter.Languag
 	}
 	var out []ProofItem
 
-	// 1. Loop invariants
-	for blkID, meta := range fn.loopMeta {
-		_ = blkID
+	// 1. Loop invariants (deterministic block ID order)
+	blkIDs := make([]int, 0, len(fn.loopMeta))
+	for id := range fn.loopMeta {
+		blkIDs = append(blkIDs, id)
+	}
+	sort.Ints(blkIDs)
+
+	paramSet := make(map[string]bool, len(sp.params))
+	for _, p := range sp.params {
+		paramSet[p.name] = true
+	}
+
+	for _, blkID := range blkIDs {
+		meta := fn.loopMeta[blkID]
 		if len(meta.invs) == 0 {
 			continue
 		}
+		ptrHazard := hasPointerWriteOrAddrOf(meta.body, lang, src)
 		entryDom, bodyDom := irBuildLoopDomain(sp, meta, lang, src)
+		mutated := collectMutatedVars(meta.body, lang, src)
 		for _, inv := range meta.invs {
 			pt := inv.StartPoint()
 			it := ProofItem{
@@ -774,6 +1088,55 @@ func VerifyIRFunction(fn *IRFunc, sp *fnContractSpec, lang *gotreesitter.Languag
 				Col:    int(pt.Column) + 1,
 				Goal:   irText(inv, src),
 				Tactic: "ssa_bounds",
+			}
+			if ptrHazard {
+				it.Status = ProofRuntime
+				it.Detail = "loop body contains pointer write or address-taking"
+				out = append(out, it)
+				continue
+			}
+			// Fail closed if any pre-loop variable referenced in inv/startExpr/endExpr
+			// was mutated or shadowed before the loop (so sp.requires may not apply to it).
+			stalePreLoop := false
+			refs := make(map[string]bool)
+			collectReferencedIdents(inv, lang, src, refs)
+			collectReferencedIdents(meta.startExpr, lang, src, refs)
+			collectReferencedIdents(meta.endExpr, lang, src, refs)
+			for refName := range refs {
+				if refName == meta.loopVar {
+					continue
+				}
+				if v, ok := meta.preDom[refName]; ok {
+					if v.Version != 0 || !paramSet[refName] {
+						stalePreLoop = true
+						break
+					}
+				} else if !paramSet[refName] {
+					stalePreLoop = true
+					break
+				}
+			}
+			if stalePreLoop {
+				it.Status = ProofRuntime
+				it.Detail = "loop invariant references pre-loop mutated or local variable"
+				out = append(out, it)
+				continue
+			}
+			refsMutated := false
+			for m := range mutated {
+				if m == meta.loopVar {
+					continue
+				}
+				if nodeReferencesIdent(inv, m, lang, src) {
+					refsMutated = true
+					break
+				}
+			}
+			if refsMutated {
+				it.Status = ProofRuntime
+				it.Detail = "loop invariant references mutated variable without proven preservation"
+				out = append(out, it)
+				continue
 			}
 			entrySt, entryDetail, entryCE := entryDom.checkExpr(inv, lang, src)
 			if entrySt == ProofDisproved {
@@ -803,7 +1166,7 @@ func VerifyIRFunction(fn *IRFunc, sp *fnContractSpec, lang *gotreesitter.Languag
 	}
 
 	// 2. Recursive termination (`decreases`)
-	if fn.Decreases != nil && fn.HasRecursion {
+	if fn.Decreases != nil && (fn.HasRecursion || fn.HasIndirectCall) {
 		it := ProofItem{
 			Kind:   "termination",
 			Name:   fn.Name,
@@ -812,10 +1175,23 @@ func VerifyIRFunction(fn *IRFunc, sp *fnContractSpec, lang *gotreesitter.Languag
 			Goal:   irText(fn.Decreases, src),
 			Tactic: "decreases",
 		}
+		if fn.HasIndirectCall {
+			it.Status = ProofRuntime
+			it.Detail = "function contains indirect call; termination cannot be statically verified"
+			out = append(out, it)
+			return out
+		}
 		mv, mc, mOK := extractAffine(fn.Decreases, lang, src)
 		if !mOK || mv == "" {
 			it.Status = ProofRuntime
 			it.Detail = "non-affine decreases measure"
+			out = append(out, it)
+			return out
+		}
+		// Reject/fail closed if measure variable is mutated inside the function body.
+		if sp.body != nil && collectMutatedVars(sp.body, lang, src)[mv] {
+			it.Status = ProofRuntime
+			it.Detail = fmt.Sprintf("decreases measure variable %s is mutated in function body", mv)
 			out = append(out, it)
 			return out
 		}
@@ -826,7 +1202,13 @@ func VerifyIRFunction(fn *IRFunc, sp *fnContractSpec, lang *gotreesitter.Languag
 			base.assumeExpr(req, lang, src, true)
 		}
 		mMin, hasMin, _, _ := base.interval(fn.Decreases, lang, src)
-		if hasMin && mMin < 0 {
+		if !hasMin {
+			it.Status = ProofRuntime
+			it.Detail = "cannot establish non-negative decreases measure"
+			out = append(out, it)
+			return out
+		}
+		if mMin < 0 {
 			it.Status = ProofDisproved
 			it.Detail = fmt.Sprintf("decreases measure can be negative (%d < 0)", mMin)
 			it.Counterexample = fmt.Sprintf("%s < 0", irText(fn.Decreases, src))
@@ -848,25 +1230,21 @@ func VerifyIRFunction(fn *IRFunc, sp *fnContractSpec, lang *gotreesitter.Languag
 			out = append(out, it)
 			return out
 		}
+		paramWidth, hasParamWidth := LookupIntWidth(sp.params[paramIdx].typ)
 
 		allDecreased := true
 		for _, rc := range fn.recCalls {
-			if paramIdx >= len(rc.args) {
+			arg := matchCallArgForParam(rc.args, sp.params, paramIdx, lang, src)
+			if arg == nil {
 				allDecreased = false
 				continue
-			}
-			arg := rc.args[paramIdx]
-			if arg != nil && arg.Type(lang) == "named_argument" {
-				arg = arg.ChildByFieldName("value", lang)
 			}
 			av, ac, aOK := extractAffine(arg, lang, src)
 			if !aOK || av != mv {
 				allDecreased = false
 				continue
 			}
-			// Measure(arg) = (mv + ac) + mc = mv + (ac + mc)
-			// Measure(param) = mv + mc
-			// Strictly decreasing iff ac < 0!
+			// Strictly decreasing iff ac < 0.
 			if ac >= 0 {
 				it.Status = ProofDisproved
 				it.Detail = fmt.Sprintf("recursive call at line %d does not strictly decrease %s (delta=%+d)", rc.line, mv, ac)
@@ -874,23 +1252,67 @@ func VerifyIRFunction(fn *IRFunc, sp *fnContractSpec, lang *gotreesitter.Languag
 				out = append(out, it)
 				return out
 			}
-			_ = mc
+			// Under call path guards, prove 0 <= measure(arg) < measure(param)
+			// and reject unsigned subtraction without proving arg cannot underflow.
+			callDom := base.clone()
+			for _, g := range rc.path {
+				callDom.assumeExpr(g.cond, lang, src, g.positive)
+			}
+			argMin, hasArgMin, _, _ := callDom.interval(arg, lang, src)
+			if hasParamWidth && !paramWidth.Signed {
+				if !hasArgMin || argMin < 0 {
+					allDecreased = false
+					continue
+				}
+			}
+			if !hasArgMin {
+				allDecreased = false
+				continue
+			}
+			measArgMin, okSum := checkedAdd64(argMin, mc)
+			if !okSum || measArgMin < 0 {
+				allDecreased = false
+				continue
+			}
 		}
 		if allDecreased && len(fn.recCalls) > 0 {
 			it.Status = ProofProved
-			if hasMin && mMin >= 0 {
-				it.Detail = fmt.Sprintf("measure %s >= %d and strictly decreases across %d recursive call(s)", irText(fn.Decreases, src), mMin, len(fn.recCalls))
-			} else {
-				it.Detail = fmt.Sprintf("measure %s strictly decreases across %d recursive call(s)", irText(fn.Decreases, src), len(fn.recCalls))
-			}
+			it.Detail = fmt.Sprintf("measure %s >= %d and strictly decreases across %d recursive call(s)", irText(fn.Decreases, src), mMin, len(fn.recCalls))
 		} else {
 			it.Status = ProofRuntime
-			it.Detail = "could not statically prove strict decrease for all recursive calls"
+			it.Detail = "could not statically prove 0 <= measure(arg) < measure(param) for all recursive calls"
 		}
 		out = append(out, it)
 	}
 
 	return out
+}
+
+func matchCallArgForParam(args []*gotreesitter.Node, params []proofParam, paramIdx int, lang *gotreesitter.Language, src []byte) *gotreesitter.Node {
+	if paramIdx < 0 || paramIdx >= len(params) {
+		return nil
+	}
+	targetName := params[paramIdx].name
+	hasNamed := false
+	for _, a := range args {
+		if a != nil && a.Type(lang) == "named_argument" {
+			hasNamed = true
+			if nn := a.ChildByFieldName("name", lang); nn != nil && irText(nn, src) == targetName {
+				return a.ChildByFieldName("value", lang)
+			}
+		}
+	}
+	if hasNamed {
+		// If positional args precede named args, allow matching positional index only if that slot isn't named.
+		if paramIdx < len(args) && args[paramIdx] != nil && args[paramIdx].Type(lang) != "named_argument" {
+			return args[paramIdx]
+		}
+		return nil
+	}
+	if paramIdx < len(args) {
+		return args[paramIdx]
+	}
+	return nil
 }
 
 // VerifyFnEnsuresViaIR checks an ensures clause across SSA-versioned CFG paths.
@@ -899,8 +1321,14 @@ func VerifyFnEnsuresViaIR(sp *fnContractSpec, ensuresNode *gotreesitter.Node, la
 	if sp == nil || ensuresNode == nil || sp.body == nil || lang == nil {
 		return ProofItem{}, false
 	}
+	if unmodeled, _ := hasUnmodeledEnsuresConstruct(sp.body, lang, src); unmodeled {
+		return ProofItem{}, false
+	}
 	fn, err := LowerFnToIR(sp, lang, src)
 	if err != nil {
+		return ProofItem{}, false
+	}
+	if fn.HasLoops || fn.HasUnmodeled {
 		return ProofItem{}, false
 	}
 	pt := ensuresNode.StartPoint()
@@ -915,14 +1343,22 @@ func VerifyFnEnsuresViaIR(sp *fnContractSpec, ensuresNode *gotreesitter.Node, la
 		EndByte:   ensuresNode.EndByte(),
 	}
 
-	// Propagate SSA-versioned bounds domains along the CFG DAG.
-	// Store per-block entry domains; on join blocks, intersect lower/upper facts relative to params/zero.
-	blockDom := make(map[int]*boundsDomain, len(fn.Blocks))
+	// Build reverse post-order (RPO) so predecessors are visited before join blocks.
+	rpo := irComputeRPO(fn)
 	entryDom := newBoundsDomain()
 	for _, req := range sp.requires {
 		entryDom.assumeExpr(req, lang, src, true)
 	}
-	blockDom[0] = entryDom
+	initLatest := make(map[string]string, len(sp.params))
+	for _, p := range sp.params {
+		ssaName := p.name + "_0"
+		initLatest[p.name] = ssaName
+		entryDom.addDiff(ssaName, p.name, 0)
+		entryDom.addDiff(p.name, ssaName, 0)
+	}
+
+	blockOutDom := make(map[int]*boundsDomain, len(fn.Blocks))
+	blockOutLatest := make(map[int]map[string]string, len(fn.Blocks))
 
 	type retOutcome struct {
 		status ProofStatus
@@ -931,53 +1367,67 @@ func VerifyFnEnsuresViaIR(sp *fnContractSpec, ensuresNode *gotreesitter.Node, la
 	}
 	var outcomes []retOutcome
 
-	// Track per-block SSA env of latest version per original variable name.
-	ssaToOrig := make(map[string]string)
-	for _, blk := range fn.Blocks {
-		dom, ok := blockDom[blk.ID]
-		if !ok {
-			continue
-		}
-		cur := dom.clone()
-		// Seed parameter aliases: x -> x_0
-		if blk.ID == 0 {
-			for _, p := range sp.params {
-				for _, in := range blk.Insts {
-					_ = in
-				}
-				ssaName := p.name + "_0"
-				ssaToOrig[ssaName] = p.name
-				cur.addDiff(ssaName, p.name, 0)
-				cur.addDiff(p.name, ssaName, 0)
-			}
-		}
+	for _, blkID := range rpo {
+		blk := fn.Blocks[blkID]
+		var cur *boundsDomain
+		var latest map[string]string
+		var predDoms []*boundsDomain
+		var predLatests []map[string]string
 
-		// Latest orig->ssa map for expression evaluation at return.
-		latest := make(map[string]string)
-		for ssa, orig := range ssaToOrig {
-			latest[orig] = ssa
+		if blkID == fn.Entry {
+			cur = entryDom.clone()
+			latest = make(map[string]string, len(initLatest))
+			for k, v := range initLatest {
+				latest[k] = v
+			}
+		} else {
+			for _, pid := range blk.Preds {
+				if pd, ok := blockOutDom[pid]; ok {
+					predDoms = append(predDoms, pd)
+					predLatests = append(predLatests, blockOutLatest[pid])
+				}
+			}
+			if len(predDoms) == 0 {
+				continue
+			}
+			if len(predDoms) == 1 {
+				cur = predDoms[0].clone()
+				latest = make(map[string]string, len(predLatests[0]))
+				for k, v := range predLatests[0] {
+					latest[k] = v
+				}
+			} else {
+				// Sound widening join across all reachable predecessors:
+				// take max upper bound for edges present in EVERY predecessor.
+				cur = joinBoundsDomains(predDoms)
+				latest = make(map[string]string)
+				for k, v := range predLatests[0] {
+					same := true
+					for i := 1; i < len(predLatests); i++ {
+						if predLatests[i][k] != v {
+							same = false
+							break
+						}
+					}
+					if same {
+						latest[k] = v
+					}
+				}
+			}
 		}
 
 		for _, in := range blk.Insts {
 			switch in.Kind {
 			case IRAssume:
 				if in.Cond != nil {
-					if strings.HasPrefix(in.Note, "!(") {
-						cur.assumeExpr(in.Cond, lang, src, false)
-					} else {
-						cur.assumeExpr(in.Cond, lang, src, true)
-					}
+					pos := !strings.HasPrefix(in.Note, "!(")
+					assumeExprSSA(cur, in.Cond, latest, lang, src, pos)
 				}
 			case IRConst:
-				ssaToOrig[in.Dest.Name] = in.Dest.OrigName
 				latest[in.Dest.OrigName] = in.Dest.Name
 				cur.addDiff(in.Dest.Name, boundsZeroNode, in.Imm)
 				cur.addDiff(boundsZeroNode, in.Dest.Name, -in.Imm)
-				// Also update orig name bound inside this path block.
-				cur.addDiff(in.Dest.OrigName, boundsZeroNode, in.Imm)
-				cur.addDiff(boundsZeroNode, in.Dest.OrigName, -in.Imm)
 			case IRCopy:
-				ssaToOrig[in.Dest.Name] = in.Dest.OrigName
 				latest[in.Dest.OrigName] = in.Dest.Name
 				if len(in.Args) == 1 {
 					srcName := in.Args[0]
@@ -985,7 +1435,9 @@ func VerifyFnEnsuresViaIR(sp *fnContractSpec, ensuresNode *gotreesitter.Node, la
 					cur.addDiff(srcName, in.Dest.Name, 0)
 					if mn, hasMn, mx, hasMx := cur.intervalIdent(srcName); hasMn || hasMx {
 						if hasMn {
-							cur.addDiff(boundsZeroNode, in.Dest.Name, -mn)
+							if neg, ok := checkedNeg64(mn); ok {
+								cur.addDiff(boundsZeroNode, in.Dest.Name, neg)
+							}
 						}
 						if hasMx {
 							cur.addDiff(in.Dest.Name, boundsZeroNode, mx)
@@ -993,42 +1445,56 @@ func VerifyFnEnsuresViaIR(sp *fnContractSpec, ensuresNode *gotreesitter.Node, la
 					}
 				}
 			case IRAdd:
-				ssaToOrig[in.Dest.Name] = in.Dest.OrigName
 				latest[in.Dest.OrigName] = in.Dest.Name
 				if len(in.Args) >= 1 && in.HasImm {
 					cur.addDiff(in.Dest.Name, in.Args[0], in.Imm)
-					cur.addDiff(in.Args[0], in.Dest.Name, -in.Imm)
+					if neg, ok := checkedNeg64(in.Imm); ok {
+						cur.addDiff(in.Args[0], in.Dest.Name, neg)
+					}
 				}
 			case IRSub:
-				ssaToOrig[in.Dest.Name] = in.Dest.OrigName
 				latest[in.Dest.OrigName] = in.Dest.Name
 				if len(in.Args) >= 1 && in.HasImm {
-					cur.addDiff(in.Dest.Name, in.Args[0], -in.Imm)
+					if neg, ok := checkedNeg64(in.Imm); ok {
+						cur.addDiff(in.Dest.Name, in.Args[0], neg)
+					}
 					cur.addDiff(in.Args[0], in.Dest.Name, in.Imm)
 				}
 			case IRPhi:
-				ssaToOrig[in.Dest.Name] = in.Dest.OrigName
 				latest[in.Dest.OrigName] = in.Dest.Name
-				// Compute tightest common difference bounds across phi inputs against all anchor nodes (zero + params).
+				if len(predDoms) == 0 || len(in.Args) == 0 {
+					continue
+				}
 				anchors := make([]string, 0, len(sp.params)+1)
 				anchors = append(anchors, boundsZeroNode)
 				for _, p := range sp.params {
 					anchors = append(anchors, p.name)
 				}
 				for _, anchor := range anchors {
-					// dest - anchor <= max_i(arg_i - anchor)
 					var maxUpper int64
-					haveAllUpper := len(in.Args) > 0
+					haveAllUpper := true
 					var maxLower int64
-					haveAllLower := len(in.Args) > 0
+					haveAllLower := true
 					for i, arg := range in.Args {
-						ub, okU := cur.upperDiff(arg, anchor)
+						var pd *boundsDomain
+						for _, cand := range predDoms {
+							if _, has := cand.nodes[arg]; has {
+								pd = cand
+								break
+							}
+						}
+						if pd == nil {
+							haveAllUpper = false
+							haveAllLower = false
+							break
+						}
+						ub, okU := pd.upperDiff(arg, anchor)
 						if !okU {
 							haveAllUpper = false
 						} else if i == 0 || ub > maxUpper {
 							maxUpper = ub
 						}
-						lb, okL := cur.upperDiff(anchor, arg)
+						lb, okL := pd.upperDiff(anchor, arg)
 						if !okL {
 							haveAllLower = false
 						} else if i == 0 || lb > maxLower {
@@ -1048,19 +1514,30 @@ func VerifyFnEnsuresViaIR(sp *fnContractSpec, ensuresNode *gotreesitter.Node, la
 					if v, c, ok := extractAffine(in.Node, lang, src); ok {
 						if v == "" {
 							retDom.addDiff("result", boundsZeroNode, c)
-							retDom.addDiff(boundsZeroNode, "result", -c)
+							if neg, okN := checkedNeg64(c); okN {
+								retDom.addDiff(boundsZeroNode, "result", neg)
+							}
 						} else {
 							target := v
 							if ssa, ok2 := latest[v]; ok2 {
 								target = ssa
+							} else {
+								// Variable has no unambiguous SSA binding; leave result unconstrained.
+								target = ""
 							}
-							retDom.addDiff("result", target, c)
-							retDom.addDiff(target, "result", -c)
+							if target != "" {
+								retDom.addDiff("result", target, c)
+								if neg, okN := checkedNeg64(c); okN {
+									retDom.addDiff(target, "result", neg)
+								}
+							}
 						}
 					} else {
-						mn, hasMn, mx, hasMx := retDom.interval(in.Node, lang, src)
+						mn, hasMn, mx, hasMx := intervalSSA(retDom, in.Node, latest, lang, src)
 						if hasMn {
-							retDom.addDiff(boundsZeroNode, "result", -mn)
+							if neg, okN := checkedNeg64(mn); okN {
+								retDom.addDiff(boundsZeroNode, "result", neg)
+							}
 						}
 						if hasMx {
 							retDom.addDiff("result", boundsZeroNode, mx)
@@ -1076,38 +1553,12 @@ func VerifyFnEnsuresViaIR(sp *fnContractSpec, ensuresNode *gotreesitter.Node, la
 			}
 		}
 
-		// Propagate to successors (joining domains by keeping facts common to all incoming predecessors).
-		for _, succID := range blk.Succs {
-			existing, seen := blockDom[succID]
-			if !seen {
-				blockDom[succID] = cur.clone()
-			} else {
-				// Merge SSA facts: keep every pair (u, v) using max weight across branches so phi nodes can read them.
-				// Note: distinct SSA names never conflict across branches!
-				cur.ensureClosed()
-				for name := range cur.nodes {
-					if _, has := existing.nodes[name]; !has && strings.Contains(name, "_") {
-						existing.node(name)
-					}
-				}
-				for uName, uID := range cur.nodes {
-					if !strings.Contains(uName, "_") {
-						continue
-					}
-					for vName, vID := range cur.nodes {
-						if uID == vID {
-							continue
-						}
-						if uID < len(cur.dist) && vID < len(cur.dist[uID]) {
-							if w := cur.dist[uID][vID]; w < boundsInf/2 {
-								existing.addDiff(uName, vName, w)
-							}
-						}
-					}
-				}
-				existing.closed = false
-			}
+		blockOutDom[blkID] = cur
+		cpLatest := make(map[string]string, len(latest))
+		for k, v := range latest {
+			cpLatest[k] = v
 		}
+		blockOutLatest[blkID] = cpLatest
 	}
 
 	if len(outcomes) == 0 {
@@ -1132,6 +1583,201 @@ func VerifyFnEnsuresViaIR(sp *fnContractSpec, ensuresNode *gotreesitter.Node, la
 	}
 	item.Status = ProofRuntime
 	return item, false
+}
+
+func irComputeRPO(fn *IRFunc) []int {
+	visited := make(map[int]bool, len(fn.Blocks))
+	var post []int
+	var dfs func(id int)
+	dfs = func(id int) {
+		if visited[id] || id < 0 || id >= len(fn.Blocks) {
+			return
+		}
+		visited[id] = true
+		for _, succ := range fn.Blocks[id].Succs {
+			dfs(succ)
+		}
+		post = append(post, id)
+	}
+	dfs(fn.Entry)
+	for i, j := 0, len(post)-1; i < j; i, j = i+1, j-1 {
+		post[i], post[j] = post[j], post[i]
+	}
+	return post
+}
+
+// joinBoundsDomains computes a sound widening join across all predecessor domains:
+// an edge (u -> v) is retained ONLY if present in ALL predecessors, with weight max(w_i).
+func joinBoundsDomains(preds []*boundsDomain) *boundsDomain {
+	out := newBoundsDomain()
+	if len(preds) == 0 {
+		return out
+	}
+	for _, pd := range preds {
+		pd.ensureClosed()
+	}
+	first := preds[0]
+	for uName, uID := range first.nodes {
+		for vName, vID := range first.nodes {
+			if uID == vID {
+				continue
+			}
+			if uID >= len(first.dist) || vID >= len(first.dist[uID]) {
+				continue
+			}
+			maxW := first.dist[uID][vID]
+			if maxW >= boundsInf/4 {
+				continue
+			}
+			allHave := true
+			for i := 1; i < len(preds); i++ {
+				w, ok := preds[i].upperDiff(uName, vName)
+				if !ok {
+					allHave = false
+					break
+				}
+				if w > maxW {
+					maxW = w
+				}
+			}
+			if allHave {
+				out.addDiff(uName, vName, maxW)
+			}
+		}
+	}
+	// Intersect constant disequalities.
+	for name, cset := range first.neqs {
+		for c := range cset {
+			allHave := true
+			for i := 1; i < len(preds); i++ {
+				if preds[i].neqs[name] == nil || !preds[i].neqs[name][c] {
+					allHave = false
+					break
+				}
+			}
+			if allHave {
+				out.addNeqConst(name, c)
+			}
+		}
+	}
+	// Intersect variable disequalities.
+	for pair := range first.neqVar {
+		allHave := true
+		for i := 1; i < len(preds); i++ {
+			if !preds[i].neqVar[pair] {
+				allHave = false
+				break
+			}
+		}
+		if allHave {
+			out.neqVar[pair] = true
+		}
+	}
+	return out
+}
+
+func resolveSSAName(name string, latest map[string]string) string {
+	if ssa, ok := latest[name]; ok && ssa != "" {
+		return ssa
+	}
+	return name
+}
+
+func assumeExprSSA(d *boundsDomain, n *gotreesitter.Node, latest map[string]string, lang *gotreesitter.Language, src []byte, positive bool) {
+	if n == nil || d == nil {
+		return
+	}
+	n = unwrapParensNode(n, lang)
+	switch n.Type(lang) {
+	case "unary_expression":
+		op := n.ChildByFieldName("operator", lang)
+		if op != nil && string(src[op.StartByte():op.EndByte()]) == "!" {
+			assumeExprSSA(d, n.ChildByFieldName("operand", lang), latest, lang, src, !positive)
+		}
+	case "binary_expression":
+		opNode := n.ChildByFieldName("operator", lang)
+		if opNode == nil {
+			return
+		}
+		op := string(src[opNode.StartByte():opNode.EndByte()])
+		left := n.ChildByFieldName("left", lang)
+		right := n.ChildByFieldName("right", lang)
+		if op == "&&" && positive {
+			assumeExprSSA(d, left, latest, lang, src, true)
+			assumeExprSSA(d, right, latest, lang, src, true)
+			return
+		}
+		if op == "||" && !positive {
+			assumeExprSSA(d, left, latest, lang, src, false)
+			assumeExprSSA(d, right, latest, lang, src, false)
+			return
+		}
+		if !positive {
+			op = negateRelOp(op)
+		}
+		v1, c1, ok1 := extractAffine(left, lang, src)
+		v2, c2, ok2 := extractAffine(right, lang, src)
+		if !ok1 || !ok2 {
+			return
+		}
+		u := boundsZeroNode
+		if v1 != "" {
+			u = resolveSSAName(v1, latest)
+		}
+		v := boundsZeroNode
+		if v2 != "" {
+			v = resolveSSAName(v2, latest)
+		}
+		rhs, ok := checkedSub64(c2, c1)
+		if !ok {
+			return
+		}
+		switch op {
+		case "<=":
+			d.addDiff(u, v, rhs)
+		case "<":
+			if r, ok := checkedSub64(rhs, 1); ok {
+				d.addDiff(u, v, r)
+			}
+		case ">=":
+			if r, ok := checkedNeg64(rhs); ok {
+				d.addDiff(v, u, r)
+			}
+		case ">":
+			if nr, ok := checkedNeg64(rhs); ok {
+				if r, ok2 := checkedSub64(nr, 1); ok2 {
+					d.addDiff(v, u, r)
+				}
+			}
+		case "==":
+			if nr, ok := checkedNeg64(rhs); ok {
+				d.addDiff(u, v, rhs)
+				d.addDiff(v, u, nr)
+			}
+		case "!=":
+			if v2 == "" {
+				d.addNeqConst(u, rhs)
+			} else if v1 == "" {
+				if nr, ok := checkedNeg64(rhs); ok {
+					d.addNeqConst(v, nr)
+				}
+			} else if c1 == c2 {
+				d.addNeqVar(u, v)
+			}
+		}
+	}
+}
+
+func intervalSSA(d *boundsDomain, n *gotreesitter.Node, latest map[string]string, lang *gotreesitter.Language, src []byte) (int64, bool, int64, bool) {
+	if n == nil || d == nil {
+		return 0, false, 0, false
+	}
+	n = unwrapParensNode(n, lang)
+	if n.Type(lang) == "identifier" {
+		name := resolveSSAName(string(src[n.StartByte():n.EndByte()]), latest)
+		return d.intervalIdent(name)
+	}
+	return d.interval(n, lang, src)
 }
 
 func (d *boundsDomain) intervalIdent(name string) (int64, bool, int64, bool) {

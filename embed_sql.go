@@ -200,12 +200,18 @@ func CollectSQLSchemas(root *gotreesitter.Node, lang *gotreesitter.Language, src
 					}
 					cname := strings.ToLower(toSnakeCase(text(fn)))
 					if tag := f.ChildByFieldName("tag", lang); tag != nil {
-						if unq, err := strconv.Unquote(strings.Trim(text(tag), "`")); err == nil {
-							_ = unq
-						} else if idx := strings.Index(text(tag), `db:"`); idx >= 0 {
-							rest := text(tag)[idx+4:]
+						rawTag := strings.Trim(text(tag), "`")
+						if unq, err := strconv.Unquote(rawTag); err == nil {
+							rawTag = unq
+						}
+						if idx := strings.Index(rawTag, `db:"`); idx >= 0 {
+							rest := rawTag[idx+4:]
 							if end := strings.IndexByte(rest, '"'); end > 0 {
-								cname = strings.ToLower(rest[:end])
+								colPart := strings.Split(rest[:end], ",")[0]
+								colPart = strings.TrimSpace(colPart)
+								if colPart != "" && colPart != "-" {
+									cname = strings.ToLower(colPart)
+								}
 							}
 						}
 					}
@@ -255,7 +261,35 @@ func extractSQLTemplateParams(raw string) (sqlText string, args []string, err er
 			i += 2
 			continue
 		}
+		if !inSQ && ch == '-' && i+1 < len(inner) && inner[i+1] == '-' {
+			start := i
+			i += 2
+			for i < len(inner) && inner[i] != '\n' {
+				i++
+			}
+			out.WriteString(inner[start:i])
+			continue
+		}
+		if !inSQ && ch == '/' && i+1 < len(inner) && inner[i+1] == '*' {
+			start := i
+			i += 2
+			for i+1 < len(inner) && !(inner[i] == '*' && inner[i+1] == '/') {
+				i++
+			}
+			if i+1 < len(inner) {
+				i += 2
+			} else {
+				i = len(inner)
+			}
+			out.WriteString(inner[start:i])
+			continue
+		}
 		if ch == '\'' {
+			if inSQ && i+1 < len(inner) && inner[i+1] == '\'' {
+				out.WriteString("''")
+				i += 2
+				continue
+			}
 			inSQ = !inSQ
 			out.WriteByte(ch)
 			i++
@@ -328,6 +362,14 @@ func tokenizeSQL(q string) ([]sqlTok, error) {
 			for i < len(q) && q[i] != '\n' {
 				i++
 			}
+			continue
+		}
+		if ch == '/' && i+1 < len(q) && q[i+1] == '*' {
+			end := strings.Index(q[i+2:], "*/")
+			if end < 0 {
+				return nil, fmt.Errorf("unterminated SQL block comment")
+			}
+			i += 2 + end + 2
 			continue
 		}
 		switch ch {
@@ -475,6 +517,8 @@ type sqlInListExpr struct {
 type sqlColRefExpr struct {
 	table string
 	col   string
+	isAgg bool
+	arg   string
 }
 
 type sqlLitExpr struct {
@@ -1061,7 +1105,7 @@ func (p *sqlParser) parsePrimaryExpr() (sqlExpr, error) {
 			if arg != "*" {
 				name += "_" + strings.ReplaceAll(arg, ".", "_")
 			}
-			return sqlColRefExpr{col: name}, nil
+			return sqlColRefExpr{col: name, isAgg: true, arg: arg}, nil
 		}
 		p.next()
 		first := strings.ToLower(tok.val)
@@ -1083,10 +1127,14 @@ func validateSQLAgainstSchemas(stmt *parsedSQLStmt, schemas map[string]*SQLTable
 		return nil
 	}
 	aliasToTable := make(map[string]*SQLTableSchema)
-	if tbl, ok := schemas[stmt.fromTable]; ok {
-		aliasToTable[stmt.fromTable] = tbl
-		if stmt.fromAlias != "" {
-			aliasToTable[stmt.fromAlias] = tbl
+	if stmt.fromTable != "" {
+		if tbl, ok := schemas[stmt.fromTable]; ok {
+			aliasToTable[stmt.fromTable] = tbl
+			if stmt.fromAlias != "" {
+				aliasToTable[stmt.fromAlias] = tbl
+			}
+		} else {
+			return fmt.Errorf("unknown table %q", stmt.fromTable)
 		}
 	}
 	for _, j := range stmt.joins {
@@ -1095,6 +1143,8 @@ func validateSQLAgainstSchemas(stmt *parsedSQLStmt, schemas map[string]*SQLTable
 			if j.alias != "" {
 				aliasToTable[j.alias] = tbl
 			}
+		} else {
+			return fmt.Errorf("unknown joined table %q", j.table)
 		}
 	}
 	if len(aliasToTable) == 0 {
@@ -1108,10 +1158,12 @@ func validateSQLAgainstSchemas(stmt *parsedSQLStmt, schemas map[string]*SQLTable
 		if dot := strings.IndexByte(ref, '.'); dot >= 0 {
 			ta := ref[:dot]
 			co := ref[dot+1:]
-			if tbl, ok := aliasToTable[ta]; ok {
-				if _, exists := tbl.ColMap[co]; !exists {
-					return fmt.Errorf("unknown column %q on table %q", co, tbl.Name)
-				}
+			tbl, ok := aliasToTable[ta]
+			if !ok {
+				return fmt.Errorf("unknown table qualifier %q", ta)
+			}
+			if _, exists := tbl.ColMap[co]; !exists {
+				return fmt.Errorf("unknown column %q on table %q", co, tbl.Name)
 			}
 			return nil
 		}
@@ -1164,6 +1216,20 @@ func validateSQLAgainstSchemas(stmt *parsedSQLStmt, schemas map[string]*SQLTable
 			return err
 		}
 	}
+	selectAliases := make(map[string]bool, len(stmt.items))
+	for _, it := range stmt.items {
+		if it.alias != "" {
+			selectAliases[strings.ToLower(it.alias)] = true
+		}
+	}
+	for _, ob := range stmt.orderBy {
+		if selectAliases[ob.col] {
+			continue
+		}
+		if err := checkCol(ob.col); err != nil {
+			return err
+		}
+	}
 	for _, c := range stmt.insertCols {
 		if err := checkCol(c); err != nil {
 			return err
@@ -1173,6 +1239,14 @@ func validateSQLAgainstSchemas(stmt *parsedSQLStmt, schemas map[string]*SQLTable
 		if err := checkCol(c); err != nil {
 			return err
 		}
+	}
+	if err := validateSQLExprCols(stmt.having, func(ref string) error {
+		if selectAliases[strings.ToLower(ref)] {
+			return nil
+		}
+		return checkCol(ref)
+	}); err != nil {
+		return err
 	}
 	return validateSQLExprCols(stmt.where, checkCol)
 }
@@ -1194,6 +1268,12 @@ func validateSQLExprCols(e sqlExpr, checkCol func(string) error) error {
 	case sqlInListExpr:
 		return checkCol(v.col)
 	case sqlColRefExpr:
+		if v.isAgg {
+			if v.arg == "" || v.arg == "*" {
+				return nil
+			}
+			return checkCol(v.arg)
+		}
 		name := v.col
 		if v.table != "" {
 			name = v.table + "." + v.col

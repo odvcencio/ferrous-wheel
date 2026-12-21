@@ -2,6 +2,7 @@ package ferrouswheel
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"unicode"
@@ -250,6 +251,24 @@ func (p *elioParser) readBracedBlock() (string, error) {
 	depth := 1
 	p.pos++
 	for !p.eof() && depth > 0 {
+		if strings.HasPrefix(p.s[p.pos:], "//") {
+			nl := strings.IndexByte(p.s[p.pos:], '\n')
+			if nl < 0 {
+				p.pos = len(p.s)
+			} else {
+				p.pos += nl + 1
+			}
+			continue
+		}
+		if strings.HasPrefix(p.s[p.pos:], "/*") {
+			end := strings.Index(p.s[p.pos+2:], "*/")
+			if end < 0 {
+				p.pos = len(p.s)
+			} else {
+				p.pos += 2 + end + 2
+			}
+			continue
+		}
 		switch p.s[p.pos] {
 		case '{':
 			depth++
@@ -337,9 +356,10 @@ func (p *elioParser) parseAttributes() (elioAttrSet, error) {
 			}
 			wg := [3]uint32{1, 1, 1}
 			for i, pt := range parts {
-				v, err := strconv.Atoi(strings.TrimSpace(pt))
-				if err != nil || v <= 0 {
-					return res, fmt.Errorf("invalid @workgroup dimension %q: must be > 0", strings.TrimSpace(pt))
+				s := strings.TrimSpace(pt)
+				v, err := strconv.ParseUint(s, 10, 64)
+				if err != nil || v == 0 || v > math.MaxUint32 {
+					return res, fmt.Errorf("invalid @workgroup dimension %q: must be in 1..%d", s, uint64(math.MaxUint32))
 				}
 				wg[i] = uint32(v)
 			}
@@ -452,17 +472,54 @@ func analyzeElioGather(spec *elioKernelSpec) {
 		reasons = append(reasons, fmt.Sprintf("kernel writes %d read_write buffers (%s); WebGL2 gather requires single output", len(outputs), strings.Join(outputs, ", ")))
 	}
 
-	body := spec.body
+	// Strip // line comments and /* ... */ block comments before scanning so comment words don't trigger false positives.
+	var stripped strings.Builder
+	for i := 0; i < len(spec.body); {
+		if i+1 < len(spec.body) && spec.body[i] == '/' && spec.body[i+1] == '/' {
+			for i < len(spec.body) && spec.body[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if i+1 < len(spec.body) && spec.body[i] == '/' && spec.body[i+1] == '*' {
+			i += 2
+			for i+1 < len(spec.body) && !(spec.body[i] == '*' && spec.body[i+1] == '/') {
+				if spec.body[i] == '\n' {
+					stripped.WriteByte('\n')
+				}
+				i++
+			}
+			if i+1 < len(spec.body) {
+				i += 2
+			} else {
+				i = len(spec.body)
+			}
+			continue
+		}
+		stripped.WriteByte(spec.body[i])
+		i++
+	}
+	body := stripped.String()
 	for _, tok := range []string{"atomicAdd(", "atomicSub(", "atomicMin(", "atomicMax(", "atomicExchange(", "atomicCompareExchangeWeak("} {
 		if strings.Contains(body, tok) {
 			reasons = append(reasons, "uses atomic operation "+strings.TrimSuffix(tok, "("))
 			break
 		}
 	}
-	if strings.Contains(body, "barrier") || strings.Contains(body, "workgroupBarrier") {
+	hasBarrier := strings.Contains(body, "workgroupBarrier(") || strings.Contains(body, "storageBarrier(") || strings.Contains(body, "barrier(")
+	if !hasBarrier {
+		for _, ln := range strings.Split(body, "\n") {
+			t := strings.TrimSpace(ln)
+			if t == "barrier;" || t == "barrier" {
+				hasBarrier = true
+				break
+			}
+		}
+	}
+	if hasBarrier {
 		reasons = append(reasons, "uses workgroup synchronization barrier")
 	}
-	if strings.Contains(body, "shared ") {
+	if strings.Contains(body, "workgroup<") || strings.Contains(body, "var<workgroup>") {
 		reasons = append(reasons, "uses workgroup shared memory")
 	}
 
@@ -488,34 +545,84 @@ func analyzeElioGather(spec *elioKernelSpec) {
 				if colon := strings.IndexByte(lhs, ':'); colon > 0 {
 					lhs = strings.TrimSpace(lhs[:colon])
 				}
-				rhs := strings.TrimSpace(rest[eq+1:])
-				if strings.Contains(rhs, gidParam) {
+				rhs := strings.TrimSpace(strings.TrimSuffix(rest[eq+1:], ";"))
+				// Restrict to direct aliases of gid / gid.x / gid.y / gid.z (no arithmetic/indexing).
+				if localIdxVars[rhs] {
 					localIdxVars[lhs] = true
 				}
 			}
 		}
 	}
 
-	// Check LHS slice writes to outputs: e.g. output[slot] = ...
+	// Check LHS slice writes to outputs: out[slot] = ..., out[slot] += ..., out[slot].x = ...
+	isIdentByte := func(c byte) bool {
+		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+	}
 	if len(outputs) == 1 {
 		outName := outputs[0]
+		pat := outName + "["
 		for _, ln := range lines {
 			l := strings.TrimSpace(ln)
-			if eq := strings.IndexByte(l, '='); eq > 0 && !strings.HasPrefix(l, "let ") && !strings.HasPrefix(l, "var ") && !strings.Contains(l[:eq], "==") && !strings.Contains(l[:eq], "!=") {
-				lhs := strings.TrimSpace(l[:eq])
-				if strings.HasPrefix(lhs, outName+"[") && strings.HasSuffix(lhs, "]") {
-					idxExpr := strings.TrimSpace(lhs[len(outName)+1 : len(lhs)-1])
-					usesLocal := false
-					for v := range localIdxVars {
-						if strings.Contains(idxExpr, v) {
-							usesLocal = true
+			if strings.HasPrefix(l, "let ") || strings.HasPrefix(l, "var ") {
+				continue
+			}
+			// Find assignment operators (=, +=, -=, *=, /=) while skipping ==, !=, <=, >=
+			eqIdx := -1
+			for i := 0; i < len(l); i++ {
+				if l[i] != '=' {
+					continue
+				}
+				if i+1 < len(l) && l[i+1] == '=' {
+					i++
+					continue
+				}
+				if i > 0 && (l[i-1] == '!' || l[i-1] == '<' || l[i-1] == '>') {
+					continue
+				}
+				eqIdx = i
+				break
+			}
+			if eqIdx <= 0 {
+				continue
+			}
+			lhs := strings.TrimSpace(l[:eqIdx])
+			// Strip compound assign operator char (+, -, *, /, &, |, ^) if present.
+			if len(lhs) > 0 && strings.ContainsRune("+-*/&|^", rune(lhs[len(lhs)-1])) {
+				lhs = strings.TrimSpace(lhs[:len(lhs)-1])
+			}
+			// Match outName[...] with a word boundary before outName.
+			searchStart := 0
+			for {
+				rel := strings.Index(lhs[searchStart:], pat)
+				if rel < 0 {
+					break
+				}
+				pos := searchStart + rel
+				if pos > 0 && isIdentByte(lhs[pos-1]) {
+					searchStart = pos + len(pat)
+					continue
+				}
+				rest := lhs[pos+len(pat):]
+				depth := 1
+				end := -1
+				for i := 0; i < len(rest); i++ {
+					if rest[i] == '[' {
+						depth++
+					} else if rest[i] == ']' {
+						depth--
+						if depth == 0 {
+							end = i
 							break
 						}
 					}
-					if !usesLocal {
-						reasons = append(reasons, fmt.Sprintf("scatter write %s[%s] does not index by %s", outName, idxExpr, gidParam))
+				}
+				if end > 0 {
+					idxExpr := strings.TrimSpace(rest[:end])
+					if strings.Contains(idxExpr, "[") || !localIdxVars[idxExpr] {
+						reasons = append(reasons, fmt.Sprintf("scatter write %s[%s] does not index directly by %s", outName, idxExpr, gidParam))
 					}
 				}
+				searchStart = pos + len(pat)
 			}
 		}
 	}
@@ -632,6 +739,15 @@ func elioTypeToMetal(typ string) string {
 
 func emitElioWGSL(s *elioKernelSpec) string {
 	var b strings.Builder
+	for _, c := range s.consts {
+		if !strings.HasSuffix(c, ";") {
+			c += ";"
+		}
+		fmt.Fprintf(&b, "%s\n", c)
+	}
+	if len(s.consts) > 0 {
+		b.WriteByte('\n')
+	}
 	for _, st := range s.structs {
 		fmt.Fprintf(&b, "struct %s {\n", st.name)
 		for _, f := range st.fields {
@@ -679,6 +795,12 @@ func emitElioWGSL(s *elioKernelSpec) string {
 func emitElioGLSL(s *elioKernelSpec) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "#version 450\nlayout(local_size_x = %d, local_size_y = %d, local_size_z = %d) in;\n\n", s.workgroup[0], s.workgroup[1], s.workgroup[2])
+	for _, c := range s.consts {
+		fmt.Fprintf(&b, "%s\n", rewriteElioConst(c, elioTypeToGLSL))
+	}
+	if len(s.consts) > 0 {
+		b.WriteByte('\n')
+	}
 	for _, st := range s.structs {
 		fmt.Fprintf(&b, "struct %s {\n", st.name)
 		for _, f := range st.fields {
@@ -873,9 +995,81 @@ func ExtractElioTarget(source []byte, target string) (string, error) {
 	return strings.Join(out, "\n"), nil
 }
 
+func rewriteElioConst(raw string, typeFn func(string) string) string {
+	s := strings.TrimSuffix(strings.TrimSpace(raw), ";")
+	if !strings.HasPrefix(s, "const ") {
+		return s + ";"
+	}
+	rest := strings.TrimSpace(strings.TrimPrefix(s, "const "))
+	eq := strings.IndexByte(rest, '=')
+	if eq <= 0 {
+		return s + ";"
+	}
+	lhs := strings.TrimSpace(rest[:eq])
+	rhs := strings.TrimSpace(rest[eq+1:])
+	if colon := strings.IndexByte(lhs, ':'); colon > 0 {
+		name := strings.TrimSpace(lhs[:colon])
+		typ := typeFn(strings.TrimSpace(lhs[colon+1:]))
+		return "const " + typ + " " + name + " = " + rhs + ";"
+	}
+	typ := "float"
+	if rhs == "true" || rhs == "false" {
+		typ = "bool"
+	} else if strings.HasSuffix(rhs, "u") {
+		typ = "uint"
+	} else if _, err := strconv.Atoi(rhs); err == nil {
+		typ = "int"
+	}
+	return "const " + typ + " " + lhs + " = " + rhs + ";"
+}
+
+func rewriteElioLineForMetal(line string) string {
+	if strings.HasPrefix(line, "for") {
+		for _, kw := range []string{"var ", "let "} {
+			if idx := strings.Index(line, kw); idx >= 0 {
+				after := line[idx+len(kw):]
+				if colon := strings.IndexByte(after, ':'); colon > 0 {
+					eq := strings.IndexByte(after, '=')
+					if eq > colon {
+						name := strings.TrimSpace(after[:colon])
+						typStr := elioTypeToMetal(strings.TrimSpace(after[colon+1 : eq]))
+						return line[:idx] + typStr + " " + name + " " + after[eq:]
+					}
+				}
+				return line[:idx] + "auto " + after
+			}
+		}
+		return line
+	}
+	isLet := strings.HasPrefix(line, "let ")
+	isVar := strings.HasPrefix(line, "var ")
+	if !isLet && !isVar {
+		return line
+	}
+	rest := strings.TrimSpace(line[4:])
+	eq := strings.IndexByte(rest, '=')
+	if eq <= 0 {
+		return line
+	}
+	lhs := strings.TrimSpace(rest[:eq])
+	rhs := strings.TrimSpace(rest[eq+1:])
+	if colon := strings.IndexByte(lhs, ':'); colon > 0 {
+		name := strings.TrimSpace(lhs[:colon])
+		typStr := elioTypeToMetal(strings.TrimSpace(lhs[colon+1:]))
+		return typStr + " " + name + " = " + rhs
+	}
+	return "auto " + lhs + " = " + rhs
+}
+
 func emitElioMetal(s *elioKernelSpec) string {
 	var b strings.Builder
 	b.WriteString("#include <metal_stdlib>\nusing namespace metal;\n\n")
+	for _, c := range s.consts {
+		fmt.Fprintf(&b, "%s\n", rewriteElioConst(c, elioTypeToMetal))
+	}
+	if len(s.consts) > 0 {
+		b.WriteByte('\n')
+	}
 	for _, st := range s.structs {
 		fmt.Fprintf(&b, "struct %s {\n", st.name)
 		for _, f := range st.fields {
@@ -884,8 +1078,7 @@ func emitElioMetal(s *elioKernelSpec) string {
 		b.WriteString("};\n\n")
 	}
 	var mParams []string
-	for _, bi := range s.bindings {
-		idx := bi.binding
+	for idx, bi := range s.bindings {
 		if bi.space == "uniform" {
 			mParams = append(mParams, fmt.Sprintf("constant %s& %s [[buffer(%d)]]", elioTypeToMetal(bi.typ), bi.name, idx))
 		} else if bi.access == "read_write" {
@@ -911,9 +1104,9 @@ func emitElioMetal(s *elioKernelSpec) string {
 		}
 		if l == "barrier;" || l == "barrier" {
 			l = "threadgroup_barrier(mem_flags::mem_threadgroup);"
+		} else {
+			l = rewriteElioLineForMetal(l)
 		}
-		l = strings.ReplaceAll(l, "let ", "auto ")
-		l = strings.ReplaceAll(l, "var ", "auto ")
 		fmt.Fprintf(&b, "\t%s\n", l)
 	}
 	b.WriteString("}\n")
