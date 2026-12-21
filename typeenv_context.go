@@ -813,7 +813,7 @@ func rangeValueType(env *TypeEnv, iterable *gotreesitter.Node, lang *gotreesitte
 		return Primitive("int")
 	}
 	iterType := resolveValueType(env, iterable, lang, src)
-	switch it := iterType.(type) {
+	switch it := unwrapNamedUnderlying(iterType).(type) {
 	case *SliceType:
 		return it.Elem
 	case *MapType:

@@ -272,33 +272,102 @@ func (e *TypeEnv) Resolve(n *gotreesitter.Node, lang *gotreesitter.Language, src
 				return &GenericType{Name: "Option"}, nil
 			}
 		}
-		fnType, err := e.Resolve(fn, lang, src)
-		if err != nil {
-			return nil, err
+		var fnType Type
+		var err error
+		var explicitTypeArgs []Type
+		if ta := field("type_arguments"); ta != nil && ta.NamedChildCount() >= 1 {
+			for i := 0; i < int(ta.NamedChildCount()); i++ {
+				if argT, aerr := e.resolveTypeExpr(ta.NamedChild(i), lang, src); aerr == nil {
+					explicitTypeArgs = append(explicitTypeArgs, argT)
+				}
+			}
 		}
-		// Type conversion (e.g., http.HandlerFunc(fn(w, r) { ... }))
-		if _, isNamed := fnType.(*NamedType); isNamed {
-			return fnType, nil
+		if fn.Type(lang) == "index_expression" && len(explicitTypeArgs) == 0 {
+			if op := fn.ChildByFieldName("operand", lang); op != nil {
+				if idx := fn.ChildByFieldName("index", lang); idx != nil {
+					if opFn, opErr := e.Resolve(op, lang, src); opErr == nil {
+						if ft, isFunc := opFn.(*FuncType); isFunc && len(ft.TypeParams) > 0 {
+							if argT, aerr := e.resolveTypeExpr(idx, lang, src); aerr == nil {
+								fnType = ft
+								explicitTypeArgs = []Type{argT}
+							}
+						}
+					}
+				}
+			}
+		}
+		if fnType == nil {
+			fnType, err = e.Resolve(fn, lang, src)
+			if err != nil {
+				if fn.Type(lang) == "identifier" {
+					if nt, terr := e.LookupType(text(fn)); terr == nil {
+						return nt, nil
+					}
+				}
+				return nil, err
+			}
+		}
+		// Type conversion (e.g., http.HandlerFunc(fn(w, r) { ... })) vs calling
+		// a variable/field whose named type has an underlying function type (e.g., Handler).
+		if named, isNamed := fnType.(*NamedType); isNamed {
+			if underlyingFn, isFunc := unwrapNamedUnderlying(named).(*FuncType); isFunc && e.isCallableValueExpr(fn, lang, src) {
+				fnType = underlyingFn
+			} else {
+				return fnType, nil
+			}
 		}
 		ft, ok := fnType.(*FuncType)
 		if !ok {
 			return nil, fmt.Errorf("%s is not callable", text(fn))
 		}
 		results := ft.Results
-		if ta := field("type_arguments"); ta != nil && ta.NamedChildCount() >= 1 {
-			var resolvedArgs []Type
-			for i := 0; i < int(ta.NamedChildCount()); i++ {
-				if argT, aerr := e.resolveTypeExpr(ta.NamedChild(i), lang, src); aerr == nil {
-					resolvedArgs = append(resolvedArgs, argT)
+		subst := make(map[string]Type)
+		if len(explicitTypeArgs) > 0 {
+			if len(ft.TypeParams) > 0 {
+				for i, tp := range ft.TypeParams {
+					if i < len(explicitTypeArgs) {
+						subst[tp] = explicitTypeArgs[i]
+					}
 				}
-			}
-			if len(resolvedArgs) > 0 {
+			} else {
 				substituted := make([]Type, len(results))
 				for i, r := range results {
-					substituted[i] = substituteCallType(r, resolvedArgs)
+					substituted[i] = substituteCallType(r, explicitTypeArgs)
 				}
 				results = substituted
 			}
+		}
+		if len(ft.TypeParams) > 0 {
+			tpSet := make(map[string]bool, len(ft.TypeParams))
+			missing := false
+			for _, tp := range ft.TypeParams {
+				tpSet[tp] = true
+				if _, bound := subst[tp]; !bound {
+					missing = true
+				}
+			}
+			if missing {
+				if args := field("arguments"); args != nil {
+					argIdx := 0
+					for i := 0; i < int(args.NamedChildCount()) && argIdx < len(ft.Params); i++ {
+						argNode := args.NamedChild(i)
+						if argNode == nil || argNode.Type(lang) == "comment" {
+							continue
+						}
+						if argT, aerr := e.Resolve(argNode, lang, src); aerr == nil && argT != nil {
+							inferTypeParamSubst(ft.Params[argIdx], argT, tpSet, subst)
+						}
+						argIdx++
+					}
+				}
+			}
+		}
+		if len(subst) > 0 {
+			substituted := make([]Type, len(results))
+			for i, r := range results {
+				substituted[i] = SubstituteTypeParams(r, subst)
+			}
+			results = substituted
 		}
 		switch len(results) {
 		case 0:
@@ -325,7 +394,7 @@ func (e *TypeEnv) Resolve(n *gotreesitter.Node, lang *gotreesitter.Language, src
 		if err != nil {
 			return nil, err
 		}
-		switch t := opType.(type) {
+		switch t := unwrapNamedUnderlying(opType).(type) {
 		case *SliceType:
 			return t.Elem, nil
 		case *MapType:
@@ -452,7 +521,7 @@ func (e *TypeEnv) Resolve(n *gotreesitter.Node, lang *gotreesitter.Language, src
 				indexType = Primitive("int")
 			}
 		} else if iterType, err := e.Resolve(iterable, lang, src); err == nil {
-			switch it := iterType.(type) {
+			switch it := unwrapNamedUnderlying(iterType).(type) {
 			case *SliceType:
 				elemType = it.Elem
 				if indexNode != nil {
@@ -562,6 +631,72 @@ func (e *TypeEnv) Resolve(n *gotreesitter.Node, lang *gotreesitter.Language, src
 
 	case "type_conversion_expression":
 		if typNode := field("type"); typNode != nil {
+			// Single-type-arg generic function calls like Identity[string]("hi")
+			// can be parsed as type_conversion_expression with a generic_type node.
+			if typNode.Type(lang) == "generic_type" {
+				if baseNode := typNode.ChildByFieldName("type", lang); baseNode != nil {
+					if argsNode := typNode.ChildByFieldName("type_arguments", lang); argsNode != nil && argsNode.NamedChildCount() >= 1 {
+						var baseTyp Type
+						switch baseNode.Type(lang) {
+						case "type_identifier", "identifier":
+							name := string(src[baseNode.StartByte():baseNode.EndByte()])
+							if v, verr := e.LookupVar(name); verr == nil {
+								baseTyp = v
+							} else if f, ferr := e.LookupFunc(name); ferr == nil {
+								baseTyp = f
+							}
+						case "qualified_type":
+							pNode := baseNode.ChildByFieldName("package", lang)
+							nNode := baseNode.ChildByFieldName("name", lang)
+							if pNode != nil && nNode != nil {
+								if f, ferr := e.LookupImportedFunc(string(src[pNode.StartByte():pNode.EndByte()]), string(src[nNode.StartByte():nNode.EndByte()])); ferr == nil {
+									baseTyp = f
+								}
+							}
+						default:
+							if bt, berr := e.Resolve(baseNode, lang, src); berr == nil {
+								baseTyp = bt
+							}
+						}
+						if ft, isFunc := baseTyp.(*FuncType); isFunc {
+							var typeArgs []Type
+							for i := 0; i < int(argsNode.NamedChildCount()); i++ {
+								if at, aerr := e.resolveTypeExpr(argsNode.NamedChild(i), lang, src); aerr == nil {
+									typeArgs = append(typeArgs, at)
+								}
+							}
+							results := ft.Results
+							if len(ft.TypeParams) > 0 && len(typeArgs) > 0 {
+								subst := make(map[string]Type, len(ft.TypeParams))
+								for i, tp := range ft.TypeParams {
+									if i < len(typeArgs) {
+										subst[tp] = typeArgs[i]
+									}
+								}
+								substituted := make([]Type, len(results))
+								for i, r := range results {
+									substituted[i] = SubstituteTypeParams(r, subst)
+								}
+								results = substituted
+							} else if len(typeArgs) > 0 {
+								substituted := make([]Type, len(results))
+								for i, r := range results {
+									substituted[i] = substituteCallType(r, typeArgs)
+								}
+								results = substituted
+							}
+							switch len(results) {
+							case 0:
+								return nil, fmt.Errorf("%s returns no value", string(src[baseNode.StartByte():baseNode.EndByte()]))
+							case 1:
+								return results[0], nil
+							default:
+								return &TupleType{Elems: results}, nil
+							}
+						}
+					}
+				}
+			}
 			return e.resolveTypeExpr(typNode, lang, src)
 		}
 		return nil, fmt.Errorf("incomplete type conversion")
@@ -825,7 +960,7 @@ func (e *TypeEnv) Resolve(n *gotreesitter.Node, lang *gotreesitter.Language, src
 			if err != nil {
 				return nil, err
 			}
-			switch it := iterType.(type) {
+			switch it := unwrapNamedUnderlying(iterType).(type) {
 			case *SliceType:
 				elemType = it.Elem
 				indexType = Primitive("int")
@@ -988,24 +1123,58 @@ func (e *TypeEnv) MustResolve(n *gotreesitter.Node, lang *gotreesitter.Language,
 	return typ, nil
 }
 
-// ResolveFieldAccess resolves the type of a field on a type.
+// ResolveFieldAccess resolves the type of a field or method on a type,
+// including promoted fields/methods from embedded structs and instantiated
+// generic struct fields/methods.
 func (e *TypeEnv) ResolveFieldAccess(objType Type, fieldName string) (Type, error) {
-	if ptr, ok := objType.(*PointerType); ok {
-		objType = ptr.Elem
-	}
 	var origNamed *NamedType
-	if named, ok := objType.(*NamedType); ok {
-		origNamed = named
+	seenNamed := make(map[*NamedType]bool)
+	for objType != nil {
+		if ptr, ok := objType.(*PointerType); ok {
+			objType = ptr.Elem
+			continue
+		}
+		named, ok := objType.(*NamedType)
+		if !ok {
+			break
+		}
+		if seenNamed[named] {
+			break
+		}
+		seenNamed[named] = true
+		if origNamed == nil {
+			origNamed = named
+		}
 		if fn, hasMethod := named.Methods[fieldName]; hasMethod {
 			return fn, nil
 		}
 		if named.Underlying == nil {
-			if fn, err := e.LookupFunc(named.Name + "." + fieldName); err == nil {
-				return fn, nil
+			if named.Pkg != "" && e != nil {
+				if imp, err := e.LookupImportedType(named.Pkg, named.Name); err == nil && imp != named {
+					objType = imp
+					continue
+				}
+			}
+			if named.Pkg == "" && e != nil {
+				if lt, ok := e.types[named.Name]; ok && lt != named {
+					objType = lt
+					continue
+				}
+				if st, err := e.LookupStruct(named.Name); err == nil {
+					objType = st
+					continue
+				}
+				if fn, err := e.LookupFunc(named.Name + "." + fieldName); err == nil {
+					return fn, nil
+				}
 			}
 			return nil, fmt.Errorf("cannot access field %s on unresolved named type %s", fieldName, named.String())
 		}
 		objType = named.Underlying
+	}
+	originPkg := ""
+	if origNamed != nil {
+		originPkg = origNamed.Pkg
 	}
 	switch t := objType.(type) {
 	case *InterfaceType:
@@ -1017,8 +1186,20 @@ func (e *TypeEnv) ResolveFieldAccess(objType Type, fieldName string) (Type, erro
 		if ft, ok := t.Fields[fieldName]; ok {
 			return ft, nil
 		}
-		if fn, err := e.LookupFunc(t.Name + "." + fieldName); err == nil {
-			return fn, nil
+		if originPkg == "" && e != nil {
+			if fn, err := e.LookupFunc(t.Name + "." + fieldName); err == nil {
+				return fn, nil
+			}
+		}
+		if fields := e.allStructFields(t, originPkg); len(fields) > 0 {
+			if ft, ok := fields[fieldName]; ok {
+				return ft, nil
+			}
+		}
+		if methods := e.allStructMethods(t, origNamed); len(methods) > 0 {
+			if fn, ok := methods[fieldName]; ok {
+				return fn, nil
+			}
 		}
 		return nil, fmt.Errorf("struct %s has no field %s", t.Name, fieldName)
 	case *EnumType:
@@ -1090,12 +1271,75 @@ func (e *TypeEnv) ResolveFieldAccess(objType Type, fieldName string) (Type, erro
 				}
 			}
 		}
-		if fn, err := e.LookupFunc(t.Name + "." + fieldName); err == nil {
-			return fn, nil
+		if e != nil {
+			var st *StructType
+			var genNamed *NamedType
+			genPkg := originPkg
+			if p, n, hasPkg := splitQualifiedTypeString(t.Name); hasPkg {
+				genPkg = p
+				if imp, err := e.LookupImportedType(p, n); err == nil {
+					if nt, ok := imp.(*NamedType); ok {
+						genNamed = nt
+					}
+					st = unwrapStructType(imp)
+				}
+			} else if originPkg != "" {
+				if imp, err := e.LookupImportedType(originPkg, t.Name); err == nil {
+					if nt, ok := imp.(*NamedType); ok {
+						genNamed = nt
+					}
+					st = unwrapStructType(imp)
+				}
+			}
+			if st == nil {
+				if s, err := e.LookupStruct(t.Name); err == nil {
+					st = s
+					genPkg = ""
+				}
+			}
+			if st != nil {
+				subst := make(map[string]Type, len(st.TypeParams))
+				for i, tp := range st.TypeParams {
+					if i < len(t.TypeParams) {
+						subst[tp] = t.TypeParams[i]
+					}
+				}
+				if fields := e.allStructFields(st, genPkg); len(fields) > 0 {
+					if ft, ok := fields[fieldName]; ok {
+						return SubstituteTypeParams(ft, subst), nil
+					}
+				}
+				if methods := e.allStructMethods(st, genNamed); len(methods) > 0 {
+					if fn, ok := methods[fieldName]; ok {
+						mSubst := subst
+						if len(mSubst) == 0 && len(fn.TypeParams) > 0 {
+							mSubst = make(map[string]Type, len(fn.TypeParams))
+							for i, tp := range fn.TypeParams {
+								if i < len(t.TypeParams) {
+									mSubst[tp] = t.TypeParams[i]
+								}
+							}
+						}
+						return SubstituteTypeParams(fn, mSubst), nil
+					}
+				}
+			}
+			if fn, err := e.LookupFunc(t.Name + "." + fieldName); err == nil {
+				if len(fn.TypeParams) > 0 && len(t.TypeParams) > 0 {
+					subst := make(map[string]Type, len(fn.TypeParams))
+					for i, tp := range fn.TypeParams {
+						if i < len(t.TypeParams) {
+							subst[tp] = t.TypeParams[i]
+						}
+					}
+					return SubstituteTypeParams(fn, subst), nil
+				}
+				return fn, nil
+			}
 		}
 		return nil, fmt.Errorf("type %s has no method %s", t.String(), fieldName)
 	default:
-		if origNamed != nil {
+		if origNamed != nil && originPkg == "" && e != nil {
 			if fn, err := e.LookupFunc(origNamed.Name + "." + fieldName); err == nil {
 				return fn, nil
 			}
@@ -1244,6 +1488,9 @@ func (e *TypeEnv) resolveTypeExpr(n *gotreesitter.Node, lang *gotreesitter.Langu
 		if en, err := e.LookupEnum(text); err == nil {
 			return &NamedType{Name: text, Underlying: en}, nil
 		}
+		if nt, err := e.LookupType(text); err == nil {
+			return nt, nil
+		}
 		return &NamedType{Name: text}, nil
 	case "qualified_type":
 		pkgNode := field(n, "package")
@@ -1360,6 +1607,95 @@ func (e *TypeEnv) resolveLambdaParams(params *gotreesitter.Node, lang *gotreesit
 		}
 	}
 	return types, nil
+}
+
+func (e *TypeEnv) isCallableValueExpr(fn *gotreesitter.Node, lang *gotreesitter.Language, src []byte) bool {
+	if fn == nil {
+		return false
+	}
+	switch fn.Type(lang) {
+	case "identifier":
+		_, err := e.LookupVar(string(src[fn.StartByte():fn.EndByte()]))
+		return err == nil
+	case "selector_expression":
+		op := fn.ChildByFieldName("operand", lang)
+		sel := fn.ChildByFieldName("field", lang)
+		if op != nil && sel != nil && op.Type(lang) == "identifier" {
+			pkgName := string(src[op.StartByte():op.EndByte()])
+			if _, localErr := e.LookupVar(pkgName); localErr != nil {
+				if _, impErr := e.LookupImportedType(pkgName, string(src[sel.StartByte():sel.EndByte()])); impErr == nil {
+					return false
+				}
+			}
+		}
+		return true
+	default:
+		return true
+	}
+}
+
+func inferTypeParamSubst(pattern, actual Type, tpSet map[string]bool, subst map[string]Type) {
+	if pattern == nil || actual == nil || len(tpSet) == 0 {
+		return
+	}
+	if u, ok := actual.(*UntypedConstType); ok {
+		actual = u.Default()
+		if actual == nil {
+			return
+		}
+	}
+	switch p := pattern.(type) {
+	case *TypeParamType:
+		if tpSet[p.Name] {
+			if _, bound := subst[p.Name]; !bound {
+				subst[p.Name] = actual
+			}
+		}
+	case *NamedType:
+		if p.Pkg == "" && tpSet[p.Name] {
+			if _, bound := subst[p.Name]; !bound {
+				subst[p.Name] = actual
+			}
+		}
+	case *PointerType:
+		if a, ok := actual.(*PointerType); ok {
+			inferTypeParamSubst(p.Elem, a.Elem, tpSet, subst)
+		}
+	case *SliceType:
+		if a, ok := actual.(*SliceType); ok {
+			inferTypeParamSubst(p.Elem, a.Elem, tpSet, subst)
+		}
+	case *MapType:
+		if a, ok := actual.(*MapType); ok {
+			inferTypeParamSubst(p.Key, a.Key, tpSet, subst)
+			inferTypeParamSubst(p.Value, a.Value, tpSet, subst)
+		}
+	case *ChanType:
+		if a, ok := actual.(*ChanType); ok {
+			inferTypeParamSubst(p.Elem, a.Elem, tpSet, subst)
+		}
+	case *GenericType:
+		if a, ok := actual.(*GenericType); ok && p.Name == a.Name {
+			for i := 0; i < len(p.TypeParams) && i < len(a.TypeParams); i++ {
+				inferTypeParamSubst(p.TypeParams[i], a.TypeParams[i], tpSet, subst)
+			}
+		}
+	case *FuncType:
+		if a, ok := actual.(*FuncType); ok {
+			for i := 0; i < len(p.Params) && i < len(a.Params); i++ {
+				inferTypeParamSubst(p.Params[i], a.Params[i], tpSet, subst)
+			}
+			for i := 0; i < len(p.Results) && i < len(a.Results); i++ {
+				inferTypeParamSubst(p.Results[i], a.Results[i], tpSet, subst)
+			}
+		}
+	case *TupleType:
+		if a, ok := actual.(*TupleType); ok {
+			for i := 0; i < len(p.Elems) && i < len(a.Elems); i++ {
+				inferTypeParamSubst(p.Elems[i], a.Elems[i], tpSet, subst)
+			}
+		}
+	}
 }
 
 func substituteCallType(t Type, args []Type) Type {

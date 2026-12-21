@@ -270,6 +270,8 @@ func (c *collector) visitNode(n *gotreesitter.Node) {
 	switch c.nodeType(n) {
 	case "function_declaration":
 		c.collectFunction(n)
+	case "method_declaration":
+		c.collectMethod(n)
 	case "fn_declaration":
 		c.collectFn(n)
 	case "type_declaration":
@@ -321,10 +323,11 @@ func (c *collector) collectOrphanedTypeDecls(n *gotreesitter.Node) {
 			typeNode := n.NamedChild(i + 2)
 			structNode := c.findStructType(typeNode)
 			if structNode != nil {
-				fields := c.extractStructFields(structNode)
+				fields, embedded := c.extractStructFields(structNode)
 				c.registerStruct(name, &StructType{
 					Name:       name,
 					Fields:     fields,
+					Embedded:   embedded,
 					Comparable: true,
 				}, nameNode)
 			}
@@ -360,13 +363,128 @@ func (c *collector) collectFunction(n *gotreesitter.Node) {
 	}
 	name := c.text(nameNode)
 
+	typeParams := c.extractTypeParams(c.childByField(n, "type_parameters"))
 	params := c.extractParamTypes(c.childByField(n, "parameters"))
 	results := c.extractResultTypes(c.childByField(n, "result"))
 
 	c.registerFunc(name, SymFunc, &FuncType{
-		Params:  params,
-		Results: results,
+		TypeParams: typeParams,
+		Params:     params,
+		Results:    results,
 	}, nameNode)
+}
+
+func (c *collector) collectMethod(n *gotreesitter.Node) {
+	nameNode := c.childByField(n, "name")
+	recvList := c.childByField(n, "receiver")
+	if nameNode == nil || recvList == nil {
+		return
+	}
+	recvName, recvTypeParams := c.extractReceiverInfo(recvList)
+	if recvName == "" {
+		return
+	}
+	methodName := c.text(nameNode)
+	fnTypeParams := mergeTypeParamNames(recvTypeParams, c.extractTypeParams(c.childByField(n, "type_parameters")))
+	params := c.extractParamTypes(c.childByField(n, "parameters"))
+	results := c.extractResultTypes(c.childByField(n, "result"))
+
+	c.registerFunc(recvName+"."+methodName, SymImpl, &FuncType{
+		TypeParams: fnTypeParams,
+		Params:     params,
+		Results:    results,
+	}, nameNode)
+}
+
+func (c *collector) extractReceiverInfo(recvList *gotreesitter.Node) (string, []string) {
+	for i := 0; i < int(recvList.NamedChildCount()); i++ {
+		param := recvList.NamedChild(i)
+		if param == nil || c.nodeType(param) != "parameter_declaration" {
+			continue
+		}
+		typeNode := c.childByField(param, "type")
+		if typeNode == nil {
+			continue
+		}
+		return c.extractGenericBaseAndParams(typeNode)
+	}
+	return "", nil
+}
+
+func (c *collector) extractGenericBaseAndParams(typeNode *gotreesitter.Node) (string, []string) {
+	for typeNode != nil && c.nodeType(typeNode) == "pointer_type" {
+		typeNode = typeNode.NamedChild(0)
+	}
+	if typeNode == nil {
+		return "", nil
+	}
+	if c.nodeType(typeNode) == "generic_type" {
+		baseNode := c.childByField(typeNode, "type")
+		argsNode := c.childByField(typeNode, "type_arguments")
+		base := c.text(baseNode)
+		var params []string
+		if argsNode != nil {
+			for i := 0; i < int(argsNode.NamedChildCount()); i++ {
+				if arg := argsNode.NamedChild(i); arg != nil {
+					txt := strings.TrimSpace(c.text(arg))
+					if txt != "" {
+						params = append(params, txt)
+					}
+				}
+			}
+		}
+		return base, params
+	}
+	txt := strings.TrimPrefix(strings.TrimSpace(c.text(typeNode)), "*")
+	if base, args, ok := splitGenericTypeString(txt); ok {
+		return base, args
+	}
+	return txt, nil
+}
+
+func (c *collector) extractTypeParams(tpList *gotreesitter.Node) []string {
+	if tpList == nil {
+		return nil
+	}
+	var params []string
+	for i := 0; i < int(tpList.NamedChildCount()); i++ {
+		decl := tpList.NamedChild(i)
+		if decl == nil || c.nodeType(decl) != "type_parameter_declaration" {
+			continue
+		}
+		for j := 0; j < int(decl.ChildCount()); j++ {
+			if decl.FieldNameForChild(j, c.lang) == "name" {
+				if nameNode := decl.Child(j); nameNode != nil {
+					name := strings.TrimSpace(c.text(nameNode))
+					if name != "" {
+						params = append(params, name)
+					}
+				}
+			}
+		}
+	}
+	return params
+}
+
+func mergeTypeParamNames(a, b []string) []string {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(a)+len(b))
+	seen := make(map[string]bool, len(a)+len(b))
+	for _, s := range a {
+		if s != "" && !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	for _, s := range b {
+		if s != "" && !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // collectFn extracts fn_declaration name, parameters (ignoring receiver self inside impl), and return types.
@@ -377,12 +495,14 @@ func (c *collector) collectFn(n *gotreesitter.Node) {
 	}
 	name := c.text(nameNode)
 
+	typeParams := c.extractTypeParams(c.childByField(n, "type_parameters"))
 	params := c.extractParamTypes(c.childByField(n, "parameters"))
 	results := c.extractResultTypes(c.childByField(n, "result"))
 
 	c.registerFunc(name, SymFunc, &FuncType{
-		Params:  params,
-		Results: results,
+		TypeParams: typeParams,
+		Params:     params,
+		Results:    results,
 	}, nameNode)
 }
 
@@ -583,7 +703,7 @@ func (c *collector) collectTypeDecl(n *gotreesitter.Node) {
 	for i := 0; i < int(n.NamedChildCount()); i++ {
 		child := n.NamedChild(i)
 		nt := c.nodeType(child)
-		if nt == "type_spec" {
+		if nt == "type_spec" || nt == "type_alias" {
 			c.collectTypeSpec(child)
 		}
 	}
@@ -596,25 +716,82 @@ func (c *collector) collectTypeSpec(n *gotreesitter.Node) {
 		return
 	}
 	name := c.text(nameNode)
+	typeParams := c.extractTypeParams(c.childByField(n, "type_parameters"))
 
 	switch c.nodeType(typeNode) {
 	case "struct_type":
-		fields := c.extractStructFields(typeNode)
+		fields, embedded := c.extractStructFields(typeNode)
 		c.registerStruct(name, &StructType{
 			Name:       name,
 			Fields:     fields,
+			Embedded:   embedded,
+			TypeParams: typeParams,
 			Comparable: true, // default; refined later by deeper analysis
 		}, nameNode)
 	case "interface_type":
-		c.registerSymbol(name, SymStruct, &NamedType{Name: name, Underlying: &InterfaceType{}}, nameNode)
+		iface, embeds := c.extractInterfaceType(name, typeNode)
+		if len(embeds) > 0 {
+			if c.env.ifaceEmbeds == nil {
+				c.env.ifaceEmbeds = make(map[string][]string)
+			}
+			c.env.ifaceEmbeds[name] = embeds
+		}
+		nt := &NamedType{Name: name, Underlying: iface}
+		c.env.RegisterType(name, nt)
+		c.registerSymbol(name, SymStruct, nt, nameNode)
+	case "function_type":
+		params := c.extractParamTypes(c.childByField(typeNode, "parameters"))
+		results := c.extractResultTypes(c.childByField(typeNode, "result"))
+		nt := &NamedType{Name: name, Underlying: &FuncType{Params: params, Results: results}}
+		c.env.RegisterType(name, nt)
+		c.registerSymbol(name, SymStruct, nt, nameNode)
 	default:
 		if pt := parseTypeString(c.text(typeNode)); pt != nil {
-			switch pt.(type) {
-			case *PointerType, *InterfaceType:
-				c.registerSymbol(name, SymStruct, &NamedType{Name: name, Underlying: pt}, nameNode)
+			nt := &NamedType{Name: name, Underlying: pt}
+			c.env.RegisterType(name, nt)
+			c.registerSymbol(name, SymStruct, nt, nameNode)
+		}
+	}
+}
+
+func (c *collector) extractInterfaceType(name string, ifaceNode *gotreesitter.Node) (*InterfaceType, []string) {
+	methods := make(map[string]*FuncType)
+	var embeds []string
+	for i := 0; i < int(ifaceNode.NamedChildCount()); i++ {
+		child := ifaceNode.NamedChild(i)
+		if child == nil {
+			continue
+		}
+		switch c.nodeType(child) {
+		case "method_elem", "method_spec":
+			mNameNode := c.childByField(child, "name")
+			if mNameNode == nil {
+				continue
+			}
+			mName := c.text(mNameNode)
+			params := c.extractParamTypes(c.childByField(child, "parameters"))
+			results := c.extractResultTypes(c.childByField(child, "result"))
+			methods[mName] = &FuncType{Params: params, Results: results}
+		case "type_elem":
+			// Only collect embedded interface names (skip union/approximation constraints like ~int | ~string).
+			txt := strings.TrimSpace(c.text(child))
+			if txt == "" || strings.ContainsAny(txt, "|~") {
+				continue
+			}
+			if child.NamedChildCount() == 1 {
+				inner := child.NamedChild(0)
+				innerType := c.nodeType(inner)
+				if innerType == "type_identifier" || innerType == "qualified_type" {
+					embeds = append(embeds, strings.TrimSpace(c.text(inner)))
+					continue
+				}
+			}
+			if !strings.ContainsAny(txt, "[]*(){} ,") {
+				embeds = append(embeds, txt)
 			}
 		}
 	}
+	return &InterfaceType{Name: name, Methods: methods}, embeds
 }
 
 func (c *collector) collectFWStruct(n *gotreesitter.Node) {
@@ -623,6 +800,7 @@ func (c *collector) collectFWStruct(n *gotreesitter.Node) {
 		return
 	}
 	name := c.text(nameNode)
+	typeParams := c.extractTypeParams(c.childByField(n, "type_parameters"))
 	fields := make(map[string]Type)
 	for i := 0; i < int(n.NamedChildCount()); i++ {
 		child := n.NamedChild(i)
@@ -641,40 +819,44 @@ func (c *collector) collectFWStruct(n *gotreesitter.Node) {
 	c.registerStruct(name, &StructType{
 		Name:       name,
 		Fields:     fields,
+		TypeParams: typeParams,
 		Comparable: true,
 	}, nameNode)
 }
 
 // extractStructFields walks a struct_type's field_declaration_list.
-func (c *collector) extractStructFields(structNode *gotreesitter.Node) map[string]Type {
+// Returns the field map (including anonymous embedded fields under their promoted
+// Go type name) and the list of embedded type names.
+func (c *collector) extractStructFields(structNode *gotreesitter.Node) (map[string]Type, []string) {
 	fields := make(map[string]Type)
+	var embedded []string
 	// struct_type -> "struct" field_declaration_list
 	// field_declaration_list -> { field_declaration* }
 	for i := 0; i < int(structNode.NamedChildCount()); i++ {
 		child := structNode.NamedChild(i)
 		if c.nodeType(child) == "field_declaration_list" {
-			c.extractFieldsFromList(child, fields)
+			c.extractFieldsFromList(child, fields, &embedded)
 			break
 		}
 	}
-	return fields
+	return fields, embedded
 }
 
-func (c *collector) extractFieldsFromList(listNode *gotreesitter.Node, fields map[string]Type) {
+func (c *collector) extractFieldsFromList(listNode *gotreesitter.Node, fields map[string]Type, embedded *[]string) {
 	for i := 0; i < int(listNode.NamedChildCount()); i++ {
 		child := listNode.NamedChild(i)
 		if c.nodeType(child) == "field_declaration" {
-			c.extractField(child, fields)
+			c.extractField(child, fields, embedded)
 		}
 	}
 }
 
-func (c *collector) extractField(fieldNode *gotreesitter.Node, fields map[string]Type) {
+func (c *collector) extractField(fieldNode *gotreesitter.Node, fields map[string]Type, embedded *[]string) {
 	typeNode := c.childByField(fieldNode, "type")
 	if typeNode == nil {
 		return
 	}
-	typeName := c.text(typeNode)
+	typeName := strings.TrimSpace(c.text(typeNode))
 
 	// Collect all field names (there can be multiple: "x, y float64")
 	var names []string
@@ -683,6 +865,23 @@ func (c *collector) extractField(fieldNode *gotreesitter.Node, fields map[string
 		if c.nodeType(child) == "field_identifier" {
 			names = append(names, c.text(child))
 		}
+	}
+
+	if len(names) == 0 {
+		// Anonymous embedded field: Base, *Base, pkg.Base, *pkg.Base, Box[T], *Box[T]
+		pt := parseTypeString(typeName)
+		isPtr := strings.HasPrefix(strings.TrimSpace(c.text(fieldNode)), "*")
+		if isPtr && pt != nil {
+			pt = &PointerType{Elem: pt}
+		}
+		fieldName := embeddedFieldName(typeName)
+		if fieldName != "" && pt != nil {
+			fields[fieldName] = pt
+		}
+		if typeName != "" && embedded != nil {
+			*embedded = append(*embedded, typeName)
+		}
+		return
 	}
 
 	for _, name := range names {
@@ -856,16 +1055,18 @@ func (c *collector) collectImpl(n *gotreesitter.Node) {
 	if name == nil {
 		return
 	}
-	receiver := c.text(name)
+	receiver, implTypeParams := c.extractGenericBaseAndParams(name)
 	for _, method := range implBodyItems(n, c.lang) {
 		methodName := c.childByField(method, "name")
 		mt := c.nodeType(method)
 		if (mt != "function_declaration" && mt != "fn_declaration") || methodName == nil {
 			continue
 		}
+		fnTypeParams := mergeTypeParamNames(implTypeParams, c.extractTypeParams(c.childByField(method, "type_parameters")))
 		c.registerFunc(receiver+"."+c.text(methodName), SymImpl, &FuncType{
-			Params:  c.extractParamTypes(c.childByField(method, "parameters")),
-			Results: c.extractResultTypes(c.childByField(method, "result")),
+			TypeParams: fnTypeParams,
+			Params:     c.extractParamTypes(c.childByField(method, "parameters")),
+			Results:    c.extractResultTypes(c.childByField(method, "result")),
 		}, methodName)
 	}
 }

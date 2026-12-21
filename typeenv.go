@@ -1,6 +1,9 @@
 package ferrouswheel
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
 
 // SymbolKind identifies a top-level symbol category for editor features.
 type SymbolKind int
@@ -85,6 +88,8 @@ type TypeEnv struct {
 	funcs         map[string]*FuncType
 	structs       map[string]*StructType
 	enums         map[string]*EnumType
+	types         map[string]*NamedType
+	ifaceEmbeds   map[string][]string
 	imports       map[string]ImportScope // alias -> exported types
 	importPathMap map[string]string      // alias -> full import path
 	symbols       []SymbolInfo
@@ -106,6 +111,8 @@ func NewTypeEnv() *TypeEnv {
 		funcs:         make(map[string]*FuncType),
 		structs:       make(map[string]*StructType),
 		enums:         make(map[string]*EnumType),
+		types:         make(map[string]*NamedType),
+		ifaceEmbeds:   make(map[string][]string),
 		imports:       make(map[string]ImportScope),
 		importPathMap: make(map[string]string),
 		symbolIndex:   make(map[string]int),
@@ -126,6 +133,21 @@ func (e *TypeEnv) LookupVar(name string) (Type, error) {
 func (e *TypeEnv) RegisterFunc(name string, typ *FuncType)     { e.funcs[name] = typ }
 func (e *TypeEnv) RegisterStruct(name string, typ *StructType) { e.structs[name] = typ }
 func (e *TypeEnv) RegisterEnum(name string, typ *EnumType)     { e.enums[name] = typ }
+func (e *TypeEnv) RegisterType(name string, typ *NamedType) {
+	if e.types == nil {
+		e.types = make(map[string]*NamedType)
+	}
+	e.types[name] = typ
+}
+
+func (e *TypeEnv) LookupType(name string) (*NamedType, error) {
+	if e != nil && e.types != nil {
+		if t, ok := e.types[name]; ok {
+			return t, nil
+		}
+	}
+	return nil, fmt.Errorf("undefined type: %s", name)
+}
 
 func (e *TypeEnv) LookupFunc(name string) (*FuncType, error) {
 	if t, ok := e.funcs[name]; ok {
@@ -153,11 +175,387 @@ func (e *TypeEnv) LookupFieldType(structName, fieldName string) (Type, error) {
 	if err != nil {
 		return nil, err
 	}
-	ft, ok := st.Fields[fieldName]
-	if !ok {
-		return nil, fmt.Errorf("struct %s has no field %s", structName, fieldName)
+	if ft, ok := st.Fields[fieldName]; ok {
+		return ft, nil
 	}
-	return ft, nil
+	if fields := e.AllStructFields(st); len(fields) > 0 {
+		if ft, ok := fields[fieldName]; ok {
+			return ft, nil
+		}
+	}
+	return nil, fmt.Errorf("struct %s has no field %s", structName, fieldName)
+}
+
+// AllStructFields returns direct and promoted fields for st using cycle-safe BFS.
+// Outer fields shadow inner embedded fields.
+func (e *TypeEnv) AllStructFields(st *StructType) map[string]Type {
+	return e.allStructFields(st, "")
+}
+
+func (e *TypeEnv) allStructFields(st *StructType, originPkg string) map[string]Type {
+	result := make(map[string]Type)
+	if st == nil {
+		return result
+	}
+	type queueItem struct {
+		st    *StructType
+		pkg   string
+		subst map[string]Type
+	}
+	visited := map[*StructType]bool{st: true}
+	queue := []queueItem{{st: st, pkg: originPkg}}
+
+	for len(queue) > 0 {
+		item := queue[0]
+		queue = queue[1:]
+
+		for name, ft := range item.st.Fields {
+			if _, exists := result[name]; !exists {
+				result[name] = SubstituteTypeParams(ft, item.subst)
+			}
+		}
+		for _, emb := range item.st.Embedded {
+			embSt, _, embPkg, embSubst := e.resolveEmbeddedEntry(item.st, emb, item.pkg, item.subst)
+			if embSt == nil || visited[embSt] {
+				continue
+			}
+			visited[embSt] = true
+			queue = append(queue, queueItem{st: embSt, pkg: embPkg, subst: embSubst})
+		}
+	}
+	return result
+}
+
+// AllStructMethods returns direct and promoted methods for st using cycle-safe BFS.
+// Outer methods shadow inner embedded methods.
+func (e *TypeEnv) AllStructMethods(st *StructType) map[string]*FuncType {
+	return e.allStructMethods(st, nil)
+}
+
+func (e *TypeEnv) allStructMethods(st *StructType, originNamed *NamedType) map[string]*FuncType {
+	result := make(map[string]*FuncType)
+	if st == nil {
+		return result
+	}
+	type queueItem struct {
+		st    *StructType
+		iface *InterfaceType
+		named *NamedType
+		pkg   string
+		subst map[string]Type
+	}
+	visitedStructs := map[*StructType]bool{st: true}
+	visitedIfaces := make(map[*InterfaceType]bool)
+	visitedNamed := make(map[*NamedType]bool)
+	originPkg := ""
+	if originNamed != nil {
+		originPkg = originNamed.Pkg
+		visitedNamed[originNamed] = true
+	}
+	queue := []queueItem{{st: st, named: originNamed, pkg: originPkg}}
+
+	addMethod := func(name string, fn *FuncType, subst map[string]Type) {
+		if fn == nil {
+			return
+		}
+		if _, exists := result[name]; exists {
+			return
+		}
+		if len(subst) > 0 {
+			if sf, ok := SubstituteTypeParams(fn, subst).(*FuncType); ok {
+				fn = sf
+			}
+		}
+		result[name] = fn
+	}
+
+	for len(queue) > 0 {
+		item := queue[0]
+		queue = queue[1:]
+
+		if item.named != nil {
+			for mName, mFn := range item.named.Methods {
+				addMethod(mName, mFn, item.subst)
+			}
+		}
+		if item.iface != nil {
+			for mName, mFn := range item.iface.Methods {
+				addMethod(mName, mFn, item.subst)
+			}
+			continue
+		}
+		if item.st == nil {
+			continue
+		}
+		if e != nil && item.pkg == "" && item.st.Name != "" {
+			prefix := item.st.Name + "."
+			for funcName, fn := range e.funcs {
+				if strings.HasPrefix(funcName, prefix) {
+					mName := funcName[len(prefix):]
+					if mName != "" && !strings.ContainsRune(mName, '.') {
+						addMethod(mName, fn, item.subst)
+					}
+				}
+			}
+		}
+		for _, emb := range item.st.Embedded {
+			embSt, embNamed, embPkg, embSubst := e.resolveEmbeddedEntry(item.st, emb, item.pkg, item.subst)
+			if embNamed != nil {
+				if embIface := unwrapInterfaceType(embNamed); embIface != nil {
+					if !visitedIfaces[embIface] {
+						visitedIfaces[embIface] = true
+						queue = append(queue, queueItem{iface: embIface, named: embNamed, pkg: embPkg, subst: embSubst})
+					}
+					continue
+				}
+				if embSt == nil && !visitedNamed[embNamed] {
+					visitedNamed[embNamed] = true
+					queue = append(queue, queueItem{named: embNamed, pkg: embPkg, subst: embSubst})
+					continue
+				}
+			}
+			if embSt != nil && !visitedStructs[embSt] {
+				visitedStructs[embSt] = true
+				queue = append(queue, queueItem{st: embSt, named: embNamed, pkg: embPkg, subst: embSubst})
+			} else if embSt == nil && embNamed == nil {
+				if embIface := e.resolveEmbeddedInterface(item.st, emb, item.pkg); embIface != nil && !visitedIfaces[embIface] {
+					visitedIfaces[embIface] = true
+					queue = append(queue, queueItem{iface: embIface, pkg: embPkg, subst: embSubst})
+				}
+			}
+		}
+	}
+	return result
+}
+
+func embeddedFieldName(emb string) string {
+	s := strings.TrimSpace(emb)
+	s = strings.TrimPrefix(s, "*")
+	if idx := strings.IndexByte(s, '['); idx >= 0 {
+		s = s[:idx]
+	}
+	if dot := strings.LastIndexByte(s, '.'); dot >= 0 {
+		s = s[dot+1:]
+	}
+	return strings.TrimSpace(s)
+}
+
+func (e *TypeEnv) resolveEmbeddedEntry(parent *StructType, emb, parentPkg string, parentSubst map[string]Type) (*StructType, *NamedType, string, map[string]Type) {
+	var rawType Type
+	if parent != nil && parent.Fields != nil {
+		if ft, ok := parent.Fields[embeddedFieldName(emb)]; ok {
+			rawType = ft
+		} else if ft, ok := parent.Fields[emb]; ok {
+			rawType = ft
+		}
+	}
+	if rawType == nil && e != nil {
+		clean := strings.TrimPrefix(strings.TrimSpace(emb), "*")
+		if parsed := parseTypeString(clean); parsed != nil {
+			rawType = parsed
+		}
+	}
+	if rawType == nil {
+		return nil, nil, parentPkg, nil
+	}
+	if len(parentSubst) > 0 {
+		rawType = SubstituteTypeParams(rawType, parentSubst)
+	}
+	if ptr, ok := rawType.(*PointerType); ok {
+		rawType = ptr.Elem
+	}
+	if gen, ok := rawType.(*GenericType); ok {
+		var st *StructType
+		var named *NamedType
+		pkg := parentPkg
+		if e != nil {
+			if p, n, hasPkg := splitQualifiedTypeString(gen.Name); hasPkg {
+				pkg = p
+				if imp, err := e.LookupImportedType(p, n); err == nil {
+					if nt, ok := imp.(*NamedType); ok {
+						named = nt
+						st = unwrapStructType(nt)
+					} else if s, ok := imp.(*StructType); ok {
+						st = s
+					}
+				}
+			} else if parentPkg != "" {
+				if imp, err := e.LookupImportedType(parentPkg, gen.Name); err == nil {
+					if nt, ok := imp.(*NamedType); ok {
+						named = nt
+						st = unwrapStructType(nt)
+					} else if s, ok := imp.(*StructType); ok {
+						st = s
+					}
+				}
+			}
+			if st == nil {
+				if s, err := e.LookupStruct(gen.Name); err == nil {
+					st = s
+					pkg = ""
+				}
+			}
+		}
+		var subst map[string]Type
+		if st != nil && len(st.TypeParams) > 0 && len(gen.TypeParams) > 0 {
+			subst = make(map[string]Type, len(st.TypeParams))
+			for i, tp := range st.TypeParams {
+				if i < len(gen.TypeParams) {
+					subst[tp] = gen.TypeParams[i]
+				}
+			}
+		}
+		return st, named, pkg, subst
+	}
+	return e.unwrapNamedOrStruct(rawType, parentPkg)
+}
+
+func (e *TypeEnv) resolveEmbeddedInterface(parent *StructType, emb, parentPkg string) *InterfaceType {
+	var rawType Type
+	if parent != nil && parent.Fields != nil {
+		if ft, ok := parent.Fields[embeddedFieldName(emb)]; ok {
+			rawType = ft
+		} else if ft, ok := parent.Fields[emb]; ok {
+			rawType = ft
+		}
+	}
+	if rawType == nil {
+		clean := strings.TrimPrefix(strings.TrimSpace(emb), "*")
+		rawType = parseTypeString(clean)
+	}
+	if ptr, ok := rawType.(*PointerType); ok {
+		rawType = ptr.Elem
+	}
+	if named, ok := rawType.(*NamedType); ok {
+		if named.Pkg != "" && e != nil {
+			if imp, err := e.LookupImportedType(named.Pkg, named.Name); err == nil {
+				rawType = imp
+			}
+		} else if parentPkg != "" && e != nil {
+			if imp, err := e.LookupImportedType(parentPkg, named.Name); err == nil {
+				rawType = imp
+			}
+		} else if e != nil {
+			if lt, ok := e.types[named.Name]; ok {
+				rawType = lt
+			}
+		}
+	}
+	return unwrapInterfaceType(rawType)
+}
+
+func (e *TypeEnv) unwrapNamedOrStruct(rawType Type, parentPkg string) (*StructType, *NamedType, string, map[string]Type) {
+	seen := make(map[*NamedType]bool)
+	pkg := parentPkg
+	var firstNamed *NamedType
+	cur := rawType
+	for cur != nil {
+		switch t := cur.(type) {
+		case *PointerType:
+			cur = t.Elem
+		case *StructType:
+			return t, firstNamed, pkg, nil
+		case *NamedType:
+			if seen[t] {
+				return nil, firstNamed, pkg, nil
+			}
+			seen[t] = true
+			if t.Pkg != "" {
+				pkg = t.Pkg
+			}
+			if firstNamed == nil {
+				firstNamed = t
+			}
+			if t.Underlying != nil {
+				cur = t.Underlying
+				continue
+			}
+			if e != nil {
+				if t.Pkg != "" {
+					if imp, err := e.LookupImportedType(t.Pkg, t.Name); err == nil {
+						if nt, ok := imp.(*NamedType); ok {
+							firstNamed = nt
+						}
+						cur = imp
+						continue
+					}
+				} else if parentPkg != "" {
+					if imp, err := e.LookupImportedType(parentPkg, t.Name); err == nil {
+						if nt, ok := imp.(*NamedType); ok {
+							firstNamed = nt
+						}
+						cur = imp
+						continue
+					}
+				}
+				if s, err := e.LookupStruct(t.Name); err == nil {
+					return s, firstNamed, "", nil
+				}
+				if lt, ok := e.types[t.Name]; ok && lt != t {
+					firstNamed = lt
+					cur = lt
+					continue
+				}
+			}
+			return nil, firstNamed, pkg, nil
+		default:
+			return nil, firstNamed, pkg, nil
+		}
+	}
+	return nil, firstNamed, pkg, nil
+}
+
+func unwrapStructType(t Type) *StructType {
+	seen := make(map[*NamedType]bool)
+	for t != nil {
+		switch v := t.(type) {
+		case *StructType:
+			return v
+		case *PointerType:
+			t = v.Elem
+		case *NamedType:
+			if seen[v] {
+				return nil
+			}
+			seen[v] = true
+			t = v.Underlying
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
+func unwrapInterfaceType(t Type) *InterfaceType {
+	seen := make(map[*NamedType]bool)
+	for t != nil {
+		switch v := t.(type) {
+		case *InterfaceType:
+			return v
+		case *NamedType:
+			if seen[v] {
+				return nil
+			}
+			seen[v] = true
+			t = v.Underlying
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
+func unwrapNamedUnderlying(t Type) Type {
+	seen := make(map[*NamedType]bool)
+	for t != nil {
+		nt, ok := t.(*NamedType)
+		if !ok || nt.Underlying == nil || seen[nt] {
+			return t
+		}
+		seen[nt] = true
+		t = nt.Underlying
+	}
+	return t
 }
 
 // SetFilename sets the file name used in error messages.
@@ -223,6 +621,9 @@ func (e *TypeEnv) LoadCollectedImports(moduleDir string) error {
 }
 
 func (e *TypeEnv) bindNamedTypes() {
+	for name, nt := range e.types {
+		e.types[name] = e.bindType(nt).(*NamedType)
+	}
 	for name, fn := range e.funcs {
 		e.funcs[name] = e.bindType(fn).(*FuncType)
 	}
@@ -237,6 +638,57 @@ func (e *TypeEnv) bindNamedTypes() {
 				payloads[i] = e.bindType(payload)
 			}
 			en.Variants[variant] = payloads
+		}
+	}
+	e.promoteEmbeddedInterfaces()
+}
+
+func (e *TypeEnv) promoteEmbeddedInterfaces() {
+	if e == nil || len(e.ifaceEmbeds) == 0 {
+		return
+	}
+	for name, embeds := range e.ifaceEmbeds {
+		nt, ok := e.types[name]
+		if !ok {
+			continue
+		}
+		iface, ok := nt.Underlying.(*InterfaceType)
+		if !ok || iface == nil {
+			continue
+		}
+		if iface.Methods == nil {
+			iface.Methods = make(map[string]*FuncType)
+		}
+		visited := map[string]bool{name: true}
+		visitedIface := map[*InterfaceType]bool{iface: true}
+		queue := append([]string(nil), embeds...)
+		for len(queue) > 0 {
+			emb := queue[0]
+			queue = queue[1:]
+			if visited[emb] {
+				continue
+			}
+			visited[emb] = true
+			var embIface *InterfaceType
+			if pkg, tName, ok := splitQualifiedTypeString(emb); ok {
+				if imp, err := e.LookupImportedType(pkg, tName); err == nil {
+					embIface = unwrapInterfaceType(imp)
+				}
+			} else if embNT, ok := e.types[emb]; ok {
+				embIface = unwrapInterfaceType(embNT)
+				if more, ok := e.ifaceEmbeds[emb]; ok {
+					queue = append(queue, more...)
+				}
+			}
+			if embIface == nil || visitedIface[embIface] {
+				continue
+			}
+			visitedIface[embIface] = true
+			for mName, mFn := range embIface.Methods {
+				if _, exists := iface.Methods[mName]; !exists {
+					iface.Methods[mName] = mFn
+				}
+			}
 		}
 	}
 }
@@ -269,6 +721,8 @@ func (e *TypeEnv) Clone() *TypeEnv {
 		funcs:         make(map[string]*FuncType, len(e.funcs)),
 		structs:       make(map[string]*StructType, len(e.structs)),
 		enums:         make(map[string]*EnumType, len(e.enums)),
+		types:         make(map[string]*NamedType, len(e.types)),
+		ifaceEmbeds:   make(map[string][]string, len(e.ifaceEmbeds)),
 		imports:       make(map[string]ImportScope, len(e.imports)),
 		importPathMap: make(map[string]string, len(e.importPathMap)),
 		symbols:       make([]SymbolInfo, len(e.symbols)),
@@ -284,6 +738,14 @@ func (e *TypeEnv) Clone() *TypeEnv {
 	}
 	for name, enum := range e.enums {
 		cloned.enums[name] = enum
+	}
+	for name, nt := range e.types {
+		cloned.types[name] = nt
+	}
+	for name, embeds := range e.ifaceEmbeds {
+		copied := make([]string, len(embeds))
+		copy(copied, embeds)
+		cloned.ifaceEmbeds[name] = copied
 	}
 	for name, imp := range e.imports {
 		cloned.imports[name] = imp
@@ -422,6 +884,9 @@ func (e *TypeEnv) bindTypeWith(typ Type, visited map[Type]bool) Type {
 		if en, err := e.LookupEnum(t.Name); err == nil {
 			t.Underlying = en
 			return t
+		}
+		if nt, ok := e.types[t.Name]; ok && nt != t {
+			return e.bindTypeWith(nt, visited)
 		}
 		return t
 	default:

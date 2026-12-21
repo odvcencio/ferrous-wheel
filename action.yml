@@ -6,7 +6,7 @@ branding:
 
 inputs:
   version:
-    description: Release tag (e.g. v0.11.0) or "latest"
+    description: Release tag (e.g. v0.12.0) or "latest"
     required: false
     default: latest
   from-source:

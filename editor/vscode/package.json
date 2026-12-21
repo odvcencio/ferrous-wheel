@@ -2,7 +2,7 @@
   "name": "ferrous-wheel",
   "displayName": "Ferrous Wheel",
   "description": "Rust-inspired syntax sugar for Go — language support for .fw files",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "publisher": "odvcencio",
   "engines": {
     "vscode": "^1.85.0"

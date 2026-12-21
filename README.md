@@ -33,11 +33,11 @@ Or use Ferrous Wheel as a full Go superset for libraries and binaries (`enum`, `
 ## Install
 
 Use Go 1.25.0 or newer. The Go module path is `m31labs.dev/ferrous-wheel`.
-Pin the Ferrous Wheel release in build scripts. This example uses v0.11.0:
+Pin the Ferrous Wheel release in build scripts. This example uses v0.12.0:
 
 ```bash
 mkdir -p .bin
-GOBIN="$PWD/.bin" GOWORK=off go install m31labs.dev/ferrous-wheel/cmd/ferrous-wheel@v0.11.0
+GOBIN="$PWD/.bin" GOWORK=off go install m31labs.dev/ferrous-wheel/cmd/ferrous-wheel@v0.12.0
 ```
 
 The pinned compiler can build or run a script:
@@ -304,7 +304,7 @@ $`gh run list --json databaseId`.JSON(&runs)?
 - Graduate to explicit `package main` when writing multi-file packages, libraries, or custom `init()` / package-level initialization.
 - **CI portability (without pre-installing `ferrous-wheel` everywhere):**
   - Emit zero-dependency standalone Go with `ferrous-wheel emit --go script.fw > script.go` (runnable via plain `go run script.go` on any Go runner when using stdlib + `flags!` + ``$`...` ``).
-  - Or install a pinned binary in CI using `FW_VERSION=v0.11.0 sh scripts/install.sh` (verifies `SHA256SUMS`, supports `--from-source`) or the composite GitHub Action (`uses: odvcencio/ferrous-wheel@v0.11.0`).
+  - Or install a pinned binary in CI using `FW_VERSION=v0.12.0 sh scripts/install.sh` (verifies `SHA256SUMS`, supports `--from-source`) or the composite GitHub Action (`uses: odvcencio/ferrous-wheel@v0.12.0`).
 
 ### Concise `fn` declarations, defaults, and named arguments
 

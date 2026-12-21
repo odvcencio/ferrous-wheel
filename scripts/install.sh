@@ -4,8 +4,8 @@ set -eu
 # Pinned installer for Ferrous Wheel (`ferrous-wheel`).
 # Usage:
 #   sh scripts/install.sh
-#   FW_VERSION=v0.11.0 FW_INSTALL_DIR=/usr/local/bin sh scripts/install.sh
-#   FW_VERSION=v0.11.0 sh scripts/install.sh --from-source
+#   FW_VERSION=v0.12.0 FW_INSTALL_DIR=/usr/local/bin sh scripts/install.sh
+#   FW_VERSION=v0.12.0 sh scripts/install.sh --from-source
 
 REPO="${FW_REPO:-odvcencio/ferrous-wheel}"
 VERSION="${FW_VERSION:-latest}"

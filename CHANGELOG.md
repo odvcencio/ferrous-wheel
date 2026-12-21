@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.12.0 — 2026-12-21
+
+### Whole-Package & Next-Gen Prover
+
+- **Whole-package verification (`proof_package.go`)**: Added `VerifyPackage(files, PackageVerifyOptions)` with deterministic sorted parsing, shared `TypeEnv` via `CollectTypesMulti`, cross-file `fnContractSpec` chaining and `structRefinementSpec` propagation, package-wide `erasedRequires` (only when `!HasGoSiblings && !DisableRequiresErasure`, zero escapes, and every call site across every file proved), cross-file transitive `locked` deadlock cycle detection (`verifyLockOrderingMulti`), `ProofItem.File` stamping, and merged `OverflowRisks` / `TCBReport`.
+- **`len(xs)` bounds reasoning & slice index safety (`proof_engine.go`, `proof_ir.go`)**: Mapped `len(x)` and `len(a.b)` to canonical synthetic variables (`__fw_len_* >= 0`) with disequality sharpening (`len(xs) == 0` / `!= 0`), propagation across `make`/`append`/copy/return/callee contracts, and `bounds_check` obligations for slice indexing inside verified functions/loops.
+- **Struct refinement invariant propagation**: Substitutes struct `where`/`invariant` clauses onto parameter fields (including `*S` after non-nil checks) across theorem, `ensures`, call/struct-literal, slice-bounds, overflow, and IR verification.
+- **Piecewise case-splitting, `--prover`, & `--explain`**: Added interval bounds and path-splitting for `abs`, `min`, `max`, `clamp`, and ternaries; fixed SSA `IRPhi` predecessor domain lookup; added `VerifyOptions.Prover` (`builtin`/`auto`/`z3`/`cvc5`/`lean`) and `VerifyOptions.Explain` + `ProofItem.Trace` + `(*ProofReport).FormatExplain()`.
+
+### Next-Gen `TypeEnv`
+
+- **Embedded struct field & method promotion (`types.go`, `typeenv.go`, `typeenv_collect.go`, `typeenv_resolve.go`)**: Added `StructType.Embedded`, `StructType.TypeParams`, `FuncType.TypeParams`, and cycle-safe BFS `(*TypeEnv).AllStructFields` / `(*TypeEnv).AllStructMethods` (outer shadows inner, local + imported structs/interfaces, wired into `LookupFieldType` and `ResolveFieldAccess`).
+- **Generic type & function instantiation**: Added immutable `SubstituteTypeParams(typ, subst)`, generic type-parameter collection across `struct`/`type_spec`/`func`/`fn`/`impl Box[T]`, instantiated field/method resolution on `*GenericType` (`Box[string].Value`, `Pair[int, string].Second`), and generic function call instantiation (explicit type arguments and inferred unification).
+- **Full interface methods, defined types, aliases & `go/types` imports (`typeenv_collect.go`, `typeenv_imports.go`, `typeenv_context.go`)**: Extracted `interface_type` methods with cycle-safe embedded interface promotion, registered/unwrapped defined types and `type_alias` definitions (`MyMap`, `Handler`, `MyReader = io.Reader`), and enriched imported Go structs/interfaces with `Embedded`, `TypeParams`, and methods.
+
+### CLI & LSP Frontier Integration
+
+- **`ferrous-wheel verify` (`cmd/ferrous-wheel/main.go`)**: Added `--prover=MODE` (validated) and `--explain` (`FormatExplain()`) flags, and grouped directory verification via `VerifyPackage` (passing `HasGoSiblings: dirHasNonTestGoFiles(dir)`).
+- **LSP (`cmd/ferrous-wheel/lsp.go`)**: Upgraded dot-completion (`appendStructFieldCompletions`) with promoted embedded fields/methods and instantiated generic struct fields/methods; added directory-cached `VerifyPackage` in `verifyDocLocked` (invalidated on `didOpen`/`didChange`/`didClose`/`didChangeConfiguration`) for live cross-file contract chaining and lock-order diagnostics, hovers, and inlay hints.
+
 ## v0.11.0 — 2026-12-20
 
 ### Verification Soundness, Policy Enforcement & TCB Hardening

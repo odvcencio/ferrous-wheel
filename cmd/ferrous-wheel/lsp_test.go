@@ -916,3 +916,155 @@ func TestLSPHardeningRegressions(t *testing.T) {
 		t.Fatalf("expected [] for negative completion pos, got %+v", cResp)
 	}
 }
+
+func TestLSPFrontierEmbeddedAndGenericCompletionsAndHover(t *testing.T) {
+	srv := newTestServer()
+	src := `package main
+
+type Base struct {
+	ID int
+}
+
+func (b Base) Tag() string {
+	return "base"
+}
+
+type Derived struct {
+	Base
+	Label string
+}
+
+type Box[T any] struct {
+	Value T
+}
+
+func demo(d Derived, b Box[string]) {
+	_ = d.ID
+	_ = d.Tag()
+	_ = b.Value
+	_ = d.
+	_ = b.
+}
+`
+	uri := fileURI(filepath.Join(t.TempDir(), "frontier.fw"))
+	srv.openDoc(uri, src)
+
+	id := json.RawMessage("401")
+	findComp := func(needle string) []completionItem {
+		t.Helper()
+		pos := findPositionOf(src, needle)
+		pos.Character += len(needle)
+		resp := srv.completion(&id, uri, pos)
+		var items []completionItem
+		if err := json.Unmarshal(resp.Result, &items); err != nil {
+			t.Fatalf("unmarshal completions for %q: %v", needle, err)
+		}
+		return items
+	}
+
+	// 1. Promoted embedded struct field & method completion.
+	dItems := findComp("_ = d.")
+	var sawID, sawTag, sawLabel bool
+	for _, it := range dItems {
+		switch it.Label {
+		case "ID":
+			if it.Kind == 5 && strings.Contains(it.Detail, "int") {
+				sawID = true
+			}
+		case "Tag":
+			if it.Kind == 2 && strings.Contains(it.Detail, "string") {
+				sawTag = true
+			}
+		case "Label":
+			if it.Kind == 5 && strings.Contains(it.Detail, "string") {
+				sawLabel = true
+			}
+		}
+	}
+	if !sawID || !sawTag || !sawLabel {
+		t.Fatalf("expected promoted field ID (Kind 5), method Tag (Kind 2), and own field Label on Derived, got %+v", dItems)
+	}
+
+	// 2. Promoted field hover.
+	idPos := findPositionOf(src, "d.ID")
+	idPos.Character += 2
+	hResp := srv.hover(&id, hoverParams{
+		TextDocument: struct{ URI string }{URI: uri},
+		Position:     idPos,
+	})
+	var hRes hoverResult
+	if hResp == nil || json.Unmarshal(hResp.Result, &hRes) != nil || !strings.Contains(hRes.Contents.Value, "int") {
+		t.Fatalf("expected promoted hover d.ID to show int, got %+v", hResp)
+	}
+
+	// 3. Generic Box[string] field completion & hover showing substituted `string`.
+	bItems := findComp("_ = b.")
+	sawValueString := false
+	for _, it := range bItems {
+		if it.Label == "Value" && it.Kind == 5 && it.Detail == "string" {
+			sawValueString = true
+		}
+	}
+	if !sawValueString {
+		t.Fatalf("expected Box[string].Value completion with detail 'string', got %+v", bItems)
+	}
+
+	valPos := findPositionOf(src, "b.Value")
+	valPos.Character += 2
+	bvResp := srv.hover(&id, hoverParams{
+		TextDocument: struct{ URI string }{URI: uri},
+		Position:     valPos,
+	})
+	var bvRes hoverResult
+	if bvResp == nil || json.Unmarshal(bvResp.Result, &bvRes) != nil || !strings.Contains(bvRes.Contents.Value, "string") {
+		t.Fatalf("expected hover b.Value on Box[string] to show substituted string, got %+v", bvResp)
+	}
+}
+
+func TestLSPFrontierCrossFileProofDiagnosticsAndHover(t *testing.T) {
+	dir := t.TempDir()
+	aPath := filepath.Join(dir, "a.fw")
+	bPath := filepath.Join(dir, "b.fw")
+	aSrc := "package main\n\nlocked fn lockA() {\n\tlockB()\n}\n"
+	bSrc := "package main\n\nlocked fn lockB() {\n\tlockA()\n}\n"
+	if err := os.WriteFile(aPath, []byte(aSrc), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bPath, []byte(bSrc), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	aURI := fileURI(aPath)
+	bURI := fileURI(bPath)
+	srv := newTestServer()
+	srv.sendNotification("textDocument/didOpen", didOpenParams{
+		TextDocument: textDocumentItem{URI: aURI, Text: aSrc},
+	})
+
+	srv.mu.Lock()
+	diags := srv.lastDiags[aURI]
+	srv.mu.Unlock()
+	sawCycle := false
+	for _, d := range diags {
+		if d.Severity == 1 && (strings.Contains(strings.ToLower(d.Message), "lock") || strings.Contains(strings.ToLower(d.Message), "cycle") || strings.Contains(strings.ToLower(d.Message), "deadlock")) {
+			sawCycle = true
+		}
+	}
+	if !sawCycle {
+		t.Fatalf("expected cross-file lock-order cycle error diagnostic on a.fw, got %+v", diags)
+	}
+
+	// Updating b.fw to break the cycle should invalidate directory verify cache.
+	srv.sendNotification("textDocument/didOpen", didOpenParams{
+		TextDocument: textDocumentItem{URI: bURI, Text: "package main\n\nlocked fn lockB() {\n}\n"},
+	})
+	srv.publishDiagnostics(aURI)
+	srv.mu.Lock()
+	afterDiags := srv.lastDiags[aURI]
+	srv.mu.Unlock()
+	for _, d := range afterDiags {
+		if d.Severity == 1 {
+			t.Fatalf("expected cross-file lock cycle diagnostic to clear after b.fw edit, got %+v", afterDiags)
+		}
+	}
+}

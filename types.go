@@ -94,8 +94,9 @@ func (c *ChanType) typeTag() {}
 
 // FuncType represents func(params) results.
 type FuncType struct {
-	Params  []Type
-	Results []Type
+	TypeParams []string
+	Params     []Type
+	Results    []Type
 }
 
 func (f *FuncType) String() string {
@@ -146,6 +147,8 @@ func (t *TupleType) IsFirstClass() bool { return false }
 type StructType struct {
 	Name       string
 	Fields     map[string]Type
+	Embedded   []string
+	TypeParams []string
 	Comparable bool
 }
 
@@ -284,6 +287,139 @@ func (u *UnresolvedType) String() string { return "<unresolved>" }
 func (u *UnresolvedType) typeTag()       {}
 func (u *UnresolvedType) Error() string {
 	return fmt.Sprintf("%s:%d:%d: type error: %s", u.File, u.Line, u.Col, u.Msg)
+}
+
+// SubstituteTypeParams returns a copy of typ with generic type parameters replaced
+// according to subst. Shared Type pointers are never mutated.
+func SubstituteTypeParams(typ Type, subst map[string]Type) Type {
+	if typ == nil || len(subst) == 0 {
+		return typ
+	}
+	return substituteTypeParams(typ, subst)
+}
+
+func substituteTypeParams(typ Type, subst map[string]Type) Type {
+	switch t := typ.(type) {
+	case nil:
+		return nil
+	case *TypeParamType:
+		if rep, ok := subst[t.Name]; ok && rep != nil {
+			return rep
+		}
+		return t
+	case *NamedType:
+		if t.Pkg == "" {
+			if rep, ok := subst[t.Name]; ok && rep != nil {
+				return rep
+			}
+		}
+		return t
+	case *PointerType:
+		elem := substituteTypeParams(t.Elem, subst)
+		if elem == t.Elem {
+			return t
+		}
+		return &PointerType{Elem: elem}
+	case *SliceType:
+		elem := substituteTypeParams(t.Elem, subst)
+		if elem == t.Elem {
+			return t
+		}
+		return &SliceType{Elem: elem}
+	case *MapType:
+		key := substituteTypeParams(t.Key, subst)
+		val := substituteTypeParams(t.Value, subst)
+		if key == t.Key && val == t.Value {
+			return t
+		}
+		return &MapType{Key: key, Value: val}
+	case *ChanType:
+		elem := substituteTypeParams(t.Elem, subst)
+		if elem == t.Elem {
+			return t
+		}
+		return &ChanType{Elem: elem, Dir: t.Dir}
+	case *FuncType:
+		changed := false
+		params := t.Params
+		if len(t.Params) > 0 {
+			params = make([]Type, len(t.Params))
+			for i, p := range t.Params {
+				sp := substituteTypeParams(p, subst)
+				params[i] = sp
+				if sp != p {
+					changed = true
+				}
+			}
+		}
+		results := t.Results
+		if len(t.Results) > 0 {
+			results = make([]Type, len(t.Results))
+			for i, r := range t.Results {
+				sr := substituteTypeParams(r, subst)
+				results[i] = sr
+				if sr != r {
+					changed = true
+				}
+			}
+		}
+		var remTypeParams []string
+		if len(t.TypeParams) > 0 {
+			for _, tp := range t.TypeParams {
+				if _, bound := subst[tp]; bound {
+					changed = true
+					continue
+				}
+				remTypeParams = append(remTypeParams, tp)
+			}
+		}
+		if !changed {
+			return t
+		}
+		return &FuncType{
+			TypeParams: remTypeParams,
+			Params:     params,
+			Results:    results,
+		}
+	case *TupleType:
+		if len(t.Elems) == 0 {
+			return t
+		}
+		changed := false
+		elems := make([]Type, len(t.Elems))
+		for i, e := range t.Elems {
+			se := substituteTypeParams(e, subst)
+			elems[i] = se
+			if se != e {
+				changed = true
+			}
+		}
+		if !changed {
+			return t
+		}
+		return &TupleType{Elems: elems}
+	case *GenericType:
+		if len(t.TypeParams) == 0 {
+			return t
+		}
+		changed := false
+		args := make([]Type, len(t.TypeParams))
+		for i, a := range t.TypeParams {
+			sa := substituteTypeParams(a, subst)
+			args[i] = sa
+			if sa != a {
+				changed = true
+			}
+		}
+		if !changed {
+			return t
+		}
+		return &GenericType{Name: t.Name, TypeParams: args}
+	default:
+		// Primitive, StructType, InterfaceType, EnumType, UntypedConstType,
+		// UnresolvedType, TypeVar: preserve safely without mutation.
+		return t
+	}
 }
 
 // TypeEquals checks structural equality of two types.

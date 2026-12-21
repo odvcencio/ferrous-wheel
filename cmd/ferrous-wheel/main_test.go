@@ -1038,3 +1038,74 @@ func TestCacheKeyHardening(t *testing.T) {
 		t.Fatal("expected cache key to change when GOEXPERIMENT changes")
 	}
 }
+
+func TestVerifyFrontierPackageExplainAndProverCLI(t *testing.T) {
+	// 1. Help documents --explain and --prover=MODE.
+	help, ok := helpForCommand("verify")
+	if !ok || !strings.Contains(help, "--explain") || !strings.Contains(help, "--prover=MODE") {
+		t.Fatalf("verify help missing frontier flags:\n%s", help)
+	}
+
+	// 2. --prover=bogus exits 1; --prover=builtin and --prover builtin succeed.
+	dir := t.TempDir()
+	validFW := writeFWFile(t, dir, "valid.fw", `package main
+
+theorem comm(x: int, y: int) proves x + y == y + x by algebra
+`)
+	var outBuf, errBuf bytes.Buffer
+	if code := runVerifyCLI([]string{"--prover=bogus", validFW}, &outBuf, &errBuf); code != 1 || !strings.Contains(errBuf.String(), "prover") {
+		t.Fatalf("expected --prover=bogus to exit 1 with prover error, got code=%d stderr=%q", code, errBuf.String())
+	}
+
+	outBuf.Reset()
+	errBuf.Reset()
+	if code := runVerifyCLI([]string{"--prover", validFW}, &outBuf, &errBuf); code != 1 {
+		t.Fatalf("expected --prover without mode to exit 1, got code=%d stderr=%q", code, errBuf.String())
+	}
+
+	outBuf.Reset()
+	errBuf.Reset()
+	if code := runVerifyCLI([]string{"--prover=builtin", validFW}, &outBuf, &errBuf); code != 0 || !strings.Contains(outBuf.String(), "proved") {
+		t.Fatalf("expected --prover=builtin to succeed, got code=%d out=%q err=%q", code, outBuf.String(), errBuf.String())
+	}
+
+	outBuf.Reset()
+	errBuf.Reset()
+	if code := runVerifyCLI([]string{"--prover", "builtin", validFW}, &outBuf, &errBuf); code != 0 {
+		t.Fatalf("expected --prover builtin to succeed, got code=%d out=%q err=%q", code, outBuf.String(), errBuf.String())
+	}
+
+	// 3. --explain prints proof explanation trace output.
+	outBuf.Reset()
+	errBuf.Reset()
+	if code := runVerifyCLI([]string{"--explain", validFW}, &outBuf, &errBuf); code != 0 {
+		t.Fatalf("expected --explain to succeed, got code=%d out=%q err=%q", code, outBuf.String(), errBuf.String())
+	}
+	if !strings.Contains(outBuf.String(), "comm") || !strings.Contains(strings.ToLower(outBuf.String()), "proved") {
+		t.Fatalf("unexpected --explain output:\n%s", outBuf.String())
+	}
+
+	// 4. verify <dir> invokes VerifyPackage across a.fw + b.fw (catching cross-file lock cycle).
+	pkgDir := t.TempDir()
+	writeFWFile(t, pkgDir, "a.fw", `package main
+
+locked fn lockA() {
+	lockB()
+}
+`)
+	writeFWFile(t, pkgDir, "b.fw", `package main
+
+locked fn lockB() {
+	lockA()
+}
+`)
+	outBuf.Reset()
+	errBuf.Reset()
+	code := runVerifyCLI([]string{pkgDir}, &outBuf, &errBuf)
+	if code != 1 {
+		t.Fatalf("expected verify <dir> to catch cross-file lock cycle and exit 1, got code=%d out=%q err=%q", code, outBuf.String(), errBuf.String())
+	}
+	if !strings.Contains(outBuf.String(), "disproved") {
+		t.Fatalf("expected disproved cross-file lock cycle in output:\n%s", outBuf.String())
+	}
+}

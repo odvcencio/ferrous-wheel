@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"sort"
 	"strings"
 	"syscall"
 
@@ -44,7 +45,7 @@ const (
 	usageEval   = "Usage: ferrous-wheel eval [--cwd DIR] [--policy FILE] <code> [--] [args...]\n"
 	usageBuild  = "Usage: ferrous-wheel build [--policy FILE] <file.fw|dir> [-o output]\n"
 	usageEmit   = "Usage: ferrous-wheel emit <file.fw> (or: ferrous-wheel emit [--go|--gsx|--selena[=target]|--elio[=target]] <file.fw>)\n"
-	usageVerify = "Usage: ferrous-wheel verify [--strict] [--json] [--tcb] [--bv64|--overflow=MODE] [--export-lean DIR] [--export-smt DIR] <file.fw|dir>...\n"
+	usageVerify = "Usage: ferrous-wheel verify [--strict] [--json] [--tcb] [--explain] [--prover=MODE] [--bv64|--overflow=MODE] [--export-lean DIR] [--export-smt DIR] <file.fw|dir>...\n"
 	usageCache  = "Usage: ferrous-wheel cache <dir|clean>\n"
 	usageFmt    = "Usage: ferrous-wheel fmt [--check|-w] <file.fw>...\n"
 	usageLint   = "Usage: ferrous-wheel lint [--fix] <file.fw|dir>...\n"
@@ -102,7 +103,7 @@ func helpForCommand(cmd string) (string, bool) {
 	case "emit":
 		return usageEmit + "\nFlags:\n  --go                   Emit standalone Go source (default)\n  --gsx                  Emit native .gsx component/island source instead of Go\n  --selena[=TARGET]      Emit Selena shader target (wgsl, glsl, metal, gles; default wgsl)\n  --elio[=TARGET]        Emit Elio compute kernel target (wgsl, glsl, metal; default wgsl)\n  -                      Read .fw source from stdin\n", true
 	case "verify":
-		return usageVerify + "\nFlags:\n  --strict               Require every theorem, bounded check, and ensures postcondition to be statically proved\n  --json                 Output verification report (and tcb) as JSON\n  --tcb                  Print the unified TCB / explicit assumptions report\n  --bv64                 Model integer arithmetic with machine bit-widths (QF_BV / overflow checks)\n  --overflow=MODE        Overflow model: unbounded-Z (default), bv64, or checked\n  --export-lean DIR      Export theorem, fn contract, and struct invariant Lean 4 (.lean) files into DIR\n  --export-smt DIR       Export theorem, fn contract, and struct invariant SMT-LIB2 (.smt2) files into DIR\n", true
+		return usageVerify + "\nFlags:\n  --strict               Require every theorem, bounded check, and ensures postcondition to be statically proved\n  --json                 Output verification report (and tcb) as JSON\n  --tcb                  Print the unified TCB / explicit assumptions report\n  --explain              Print detailed proof explanation traces\n  --prover=MODE          Solver backend: builtin (default), auto, z3, cvc5, or lean\n  --bv64                 Model integer arithmetic with machine bit-widths (QF_BV / overflow checks)\n  --overflow=MODE        Overflow model: unbounded-Z (default), bv64, or checked\n  --export-lean DIR      Export theorem, fn contract, and struct invariant Lean 4 (.lean) files into DIR\n  --export-smt DIR       Export theorem, fn contract, and struct invariant SMT-LIB2 (.smt2) files into DIR\n", true
 	case "cache":
 		return usageCache + "\nSubcommands:\n  dir              Print the compiled script cache directory\n  clean            Remove cached compiled script binaries\n", true
 	case "fmt":
@@ -986,10 +987,76 @@ type verifyJSONFileReport struct {
 	TCB    *ferrouswheel.TCBReport   `json:"tcb,omitempty"`
 }
 
+func validateProverMode(mode string) (string, error) {
+	m := strings.ToLower(strings.TrimSpace(mode))
+	switch m {
+	case "", "builtin", "auto", "z3", "cvc5", "lean":
+		return m, nil
+	default:
+		return "", fmt.Errorf("unknown prover mode %q (expected builtin, auto, z3, cvc5, or lean)", mode)
+	}
+}
+
+type verifyTarget struct {
+	label string
+	dir   string
+	isDir bool
+	files []string
+}
+
+func collectVerifyTargets(inputs []string) ([]verifyTarget, error) {
+	if len(inputs) == 1 && inputs[0] == "-" {
+		return []verifyTarget{{label: "-", files: []string{"-"}}}, nil
+	}
+	var targets []verifyTarget
+	dirIndex := make(map[string]int)
+	for _, p := range inputs {
+		info, err := os.Stat(p)
+		if err != nil {
+			return nil, err
+		}
+		if !info.IsDir() {
+			targets = append(targets, verifyTarget{label: p, files: []string{p}})
+			continue
+		}
+		var walked []string
+		err = filepath.WalkDir(p, func(path string, d os.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if !d.IsDir() && strings.HasSuffix(path, ".fw") {
+				walked = append(walked, path)
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		sort.Strings(walked)
+		for _, path := range walked {
+			dir := filepath.Dir(path)
+			idx, ok := dirIndex[dir]
+			if !ok {
+				idx = len(targets)
+				dirIndex[dir] = idx
+				targets = append(targets, verifyTarget{
+					label: dir,
+					dir:   dir,
+					isDir: true,
+				})
+			}
+			targets[idx].files = append(targets[idx].files, path)
+		}
+	}
+	return targets, nil
+}
+
 func runVerifyCLI(args []string, stdout, stderr io.Writer) int {
 	strict := false
 	asJSON := false
 	showTCB := false
+	explain := false
+	proverMode := ""
 	overflowMode := string(ferrouswheel.OverflowUnboundedZ)
 	exportLeanDir := ""
 	exportSMTDir := ""
@@ -1007,6 +1074,21 @@ func runVerifyCLI(args []string, stdout, stderr io.Writer) int {
 			asJSON = true
 		case a == "--tcb":
 			showTCB = true
+		case a == "--explain":
+			explain = true
+		case a == "--prover":
+			if i+1 >= len(args) || args[i+1] == "" {
+				fmt.Fprint(stderr, usageVerify)
+				return 1
+			}
+			i++
+			proverMode = args[i]
+		case strings.HasPrefix(a, "--prover="):
+			proverMode = strings.TrimPrefix(a, "--prover=")
+			if proverMode == "" {
+				fmt.Fprint(stderr, usageVerify)
+				return 1
+			}
 		case a == "--bv64":
 			overflowMode = string(ferrouswheel.OverflowBV64)
 		case a == "--overflow":
@@ -1043,6 +1125,12 @@ func runVerifyCLI(args []string, stdout, stderr io.Writer) int {
 			inputs = append(inputs, a)
 		}
 	}
+	normProver, pErr := validateProverMode(proverMode)
+	if pErr != nil {
+		fmt.Fprintf(stderr, "error: %v\n", pErr)
+		return 1
+	}
+	proverMode = normProver
 	normMode, mErr := ferrouswheel.NormalizeOverflowMode(overflowMode)
 	if mErr != nil {
 		fmt.Fprintf(stderr, "error: %v\n", mErr)
@@ -1054,18 +1142,12 @@ func runVerifyCLI(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	var files []string
-	if len(inputs) == 1 && inputs[0] == "-" {
-		files = []string{"-"}
-	} else {
-		expanded, err := expandFWPaths(inputs)
-		if err != nil {
-			fmt.Fprintf(stderr, "error: %v\n", err)
-			return 1
-		}
-		files = expanded
+	targets, err := collectVerifyTargets(inputs)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
 	}
-	if len(files) == 0 {
+	if len(targets) == 0 {
 		fmt.Fprintf(stderr, "error: no .fw files found\n")
 		return 1
 	}
@@ -1083,64 +1165,90 @@ func runVerifyCLI(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
+	verifyOpts := ferrouswheel.VerifyOptions{
+		Strict:       strict,
+		Prover:       proverMode,
+		Explain:      explain,
+		OverflowMode: overflowMode,
+	}
+
 	var jsonReports []verifyJSONFileReport
 	failed := false
-	for _, f := range files {
+	for _, target := range targets {
 		var (
-			src []byte
-			err error
+			report *ferrouswheel.ProofReport
+			err    error
 		)
-		if f == "-" {
-			src, err = io.ReadAll(os.Stdin)
+		sources := make(map[string][]byte, len(target.files))
+		for _, f := range target.files {
+			var (
+				src     []byte
+				readErr error
+			)
+			if f == "-" {
+				src, readErr = io.ReadAll(os.Stdin)
+			} else {
+				src, readErr = os.ReadFile(f)
+			}
+			if readErr != nil {
+				fmt.Fprintf(stderr, "error: %v\n", readErr)
+				return 1
+			}
+			sources[f] = src
+		}
+		if target.isDir {
+			report, err = ferrouswheel.VerifyPackage(sources, ferrouswheel.PackageVerifyOptions{
+				VerifyOptions: verifyOpts,
+				HasGoSiblings: dirHasNonTestGoFiles(target.dir),
+			})
 		} else {
-			src, err = os.ReadFile(f)
+			f := target.files[0]
+			report, err = ferrouswheel.VerifySource(sources[f], verifyOpts)
 		}
 		if err != nil {
-			fmt.Fprintf(stderr, "error: %v\n", err)
-			return 1
-		}
-		report, err := ferrouswheel.VerifySource(src, ferrouswheel.VerifyOptions{
-			Strict:       strict,
-			OverflowMode: overflowMode,
-		})
-		if err != nil {
-			fmt.Fprintf(stderr, "error: %s: %v\n", f, err)
+			fmt.Fprintf(stderr, "error: %s: %v\n", target.label, err)
 			return 1
 		}
 		if exportLeanDir != "" || exportSMTDir != "" {
 			exportOpts := ferrouswheel.DefaultProofExportOptions()
 			exportOpts.BitVec = normMode == ferrouswheel.OverflowBV64
-			arts, artErr := ferrouswheel.ExportAllProofArtifacts(src, exportOpts)
-			if artErr != nil {
-				fmt.Fprintf(stderr, "error: export proofs from %s: %v\n", f, artErr)
-				return 1
-			}
-			for _, art := range arts {
-				if exportLeanDir != "" {
-					if wErr := os.WriteFile(filepath.Join(exportLeanDir, art.Name+".lean"), []byte(art.Lean4), 0644); wErr != nil {
-						fmt.Fprintf(stderr, "error: %v\n", wErr)
-						return 1
-					}
+			for _, f := range target.files {
+				arts, artErr := ferrouswheel.ExportAllProofArtifacts(sources[f], exportOpts)
+				if artErr != nil {
+					fmt.Fprintf(stderr, "error: export proofs from %s: %v\n", f, artErr)
+					return 1
 				}
-				if exportSMTDir != "" {
-					smt := art.SMT2
-					if exportOpts.BitVec && art.SMT2BV != "" {
-						smt = art.SMT2BV
+				for _, art := range arts {
+					if exportLeanDir != "" {
+						if wErr := os.WriteFile(filepath.Join(exportLeanDir, art.Name+".lean"), []byte(art.Lean4), 0644); wErr != nil {
+							fmt.Fprintf(stderr, "error: %v\n", wErr)
+							return 1
+						}
 					}
-					if wErr := os.WriteFile(filepath.Join(exportSMTDir, art.Name+".smt2"), []byte(smt), 0644); wErr != nil {
-						fmt.Fprintf(stderr, "error: %v\n", wErr)
-						return 1
+					if exportSMTDir != "" {
+						smt := art.SMT2
+						if exportOpts.BitVec && art.SMT2BV != "" {
+							smt = art.SMT2BV
+						}
+						if wErr := os.WriteFile(filepath.Join(exportSMTDir, art.Name+".smt2"), []byte(smt), 0644); wErr != nil {
+							fmt.Fprintf(stderr, "error: %v\n", wErr)
+							return 1
+						}
 					}
 				}
 			}
 		}
 		if asJSON {
-			jsonReports = append(jsonReports, verifyJSONFileReport{File: f, Report: report, TCB: report.TCB})
+			jsonReports = append(jsonReports, verifyJSONFileReport{File: target.label, Report: report, TCB: report.TCB})
 		} else {
-			if len(files) > 1 {
-				fmt.Fprintf(stdout, "==> %s\n", f)
+			if len(targets) > 1 {
+				fmt.Fprintf(stdout, "==> %s\n", target.label)
 			}
-			fmt.Fprint(stdout, report.FormatSummary())
+			if explain {
+				fmt.Fprint(stdout, report.FormatExplain())
+			} else {
+				fmt.Fprint(stdout, report.FormatSummary())
+			}
 			if showTCB && report.TCB != nil {
 				fmt.Fprint(stdout, report.TCB.FormatText())
 			}

@@ -580,6 +580,31 @@ func (s *stagedFWPackage) stageLocalImports(target gobuild.Context, check *loade
 	return nil
 }
 
+// dirHasNonTestGoFiles reports whether dir contains any non-test, non-hidden
+// Go source files alongside .fw files.
+func dirHasNonTestGoFiles(dir string) bool {
+	if dir == "" {
+		return false
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
+			continue
+		}
+		if strings.HasSuffix(name, ".go") && !strings.HasSuffix(name, "_test.go") {
+			return true
+		}
+	}
+	return false
+}
+
 // writeGeneratedGo transpiles each .fw file, writes the Go to backingDir and
 // records in replacements where the Go tool must see it. Files of one
 // directory are one Go package: the first file of a package that needs

@@ -150,6 +150,9 @@ func importTypeWithAliasVisited(typ Type, packageName, alias string, visited map
 			Params:  make([]Type, 0, len(t.Params)),
 			Results: make([]Type, 0, len(t.Results)),
 		}
+		if len(t.TypeParams) > 0 {
+			fn.TypeParams = append([]string(nil), t.TypeParams...)
+		}
 		visited[t] = fn
 		for _, param := range t.Params {
 			fn.Params = append(fn.Params, importTypeWithAliasVisited(param, packageName, alias, visited))
@@ -169,6 +172,12 @@ func importTypeWithAliasVisited(typ Type, packageName, alias string, visited map
 			return cached
 		}
 		st := &StructType{Name: t.Name, Fields: make(map[string]Type, len(t.Fields)), Comparable: t.Comparable}
+		if len(t.Embedded) > 0 {
+			st.Embedded = append([]string(nil), t.Embedded...)
+		}
+		if len(t.TypeParams) > 0 {
+			st.TypeParams = append([]string(nil), t.TypeParams...)
+		}
 		visited[t] = st
 		for name, fieldType := range t.Fields {
 			st.Fields[name] = importTypeWithAliasVisited(fieldType, packageName, alias, visited)
@@ -357,6 +366,19 @@ func fromGoTypeWith(t types.Type, seen map[types.Type]Type) Type {
 		nt := &NamedType{Pkg: pkg, Name: named.Obj().Name()}
 		seen[t] = nt
 		nt.Underlying = fromGoTypeWith(named.Underlying(), seen)
+		if st, ok := nt.Underlying.(*StructType); ok {
+			if st.Name == "" {
+				st.Name = nt.Name
+			}
+			if named.TypeParams() != nil && named.TypeParams().Len() > 0 && len(st.TypeParams) == 0 {
+				st.TypeParams = make([]string, named.TypeParams().Len())
+				for i := range named.TypeParams().Len() {
+					st.TypeParams[i] = named.TypeParams().At(i).Obj().Name()
+				}
+			}
+		} else if it, ok := nt.Underlying.(*InterfaceType); ok && it.Name == "" {
+			it.Name = nt.Name
+		}
 		if nMethods := named.NumMethods(); nMethods > 0 {
 			nt.Methods = make(map[string]*FuncType, nMethods)
 			for i := range nMethods {
@@ -391,11 +413,15 @@ func fromGoTypeWith(t types.Type, seen map[types.Type]Type) Type {
 		return fromGoSignatureWith(t, seen)
 	case *types.Struct:
 		fields := make(map[string]Type, t.NumFields())
+		var embedded []string
 		for i := range t.NumFields() {
 			f := t.Field(i)
 			fields[f.Name()] = fromGoTypeWith(f.Type(), seen)
+			if f.Embedded() {
+				embedded = append(embedded, f.Name())
+			}
 		}
-		return &StructType{Name: "", Fields: fields, Comparable: types.Comparable(t)}
+		return &StructType{Name: "", Fields: fields, Embedded: embedded, Comparable: types.Comparable(t)}
 	case *types.Interface:
 		if cached, ok := seen[t]; ok {
 			return cached
@@ -423,6 +449,18 @@ func fromGoSignature(sig *types.Signature) *FuncType {
 }
 
 func fromGoSignatureWith(sig *types.Signature, seen map[types.Type]Type) *FuncType {
+	var typeParams []string
+	if sig.TypeParams() != nil && sig.TypeParams().Len() > 0 {
+		typeParams = make([]string, sig.TypeParams().Len())
+		for i := range sig.TypeParams().Len() {
+			typeParams[i] = sig.TypeParams().At(i).Obj().Name()
+		}
+	} else if sig.RecvTypeParams() != nil && sig.RecvTypeParams().Len() > 0 {
+		typeParams = make([]string, sig.RecvTypeParams().Len())
+		for i := range sig.RecvTypeParams().Len() {
+			typeParams[i] = sig.RecvTypeParams().At(i).Obj().Name()
+		}
+	}
 	params := make([]Type, 0, sig.Params().Len())
 	for i := range sig.Params().Len() {
 		params = append(params, fromGoTypeWith(sig.Params().At(i).Type(), seen))
@@ -431,7 +469,7 @@ func fromGoSignatureWith(sig *types.Signature, seen map[types.Type]Type) *FuncTy
 	for i := range sig.Results().Len() {
 		results = append(results, fromGoTypeWith(sig.Results().At(i).Type(), seen))
 	}
-	return &FuncType{Params: params, Results: results}
+	return &FuncType{TypeParams: typeParams, Params: params, Results: results}
 }
 
 func builtinWebImportScope() ImportScope {

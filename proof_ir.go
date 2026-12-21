@@ -1028,6 +1028,15 @@ func collectReferencedIdents(n *gotreesitter.Node, lang *gotreesitter.Language, 
 	if n == nil {
 		return
 	}
+	if n.Type(lang) == "call_expression" {
+		fn := n.ChildByFieldName("function", lang)
+		if fn != nil && irText(fn, src) == "len" {
+			if args := n.ChildByFieldName("arguments", lang); args != nil {
+				collectReferencedIdents(args, lang, src, out)
+			}
+			return
+		}
+	}
 	if n.Type(lang) == "identifier" {
 		out[irText(n, src)] = true
 		return
@@ -1054,6 +1063,11 @@ func nodeReferencesIdent(n *gotreesitter.Node, target string, lang *gotreesitter
 
 // VerifyIRFunction checks loop invariants and recursive termination (decreases) clauses via boundsDomain.
 func VerifyIRFunction(fn *IRFunc, sp *fnContractSpec, lang *gotreesitter.Language, src []byte) []ProofItem {
+	return VerifyIRFunctionWithStructs(fn, sp, nil, lang, src)
+}
+
+// VerifyIRFunctionWithStructs checks loop invariants and recursive termination with struct refinement assumptions.
+func VerifyIRFunctionWithStructs(fn *IRFunc, sp *fnContractSpec, structs map[string]*structRefinementSpec, lang *gotreesitter.Language, src []byte) []ProofItem {
 	if fn == nil || sp == nil || lang == nil {
 		return nil
 	}
@@ -1078,6 +1092,10 @@ func VerifyIRFunction(fn *IRFunc, sp *fnContractSpec, lang *gotreesitter.Languag
 		}
 		ptrHazard := hasPointerWriteOrAddrOf(meta.body, lang, src)
 		entryDom, bodyDom := irBuildLoopDomain(sp, meta, lang, src)
+		for _, p := range sp.params {
+			assumeStructRefinements(entryDom, p, structs, lang, src, nil, sp.file)
+			assumeStructRefinements(bodyDom, p, structs, lang, src, nil, sp.file)
+		}
 		mutated := collectMutatedVars(meta.body, lang, src)
 		for _, inv := range meta.invs {
 			pt := inv.StartPoint()
@@ -1429,11 +1447,27 @@ func VerifyFnEnsuresViaIR(sp *fnContractSpec, ensuresNode *gotreesitter.Node, la
 				cur.addDiff(boundsZeroNode, in.Dest.Name, -in.Imm)
 			case IRCopy:
 				latest[in.Dest.OrigName] = in.Dest.Name
+				bound := false
 				if len(in.Args) == 1 {
 					srcName := in.Args[0]
-					cur.addDiff(in.Dest.Name, srcName, 0)
-					cur.addDiff(srcName, in.Dest.Name, 0)
-					if mn, hasMn, mx, hasMx := cur.intervalIdent(srcName); hasMn || hasMx {
+					if _, hasNode := cur.nodes[srcName]; hasNode || latest[srcName] != "" {
+						cur.addDiff(in.Dest.Name, srcName, 0)
+						cur.addDiff(srcName, in.Dest.Name, 0)
+						if mn, hasMn, mx, hasMx := cur.intervalIdent(srcName); hasMn || hasMx {
+							if hasMn {
+								if neg, ok := checkedNeg64(mn); ok {
+									cur.addDiff(boundsZeroNode, in.Dest.Name, neg)
+								}
+							}
+							if hasMx {
+								cur.addDiff(in.Dest.Name, boundsZeroNode, mx)
+							}
+						}
+						bound = true
+					}
+				}
+				if !bound && in.Node != nil {
+					if mn, hasMn, mx, hasMx := intervalSSA(cur, in.Node, latest, lang, src); hasMn || hasMx {
 						if hasMn {
 							if neg, ok := checkedNeg64(mn); ok {
 								cur.addDiff(boundsZeroNode, in.Dest.Name, neg)
@@ -1477,10 +1511,15 @@ func VerifyFnEnsuresViaIR(sp *fnContractSpec, ensuresNode *gotreesitter.Node, la
 					haveAllLower := true
 					for i, arg := range in.Args {
 						var pd *boundsDomain
-						for _, cand := range predDoms {
-							if _, has := cand.nodes[arg]; has {
-								pd = cand
-								break
+						if len(in.Args) == len(blk.Preds) {
+							pd = blockOutDom[blk.Preds[i]]
+						}
+						if pd == nil {
+							for _, cand := range predDoms {
+								if _, has := cand.nodes[arg]; has {
+									pd = cand
+									break
+								}
 							}
 						}
 						if pd == nil {

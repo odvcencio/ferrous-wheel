@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -131,8 +132,14 @@ type document struct {
 }
 
 type directoryState struct {
-	env   *ferrouswheel.TypeEnv
-	dirty bool
+	env           *ferrouswheel.TypeEnv
+	dirty         bool
+	version       uint64
+	verifyReport  *ferrouswheel.ProofReport
+	verifyMode    string
+	verifyVersion uint64
+	verifyMulti   bool
+	verifyChecked bool
 }
 
 // --- Server ---
@@ -198,6 +205,10 @@ func (s *lspServer) handle(msg *jsonrpcMessage) *jsonrpcMessage {
 			s.overflowMode = mode
 			var openURIs []string
 			if changed {
+				for _, state := range s.dirs {
+					state.verifyReport = nil
+					state.verifyChecked = false
+				}
 				openURIs = make([]string, 0, len(s.docs))
 				for uri := range s.docs {
 					openURIs = append(openURIs, uri)
@@ -422,7 +433,11 @@ func (s *lspServer) directoryStateLocked(dir string) *directoryState {
 }
 
 func (s *lspServer) markDirDirtyLocked(dir string) {
-	s.directoryStateLocked(dir).dirty = true
+	state := s.directoryStateLocked(dir)
+	state.dirty = true
+	state.version++
+	state.verifyReport = nil
+	state.verifyChecked = false
 }
 
 func (s *lspServer) gatherDirSourcesLocked(dir string) map[string][]byte {
@@ -521,9 +536,59 @@ func (s *lspServer) closeDoc(uri string) {
 	})
 }
 
+func filterProofReportForFile(report *ferrouswheel.ProofReport, path string) *ferrouswheel.ProofReport {
+	if report == nil {
+		return nil
+	}
+	cleanPath := filepath.Clean(path)
+	filtered := make([]ferrouswheel.ProofItem, 0, len(report.Items))
+	for _, it := range report.Items {
+		if it.File == "" || filepath.Clean(it.File) == cleanPath {
+			filtered = append(filtered, it)
+		}
+	}
+	return &ferrouswheel.ProofReport{
+		Items:          filtered,
+		ErasedRequires: report.ErasedRequires,
+		OverflowMode:   report.OverflowMode,
+		OverflowRisks:  report.OverflowRisks,
+		TCB:            report.TCB,
+	}
+}
+
 func (s *lspServer) verifyDocLocked(doc *document) *ferrouswheel.ProofReport {
 	if doc == nil {
 		return nil
+	}
+	if doc.dir != "" {
+		dirState := s.directoryStateLocked(doc.dir)
+		if dirState.verifyChecked && dirState.verifyMode == s.overflowMode && dirState.verifyVersion == dirState.version {
+			if dirState.verifyMulti && dirState.verifyReport != nil {
+				return filterProofReportForFile(dirState.verifyReport, doc.path)
+			}
+		} else {
+			files := s.gatherDirSourcesLocked(doc.dir)
+			if len(files) > 1 {
+				report, err := ferrouswheel.VerifyPackage(files, ferrouswheel.PackageVerifyOptions{
+					VerifyOptions: ferrouswheel.VerifyOptions{OverflowMode: s.overflowMode},
+					HasGoSiblings: dirHasNonTestGoFiles(doc.dir),
+				})
+				if err != nil {
+					return nil
+				}
+				dirState.verifyReport = report
+				dirState.verifyMode = s.overflowMode
+				dirState.verifyVersion = dirState.version
+				dirState.verifyMulti = true
+				dirState.verifyChecked = true
+				return filterProofReportForFile(report, doc.path)
+			}
+			dirState.verifyReport = nil
+			dirState.verifyMode = s.overflowMode
+			dirState.verifyVersion = dirState.version
+			dirState.verifyMulti = false
+			dirState.verifyChecked = true
+		}
 	}
 	if doc.verifyText == doc.text && doc.verifyMode == s.overflowMode && doc.verifyReport != nil {
 		return doc.verifyReport
@@ -1063,16 +1128,10 @@ func (s *lspServer) completion(id *json.RawMessage, uri string, pos position) *j
 					}
 				}
 			}
-			// Check if it's a struct type name - offer fields
+			// Check if it's a struct type name - offer fields and methods
 			if len(items) == 0 {
 				if st, err := doc.env.LookupStruct(prefix); err == nil {
-					for fname := range st.Fields {
-						items = append(items, completionItem{
-							Label:  fname,
-							Kind:   5, // Field
-							Detail: st.Fields[fname].String(),
-						})
-					}
+					items = appendStructFieldCompletions(items, doc.env, st)
 				}
 			}
 			// Check if it's an imported (or script auto-imported) package - offer exports
@@ -1386,6 +1445,15 @@ func isFWCmdType(typ ferrouswheel.Type) bool {
 }
 
 func appendStructFieldCompletions(items []completionItem, env *ferrouswheel.TypeEnv, typ ferrouswheel.Type) []completionItem {
+	seen := make(map[string]bool, len(items))
+	for _, it := range items {
+		seen[it.Label] = true
+	}
+	visited := make(map[string]bool)
+	return appendStructFieldCompletionsSeen(items, env, typ, seen, visited)
+}
+
+func appendStructFieldCompletionsSeen(items []completionItem, env *ferrouswheel.TypeEnv, typ ferrouswheel.Type, seen, visited map[string]bool) []completionItem {
 	for {
 		ptr, ok := typ.(*ferrouswheel.PointerType)
 		if !ok {
@@ -1393,18 +1461,94 @@ func appendStructFieldCompletions(items []completionItem, env *ferrouswheel.Type
 		}
 		typ = ptr.Elem
 	}
+	emitStruct := func(st *ferrouswheel.StructType, subst map[string]ferrouswheel.Type) {
+		if st == nil {
+			return
+		}
+		var fields map[string]ferrouswheel.Type
+		var methods map[string]*ferrouswheel.FuncType
+		if env != nil {
+			fields = env.AllStructFields(st)
+			methods = env.AllStructMethods(st)
+		} else {
+			fields = st.Fields
+		}
+		fieldNames := make([]string, 0, len(fields))
+		for fname := range fields {
+			fieldNames = append(fieldNames, fname)
+		}
+		sort.Strings(fieldNames)
+		for _, fname := range fieldNames {
+			if seen[fname] {
+				continue
+			}
+			seen[fname] = true
+			ft := fields[fname]
+			if len(subst) > 0 && ft != nil {
+				ft = ferrouswheel.SubstituteTypeParams(ft, subst)
+			}
+			detail := ""
+			if ft != nil {
+				detail = ft.String()
+			}
+			items = append(items, completionItem{Label: fname, Kind: 5, Detail: detail})
+		}
+		methodNames := make([]string, 0, len(methods))
+		for mname := range methods {
+			methodNames = append(methodNames, mname)
+		}
+		sort.Strings(methodNames)
+		for _, mname := range methodNames {
+			if seen[mname] {
+				continue
+			}
+			seen[mname] = true
+			mt := methods[mname]
+			detail := ""
+			if mt != nil {
+				if len(subst) > 0 {
+					detail = ferrouswheel.SubstituteTypeParams(mt, subst).String()
+				} else {
+					detail = mt.String()
+				}
+			}
+			items = append(items, completionItem{Label: mname, Kind: 2, Detail: detail})
+		}
+	}
 	switch t := typ.(type) {
 	case *ferrouswheel.StructType:
-		for fname, ftype := range t.Fields {
-			items = append(items, completionItem{Label: fname, Kind: 5, Detail: ftype.String()})
-		}
+		emitStruct(t, nil)
 	case *ferrouswheel.NamedType:
-		if st, err := env.LookupStruct(t.Name); err == nil {
-			for fname, ftype := range st.Fields {
-				items = append(items, completionItem{Label: fname, Kind: 5, Detail: ftype.String()})
+		if visited[t.Name] {
+			return items
+		}
+		visited[t.Name] = true
+		if env != nil {
+			if st, err := env.LookupStruct(t.Name); err == nil && st != nil {
+				emitStruct(st, nil)
 			}
-		} else if t.Underlying != nil {
-			return appendStructFieldCompletions(items, env, t.Underlying)
+		}
+		if t.Underlying != nil {
+			return appendStructFieldCompletionsSeen(items, env, t.Underlying, seen, visited)
+		}
+	case *ferrouswheel.GenericType:
+		if env != nil {
+			if st, err := env.LookupStruct(t.Name); err == nil && st != nil {
+				n := len(st.TypeParams)
+				if len(t.TypeParams) < n {
+					n = len(t.TypeParams)
+				}
+				var subst map[string]ferrouswheel.Type
+				if n > 0 {
+					subst = make(map[string]ferrouswheel.Type, n)
+					for i := 0; i < n; i++ {
+						if st.TypeParams[i] != "" && t.TypeParams[i] != nil {
+							subst[st.TypeParams[i]] = t.TypeParams[i]
+						}
+					}
+				}
+				emitStruct(st, subst)
+			}
 		}
 	}
 	return items
