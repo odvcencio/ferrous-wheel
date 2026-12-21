@@ -1,6 +1,23 @@
 # Changelog
 
-## Unreleased
+## v0.10.0 — 2026-12-20
+
+### Ergonomic & CI Portability Upgrades
+
+- **Command literal postfix spread & `.JSON(&dst)`**: Added Go-style postfix `{args...}` slice splicing alongside `{...args}` (still rejecting spread interpolations inside quotes) and overloaded 1-arg `cmd.JSON(&dst)` (including fluent chains and postfix `?`) to lower to `cmd.Decode(&dst)` returning `error`, while preserving 0-arg `cmd.JSON() (map[string]any, error)`.
+- **Automatic kebab-case CLI aliases in `flags!`**: Both snake_case and camelCase/acronym names (`dryRun`, `skipLocalGate`, `httpURL`, `extraTags`) now expose kebab-case primary flags (`--dry-run`, `--skip-local-gate`, `--http-url`, `--extra-tags`) while keeping the original identifiers as deduplicated aliases (including repeatable `[]string` flags).
+- **Contextual `match` keyword**: `match` is now accepted as an identifier in variable declarations (`match := ...`, `let match = ...`, `var match`), parameters (`fn f(match: string)`, `func g(match string)`), struct/selector fields (`b.match`), `for ... in` loop bindings, and expressions alongside `match expr { ... }` (`GLR=0`).
+- **Top-level `guard ... else { return err }` in script mode**: Script-mode error-flow wrapping now detects top-level value `return` statements (stopping at nested function/lambda boundaries) and wraps the script in `_fwScript() error`, printing errors to stderr and exiting `1`.
+- **CI portability**: Added `ferrous-wheel emit --go`, pinned POSIX installer `scripts/install.sh` (`SHA256SUMS` verification + `--from-source` fallback), composite GitHub Action `action.yml`, and an **Idiomatic ops script dialect & CI portability** guide in `README.md`. Updated `verify --help` to list `--tcb`, `--bv64`, and `--overflow=MODE`.
+
+### Verification Soundness, Overflow Modeling, SSA IR, & TCB Report
+
+- **Honest `decide` soundness (`ProofBounded`)**: Non-boolean `by decide` now reports `ProofBounded` (`≈ bounded-tested`) instead of `ProofProved`. `verify --strict` and `TranspileWithOptions{StrictProofs: true}` fail on bounded-only obligations; LSP emits Warning (severity `2`) diagnostics and `bounded-tested` hover badges.
+- **Exact-clause `ensures` & unexported `requires` erasure + inter-procedural chaining**: `isEnsuresProved` matches exact byte spans (`StartByte`/`EndByte`, falling back to `(Line, Col)`); unexported top-level helpers with ≥1 in-file call site, zero escapes, and all call-site preconditions `ProofProved` erase runtime `requires` panics; `verifyFnEnsures` checks callee `requires` and assumes callee `ensures` at call sites.
+- **Machine-integer bit-width & overflow modeling (`proof_bv.go`)**: Added `IntWidth`/`LookupIntWidth` across Go signed/unsigned integer types, `math/big` interval overflow checking (`CheckExprOverflow`/`CheckFnOverflow`), `OverflowMode` (`unbounded-Z`, `bv64`, `checked`), concrete wraparound counterexamples, and CST-driven `ExprToSMTLIB2BV`.
+- **Pure-Go SSA verification IR, loop invariants, & termination (`proof_ir.go`)**: Added `decreases_clause`, `loop_invariant_clause`, and `invariant_statement` (`GLR=0`), SSA CFG lowering with `phi` nodes (`LowerFnToIR`), `boundsDomain`-driven loop invariant and `decreases` termination checks (`VerifyIRFunction`), and `VerifyFnEnsuresViaIR` fallback for multi-branch reassignments.
+- **Unified TCB / Explicit Assumptions Report (`proof_tcb.go`)**: Added `BuildTCBReport` with alias-aware AST scanning for `process`, `network`, `filesystem`, `external_import`, `unsafe`, `reflect`, `raw_shell`, and `cgo` effects, plus explicit assumption entries. Exposed via `ferrous-wheel verify --tcb` and `"tcb"` in `verify --json`.
+- **Proof export portability (`proof_export.go`)**: Extended `verify --export-lean` / `--export-smt` via `ExportAllProofArtifacts` to export `theorem`s, `fn` contracts (including `impl` blocks), and `struct` invariants in Lean 4, unbounded-`Int` SMT-LIB2, and `QF_BV` (`(_ BitVec W)`) SMT-LIB2.
 
 ### CLI Ergonomics, Out-of-Tree Staging, & Ops Helpers
 

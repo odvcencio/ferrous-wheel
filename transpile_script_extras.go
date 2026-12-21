@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode"
 
 	gotreesitter "github.com/odvcencio/gotreesitter"
 )
@@ -233,8 +234,8 @@ func (t *fwTranspiler) tokenizeShellTemplate(inner string, rawMode bool) ([]shel
 				if hole == "" {
 					return nil, fmt.Errorf("empty interpolation in command template")
 				}
-				if strings.HasPrefix(hole, "...") {
-					return nil, fmt.Errorf("spread interpolation {...expr} cannot appear inside quotes")
+				if strings.HasPrefix(hole, "...") || strings.HasSuffix(hole, "...") {
+					return nil, fmt.Errorf("spread interpolation {...expr} / {expr...} cannot appear inside quotes")
 				}
 				exprSrc := hole
 				if transpiled, err := t.transpileInlineFWExpr(exprSrc); err == nil {
@@ -289,6 +290,12 @@ func (t *fwTranspiler) tokenizeShellTemplate(inner string, rawMode bool) ([]shel
 			if strings.HasPrefix(hole, "...") {
 				isSpread = true
 				hole = strings.TrimSpace(strings.TrimPrefix(hole, "..."))
+				if hole == "" {
+					return nil, fmt.Errorf("empty spread interpolation in command template")
+				}
+			} else if strings.HasSuffix(hole, "...") {
+				isSpread = true
+				hole = strings.TrimSpace(strings.TrimSuffix(hole, "..."))
 				if hole == "" {
 					return nil, fmt.Errorf("empty spread interpolation in command template")
 				}
@@ -551,7 +558,7 @@ func (t *fwTranspiler) emitFlagsBlock(n *gotreesitter.Node) string {
 
 		varName := t.text(nameNode)
 		typeText := strings.TrimSpace(t.text(typeNode))
-		cliName := strings.ReplaceAll(varName, "_", "-")
+		cliName, cliAliases := flagNamesForVar(varName)
 
 		usage := `""`
 		if usageNode != nil {
@@ -625,6 +632,18 @@ func (t *fwTranspiler) emitFlagsBlock(n *gotreesitter.Node) string {
 			t.expectedType = prevExp
 		}
 
+		seenNames := map[string]bool{cliName: true}
+		registerAlias := func(alias string) {
+			if alias == "" || seenNames[alias] {
+				return
+			}
+			seenNames[alias] = true
+			aliasUsage := fmt.Sprintf("%q", "alias for --"+cliName)
+			if isStringSlice {
+				return
+			}
+			fmt.Fprintf(&b, "%s(&%s, %q, %s, %s)\n", regFn, varName, alias, defExpr, aliasUsage)
+		}
 		if isStringSlice {
 			if defNode != nil {
 				fmt.Fprintf(&b, "%s := %s\n", varName, defExpr)
@@ -634,13 +653,25 @@ func (t *fwTranspiler) emitFlagsBlock(n *gotreesitter.Node) string {
 			holder := t.nextTempName("FlagSlice")
 			fmt.Fprintf(&b, "%s := &_fwStringSliceFlag{dst: &%s}\n", holder, varName)
 			fmt.Fprintf(&b, "flag.Var(%s, %q, %s)\n", holder, cliName, usage)
-			if shortName != "" {
+			for _, alias := range cliAliases {
+				if alias == "" || seenNames[alias] {
+					continue
+				}
+				seenNames[alias] = true
+				fmt.Fprintf(&b, "flag.Var(%s, %q, %q)\n", holder, alias, "alias for --"+cliName)
+			}
+			if shortName != "" && !seenNames[shortName] {
+				seenNames[shortName] = true
 				fmt.Fprintf(&b, "flag.Var(%s, %q, %s)\n", holder, shortName, usage)
 			}
 		} else {
 			fmt.Fprintf(&b, "var %s %s\n", varName, typeText)
 			fmt.Fprintf(&b, "%s(&%s, %q, %s, %s)\n", regFn, varName, cliName, defExpr, usage)
-			if shortName != "" {
+			for _, alias := range cliAliases {
+				registerAlias(alias)
+			}
+			if shortName != "" && !seenNames[shortName] {
+				seenNames[shortName] = true
 				fmt.Fprintf(&b, "%s(&%s, %q, %s, %s)\n", regFn, varName, shortName, defExpr, usage)
 			}
 		}
@@ -660,6 +691,53 @@ func (t *fwTranspiler) emitFlagsBlock(n *gotreesitter.Node) string {
 		}
 	}
 	return b.String()
+}
+
+// camelToKebab converts camelCase, PascalCase, and snake_case flag names to kebab-case.
+// Examples: dryRun -> dry-run, skipLocalGate -> skip-local-gate, httpURL -> http-url, dry_run -> dry-run.
+func camelToKebab(name string) string {
+	rs := []rune(name)
+	var b strings.Builder
+	for i, r := range rs {
+		if r == '_' || r == '-' {
+			if b.Len() > 0 && b.String()[b.Len()-1] != '-' {
+				b.WriteByte('-')
+			}
+			continue
+		}
+		if unicode.IsUpper(r) {
+			if i > 0 {
+				prev := rs[i-1]
+				prevLowerOrDigit := unicode.IsLower(prev) || unicode.IsDigit(prev)
+				nextLower := i+1 < len(rs) && unicode.IsLower(rs[i+1])
+				if (prevLowerOrDigit || (unicode.IsUpper(prev) && nextLower)) &&
+					b.Len() > 0 && b.String()[b.Len()-1] != '-' {
+					b.WriteByte('-')
+				}
+			}
+			b.WriteRune(unicode.ToLower(r))
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// flagNamesForVar returns the primary CLI flag name (kebab-case) and compatible aliases.
+func flagNamesForVar(varName string) (primary string, aliases []string) {
+	primary = camelToKebab(varName)
+	seen := map[string]bool{primary: true}
+	addAlias := func(a string) {
+		if a == "" || seen[a] {
+			return
+		}
+		seen[a] = true
+		aliases = append(aliases, a)
+	}
+	// Preserve legacy underscore-to-hyphen form and original camelCase identifier as aliases.
+	addAlias(strings.ReplaceAll(varName, "_", "-"))
+	addAlias(varName)
+	return primary, aliases
 }
 
 // splitFStringDebugEquals checks if an f-string hole uses Python-style debug syntax:

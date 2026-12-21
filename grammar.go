@@ -1182,6 +1182,33 @@ func Grammar() *GrammarType {
 			Str(")"),
 		))
 
+		// --- contextual `match` identifier support ---
+		// Allows `match` to remain usable as a variable/parameter/field/selector name
+		// (e.g. `match := re.FindString(s)`, `let match = ...`, `fn f(match: string)`, `r.match`)
+		// while keeping `match expr { ... }` parsed as match_expression.
+		matchIdent := Alias(Str("match"), "identifier", true)
+		identOrMatch := Choice(Sym("identifier"), matchIdent)
+		AppendChoice(g, "_expression", matchIdent)
+		for _, ruleName := range []string{
+			"let_declaration",
+			"let_typed_binding",
+			"let_struct_field",
+			"fn_typed_param",
+			"var_spec",
+			"parameter_declaration",
+			"for_in_statement",
+			"for_in_index_statement",
+			"struct_field_decl",
+		} {
+			if r, ok := g.Rules[ruleName]; ok {
+				g.Define(ruleName, replaceIdentSym(r, identOrMatch))
+			}
+		}
+		// Allow `obj.match` selector fields (note `_field_identifier` is inlined by go_grammar.go).
+		if r, ok := g.Rules["_field_identifier"]; ok {
+			g.Define("_field_identifier", Choice(r, matchIdent))
+		}
+
 		// Wire into grammar
 		for _, r := range []*Rule{
 			Sym("struct_declaration"),
@@ -1531,6 +1558,26 @@ func scaleExprPrecedence(r *Rule) *Rule {
 		clone.Children = make([]*Rule, len(r.Children))
 		for i, c := range r.Children {
 			clone.Children[i] = scaleExprPrecedence(c)
+		}
+	}
+	return &clone
+}
+
+func replaceIdentSym(r *Rule, replacement *Rule) *Rule {
+	if r == nil {
+		return nil
+	}
+	if r.Kind == RuleSymbol && r.Value == "identifier" {
+		return replacement
+	}
+	if r.Kind == RuleToken || r.Kind == RuleImmToken {
+		return r
+	}
+	clone := *r
+	if len(r.Children) > 0 {
+		clone.Children = make([]*Rule, len(r.Children))
+		for i, c := range r.Children {
+			clone.Children[i] = replaceIdentSym(c, replacement)
 		}
 	}
 	return &clone

@@ -447,3 +447,168 @@ fmt.Println(strings.Join(copied, "|"))
 		t.Fatalf("expected %q, got %q", want, strings.TrimSpace(stdout))
 	}
 }
+
+func TestShellCommandPostfixSpreadAndJSONOverload(t *testing.T) {
+	fw := `package main
+
+import (
+	"fmt"
+	"strings"
+)
+
+type runItem struct {
+	ID int ` + "`json:\"id\"`" + `
+}
+
+fn runAll() -> error {
+	extra := []string{"-n", "hello world"}
+	gotPost := $` + "`echo {extra...}`" + `.Text()?
+	gotPre := $` + "`echo {...extra}`" + `.Text()?
+	if gotPost != gotPre || gotPost != "hello world" {
+		return fmt.Errorf("spread mismatch: post=%q pre=%q", gotPost, gotPre)
+	}
+	var runs []runItem
+	$` + "`printf '[{\"id\":42}]'`" + `.Cwd(".").JSON(&runs)?
+	if len(runs) != 1 || runs[0].ID != 42 {
+		return fmt.Errorf("unexpected runs: %+v", runs)
+	}
+	raw, err := $` + "`printf '{\"ok\":true}'`" + `.JSON()
+	if err != nil || raw["ok"] != true {
+		return fmt.Errorf("unexpected raw map: %v err=%v", raw, err)
+	}
+	$` + "`echo streamed`" + `.Stream()?
+	fmt.Println(strings.Join([]string{gotPost, fmt.Sprintf("%d", runs[0].ID)}, "|"))
+	return nil
+}
+
+fn main() {
+	if err := runAll(); err != nil {
+		panic(err)
+	}
+}
+`
+	stdout, _ := compileAndRunFW(t, fw)
+	if !strings.Contains(stdout, "streamed") || !strings.Contains(stdout, "hello world|42") {
+		t.Fatalf("unexpected stdout: %q", stdout)
+	}
+
+	// Reject postfix spread inside quotes just like prefix spread.
+	_, err := Transpile([]byte(`_ = $` + "`echo \"{extra...}\"`" + `.Text()`))
+	if err == nil || !strings.Contains(err.Error(), "cannot appear inside quotes") {
+		t.Fatalf("expected quoted spread error, got %v", err)
+	}
+}
+
+func TestFlagsCamelCaseKebabAliases(t *testing.T) {
+	cases := map[string]string{
+		"dryRun":        "dry-run",
+		"skipLocalGate": "skip-local-gate",
+		"httpURL":       "http-url",
+		"URLPath":       "url-path",
+		"dry_run":       "dry-run",
+		"port":          "port",
+	}
+	for in, want := range cases {
+		if got := camelToKebab(in); got != want {
+			t.Errorf("camelToKebab(%q) = %q, want %q", in, got, want)
+		}
+	}
+
+	fw := `flags! {
+	dryRun: bool = false, short: "n", "preview actions"
+	skipLocalGate: bool = false, "skip local test gate"
+	httpURL: string = "", "target URL"
+	extraTags: []string, "repeatable tags"
+}
+
+fmt.Println(f"dryRun={dryRun} skip={skipLocalGate} url={httpURL} tags={strings.Join(extraTags, ",")}")
+`
+	// Kebab-case CLI flags
+	outKebab, _ := compileAndRunFW(t, fw, "--dry-run", "--skip-local-gate", "--http-url", "https://example.com", "--extra-tags", "a", "--extra-tags", "b")
+	want := "dryRun=true skip=true url=https://example.com tags=a,b"
+	if strings.TrimSpace(outKebab) != want {
+		t.Fatalf("kebab flags: got %q, want %q", strings.TrimSpace(outKebab), want)
+	}
+	// Legacy camelCase aliases still work
+	outCamel, _ := compileAndRunFW(t, fw, "--dryRun", "--skipLocalGate", "--httpURL", "https://example.com", "--extraTags", "a", "--extraTags", "b")
+	if strings.TrimSpace(outCamel) != want {
+		t.Fatalf("camel flags: got %q, want %q", strings.TrimSpace(outCamel), want)
+	}
+}
+
+func TestContextualMatchIdentifier(t *testing.T) {
+	fw := `package main
+
+import (
+	"fmt"
+	"strings"
+)
+
+type box struct {
+	match string
+}
+
+fn echoMatch(match: string) -> string => match
+func echoGo(match string) string { return match }
+
+fn classify(n: int) -> string {
+	return match n {
+		1 => "one"
+		_ => "other"
+	}
+}
+
+fn main() {
+	match := "short"
+	match = "assigned"
+	let other = match
+	var declared string = "var"
+	b := box{match: "field"}
+	items := []string{"item"}
+	var loopVal string
+	for match in items {
+		loopVal = match
+	}
+	parts := []string{other, declared, echoMatch("fn"), echoGo("go"), b.match, loopVal, classify(1), classify(2)}
+	fmt.Println(strings.Join(parts, "|"))
+}
+`
+	stdout, _ := compileAndRunFW(t, fw)
+	want := "assigned|var|fn|go|field|item|one|other"
+	if strings.TrimSpace(stdout) != want {
+		t.Fatalf("got %q, want %q", strings.TrimSpace(stdout), want)
+	}
+}
+
+func TestScriptModeTopLevelGuardReturnError(t *testing.T) {
+	fw := `guard len(os.Args) > 1 else { return fmt.Errorf("missing target arg") }
+fmt.Println(f"target={os.Args[1]}")
+`
+	stdout, _ := compileAndRunFW(t, fw, "prod")
+	if strings.TrimSpace(stdout) != "target=prod" {
+		t.Fatalf("expected target=prod, got %q", strings.TrimSpace(stdout))
+	}
+
+	goCode, err := Transpile([]byte(fw))
+	if err != nil {
+		t.Fatalf("Transpile error: %v", err)
+	}
+	if !strings.Contains(goCode, "func _fwScript()") || !strings.Contains(goCode, "os.Exit(1)") {
+		t.Fatalf("expected top-level guard return error to wrap in _fwScript(), got:\n%s", goCode)
+	}
+
+	// Nested fn returning error must not trigger _fwScript() at top level.
+	nested := `fn helper(x: int) -> error {
+	guard x > 0 else { return fmt.Errorf("bad") }
+	return nil
+}
+fmt.Println(helper(1))
+`
+	nestedGo, err := Transpile([]byte(nested))
+	if err != nil {
+		t.Fatalf("nested Transpile error: %v", err)
+	}
+	if strings.Contains(nestedGo, "func _fwScript()") {
+		t.Fatalf("nested fn return must not wrap script in _fwScript(), got:\n%s", nestedGo)
+	}
+}

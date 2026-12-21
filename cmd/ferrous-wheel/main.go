@@ -37,7 +37,7 @@ const (
 	usageRun    = "Usage: ferrous-wheel run [--cwd DIR] [--policy FILE] [--watch] <file.fw|dir> [--] [args...]\n"
 	usageEval   = "Usage: ferrous-wheel eval [--cwd DIR] [--policy FILE] <code> [--] [args...]\n"
 	usageBuild  = "Usage: ferrous-wheel build [--policy FILE] <file.fw|dir> [-o output]\n"
-	usageEmit   = "Usage: ferrous-wheel emit <file.fw> (or: ferrous-wheel emit [--gsx|--selena[=target]|--elio[=target]] <file.fw>)\n"
+	usageEmit   = "Usage: ferrous-wheel emit <file.fw> (or: ferrous-wheel emit [--go|--gsx|--selena[=target]|--elio[=target]] <file.fw>)\n"
 	usageVerify = "Usage: ferrous-wheel verify [--strict] [--json] [--tcb] [--bv64|--overflow=MODE] [--export-lean DIR] [--export-smt DIR] <file.fw|dir>...\n"
 	usageCache  = "Usage: ferrous-wheel cache <dir|clean>\n"
 	usageFmt    = "Usage: ferrous-wheel fmt [--check|-w] <file.fw>...\n"
@@ -92,9 +92,9 @@ func helpForCommand(cmd string) (string, bool) {
 	case "package":
 		return helpPackageText(), true
 	case "emit":
-		return usageEmit + "\nFlags:\n  --gsx                  Emit native .gsx component/island source instead of Go\n  --selena[=TARGET]      Emit Selena shader target (wgsl, glsl, metal, gles; default wgsl)\n  --elio[=TARGET]        Emit Elio compute kernel target (wgsl, glsl, metal; default wgsl)\n  -                      Read .fw source from stdin\n", true
+		return usageEmit + "\nFlags:\n  --go                   Emit standalone Go source (default)\n  --gsx                  Emit native .gsx component/island source instead of Go\n  --selena[=TARGET]      Emit Selena shader target (wgsl, glsl, metal, gles; default wgsl)\n  --elio[=TARGET]        Emit Elio compute kernel target (wgsl, glsl, metal; default wgsl)\n  -                      Read .fw source from stdin\n", true
 	case "verify":
-		return usageVerify + "\nFlags:\n  --strict               Require every theorem and ensures postcondition to be statically proved\n  --json                 Output verification report as JSON\n  --export-lean DIR      Export theorem proofs as Lean 4 (.lean) files into DIR\n  --export-smt DIR       Export theorem obligations as SMT-LIB2 (.smt2) files into DIR\n", true
+		return usageVerify + "\nFlags:\n  --strict               Require every theorem, bounded check, and ensures postcondition to be statically proved\n  --json                 Output verification report (and tcb) as JSON\n  --tcb                  Print the unified TCB / explicit assumptions report\n  --bv64                 Model integer arithmetic with machine bit-widths (QF_BV / overflow checks)\n  --overflow=MODE        Overflow model: unbounded-Z (default), bv64, or checked\n  --export-lean DIR      Export theorem, fn contract, and struct invariant Lean 4 (.lean) files into DIR\n  --export-smt DIR       Export theorem, fn contract, and struct invariant SMT-LIB2 (.smt2) files into DIR\n", true
 	case "cache":
 		return usageCache + "\nSubcommands:\n  dir              Print the compiled script cache directory\n  clean            Remove cached compiled script binaries\n", true
 	case "fmt":
@@ -815,6 +815,7 @@ func buildWithPolicy(path, output string, check *loadedPolicy) error {
 }
 
 func runEmitCLI(args []string, stdout, stderr io.Writer) int {
+	asGo := false
 	asGSX := false
 	selenaTarget := ""
 	hasSelena := false
@@ -828,6 +829,8 @@ func runEmitCLI(args []string, stdout, stderr io.Writer) int {
 			msg, _ := helpForCommand("emit")
 			fmt.Fprint(os.Stdout, msg)
 			return 0
+		case a == "--go":
+			asGo = true
 		case a == "--gsx":
 			asGSX = true
 		case a == "--selena":
@@ -854,7 +857,7 @@ func runEmitCLI(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	modeCount := 0
-	for _, b := range []bool{asGSX, hasSelena, hasElio} {
+	for _, b := range []bool{asGo, asGSX, hasSelena, hasElio} {
 		if b {
 			modeCount++
 		}

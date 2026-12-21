@@ -33,11 +33,11 @@ Or use Ferrous Wheel as a full Go superset for libraries and binaries (`enum`, `
 ## Install
 
 Use Go 1.25.0 or newer. The Go module path is `m31labs.dev/ferrous-wheel`.
-Pin the Ferrous Wheel release in build scripts. This example uses v0.9.1:
+Pin the Ferrous Wheel release in build scripts. This example uses v0.10.0:
 
 ```bash
 mkdir -p .bin
-GOBIN="$PWD/.bin" GOWORK=off go install m31labs.dev/ferrous-wheel/cmd/ferrous-wheel@v0.9.1
+GOBIN="$PWD/.bin" GOWORK=off go install m31labs.dev/ferrous-wheel/cmd/ferrous-wheel@v0.10.0
 ```
 
 The pinned compiler can build or run a script:
@@ -70,7 +70,8 @@ ferrous-wheel run   - -- arg1 < script.fw          # run a script from stdin
 ferrous-wheel -e    'fmt.Println(2 + 40)'          # inline one-liner (or `eval`)
 ferrous-wheel eval  --cwd ./work 'fmt.Println($`pwd`?)'
 ferrous-wheel test  -v ./pkg                       # run .fw + *_test.fw (flags before or after target, or after `--`)
-ferrous-wheel emit  myfile.fw                      # transpile to Go on stdout (`-` for stdin)
+ferrous-wheel emit  myfile.fw                      # transpile to Go on stdout (`--go` explicit, `-` for stdin)
+ferrous-wheel emit  --go myfile.fw                 # emit standalone Go (zero-dep when using stdlib + $`...`)
 ferrous-wheel emit  --gsx myfile.fw                # emit native .gsx components and islands
 ferrous-wheel verify [--strict] myfile.fw          # run formal theorems, contracts, and lock analysis
 ferrous-wheel build myfile.fw -o dist/myapp        # compile a native binary
@@ -211,13 +212,14 @@ let sha = $`git -C {dir} rev-parse --short HEAD`?           // shorthand for .Te
 $`go test ./...`?                                           // statement shorthand for .Run()? (streams stdout/stderr)
 
 let extra = ["--stat", "--oneline"]
-let log_lines = $`git log -n 5 {...extra}`.Cwd(dir).Lines()? // {...slice} spreads []string args
+let log_lines = $`git log -n 5 {extra...}`.Cwd(dir).Lines()? // {slice...} or {...slice} spreads []string args
 
 let clean = $`git diff --quiet`.Ok()                         // true iff exit status 0
 let tag = $`git describe --tags --abbrev=0` or "v0.0.0"      // inline fallback on error
 
 var info struct { Name string `json:"name"` }
-$`gh repo view --json name`.Decode(&info)?                   // JSON stdout -> struct
+$`gh repo view --json name`.JSON(&info)?                     // JSON stdout -> struct (alias for .Decode(&info)?)
+let rawObj = $`gh repo view --json name`.JSON()?             // 0-arg form returns map[string]any
 ```
 
 Available chainable methods: `.Cwd(dir)` / `.Dir(dir)`, `.Env(k, v)`, `.Stdin(r)`, `.StdinString(s)`, `.Timeout(d)` (supports duration literals like `5s`, `250ms`), and `.Pipe(next)`.
@@ -227,7 +229,7 @@ Multi-stage pipelines connect natively with `|` (wired directly via `os.Pipe()`,
 let top = ($`git log --format=%an` | $`sort` | $`uniq -c` | $`sort -rn` | $`head -5`)?
 ```
 
-Available execution methods: `.Text()`, `.Raw()`, `.Bytes()`, `.Lines()`, `.Combined()`, `.Output()`, `.Decode(&dst)`, `.JSON()`, `.Dig(path...)`, `.DigString(path...)`, `.DigInt(path...)`, `.Run()`, `.Stream()`, `.Tee()`, `.Quiet()`, `.Ok()`.
+Available execution methods: `.Text()`, `.Raw()`, `.Bytes()`, `.Lines()`, `.Combined()`, `.Output()`, `.Decode(&dst)`, `.JSON()` / `.JSON(&dst)`, `.Dig(path...)`, `.DigString(path...)`, `.DigInt(path...)`, `.Run()`, `.Stream()`, `.Tee()`, `.Quiet()`, `.Ok()`.
 Inside ``$`...` ``, double quotes group spaces while still interpolating `{expr}`, and single quotes preserve literal text.
 
 ### Duration, Byte-Size, and Hoisted Regex Literals
@@ -252,7 +254,7 @@ cached(ttl: 30s, max: 256, singleflight) locked impl Store {
 
 ### Declarative CLI flags (`flags!`)
 
-Declare typed CLI flags without pointer boilerplate. Snake-case names automatically register kebab-case CLI flags (`dry_run` → `--dry-run`), and `short:` adds a shorthand alias sharing the same variable:
+Declare typed CLI flags without pointer boilerplate. Both snake_case and camelCase variable names automatically expose kebab-case CLI flags (`dry_run` → `--dry-run`, `skipLocalGate` → `--skip-local-gate`), while keeping the original name as a compatible alias (`--skipLocalGate`), and `short:` adds a shorthand alias sharing the same variable:
 
 ```fw
 flags! {
@@ -269,6 +271,40 @@ let positional = flag.Args()
 ```
 
 Supported types: `bool`, `string`, `int`, `int64`, `uint`, `uint64`, `float64`, `time.Duration`, and repeatable `[]string`. When the script uses the logging DSL, `verbose: bool` and `quiet: bool` automatically switch the logger level to `debug` / `warn`.
+
+### Idiomatic ops script dialect & CI portability
+
+For single-file release, deploy, and ops automation, prefer **top-level script mode** (omitting `package main` and `func main()`):
+
+```fw
+#!/usr/bin/env ferrous-wheel
+
+flags! {
+    dryRun: bool = false, short: "n", "preview actions without executing"
+    skipLocalGate: bool = false, "skip local test gate"
+}
+
+guard len(flag.Args()) > 0 else { return fmt.Errorf("expected target environment") }
+let target = flag.Args()[0]
+let sha = $`git rev-parse --short HEAD`.Text()?
+
+let dispatchArgs = ["workflow", "run", "release.yml"]
+if dryRun {
+    info f"would run {dispatchArgs} for {target} at {sha}"
+    return nil
+}
+
+$`gh {dispatchArgs...}`.Stream()?
+var runs []struct{ DatabaseID int `json:"databaseId"` }
+$`gh run list --json databaseId`.JSON(&runs)?
+```
+
+- Top-level `?` and `guard ... else { return fmt.Errorf(...) }` automatically wrap the script in `_fwScript() error`, printing errors to `stderr` and exiting `1`.
+- `match` is contextual: `match := re.FindString(s)`, `let match = ...`, `fn f(match: string)`, and `r.match` stay valid alongside `match expr { ... }`.
+- Graduate to explicit `package main` when writing multi-file packages, libraries, or custom `init()` / package-level initialization.
+- **CI portability (without pre-installing `ferrous-wheel` everywhere):**
+  - Emit zero-dependency standalone Go with `ferrous-wheel emit --go script.fw > script.go` (runnable via plain `go run script.go` on any Go runner when using stdlib + `flags!` + ``$`...` ``).
+  - Or install a pinned binary in CI using `FW_VERSION=v0.10.0 sh scripts/install.sh` (verifies `SHA256SUMS`, supports `--from-source`) or the composite GitHub Action (`uses: odvcencio/ferrous-wheel@v0.10.0`).
 
 ### Concise `fn` declarations, defaults, and named arguments
 

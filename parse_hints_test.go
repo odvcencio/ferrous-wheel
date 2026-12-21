@@ -45,8 +45,8 @@ func TestParseErrorNamesKeywordUsedAsName(t *testing.T) {
 		keyword string
 	}{
 		{"short declaration", "guard := 3\nfmt.Println(guard)\n", "guard"},
-		{"let binding read later", "let match = 3\nfmt.Println(match)\n", "match"},
-		{"parameter", "func f(match string) string {\n\treturn match\n}\nfmt.Println(f(\"a\"))\n", "match"},
+		{"let binding read later", "let try = 3\nfmt.Println(try)\n", "try"},
+		{"parameter", "func f(try string) string {\n\treturn try\n}\nfmt.Println(f(\"a\"))\n", "try"},
 		{"try", "try := 3\nfmt.Println(try)\n", "try"},
 	}
 	for _, tc := range cases {

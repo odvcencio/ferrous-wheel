@@ -875,3 +875,31 @@ struct Account {
 		t.Fatalf("expected QF_BV BitVec 8 in fn_addPos.smt2, err=%v content=%s", err, string(smtBytes))
 	}
 }
+
+func TestEmitGoFlagAndVerifyHelpCLI(t *testing.T) {
+	dir := t.TempDir()
+	fwFile := writeFWFile(t, dir, "script.fw", `flags! {
+	dryRun: bool = false, "preview"
+}
+fmt.Println(dryRun)
+`)
+
+	var outBuf, errBuf bytes.Buffer
+	if code := runEmitCLI([]string{"--go", fwFile}, &outBuf, &errBuf); code != 0 {
+		t.Fatalf("emit --go failed: code=%d err=%s", code, errBuf.String())
+	}
+	if !strings.Contains(outBuf.String(), "package main") || !strings.Contains(outBuf.String(), `"dry-run"`) {
+		t.Fatalf("unexpected emit --go output:\n%s", outBuf.String())
+	}
+
+	outBuf.Reset()
+	errBuf.Reset()
+	if code := runEmitCLI([]string{"--go", "--gsx", fwFile}, &outBuf, &errBuf); code == 0 {
+		t.Fatalf("expected emit --go --gsx mutual exclusion failure")
+	}
+
+	help, ok := helpForCommand("verify")
+	if !ok || !strings.Contains(help, "--tcb") || !strings.Contains(help, "--bv64") || !strings.Contains(help, "--overflow=MODE") {
+		t.Fatalf("verify help missing flags:\n%s", help)
+	}
+}

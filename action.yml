@@ -1,0 +1,39 @@
+name: Setup Ferrous Wheel
+description: Install a pinned ferrous-wheel CLI binary for running, testing, verifying, or emitting .fw scripts in CI
+branding:
+  icon: terminal
+  color: orange
+
+inputs:
+  version:
+    description: Release tag (e.g. v0.9.1) or "latest"
+    required: false
+    default: latest
+  from-source:
+    description: Build from source with `go install` instead of downloading a release archive
+    required: false
+    default: 'false'
+
+outputs:
+  bin:
+    description: Absolute path to the installed ferrous-wheel binary
+    value: ${{ steps.install.outputs.bin }}
+
+runs:
+  using: composite
+  steps:
+    - id: install
+      shell: sh
+      env:
+        FW_VERSION: ${{ inputs.version }}
+        FW_FROM_SOURCE: ${{ inputs.from-source }}
+      run: |
+        install_dir="${RUNNER_TEMP}/ferrous-wheel-bin"
+        mkdir -p "$install_dir"
+        if [ "$FW_FROM_SOURCE" = "true" ]; then
+          FW_INSTALL_DIR="$install_dir" sh "${GITHUB_ACTION_PATH}/scripts/install.sh" --from-source
+        else
+          FW_INSTALL_DIR="$install_dir" sh "${GITHUB_ACTION_PATH}/scripts/install.sh"
+        fi
+        echo "$install_dir" >> "$GITHUB_PATH"
+        echo "bin=${install_dir}/ferrous-wheel" >> "$GITHUB_OUTPUT"

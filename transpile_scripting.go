@@ -912,7 +912,11 @@ func (t *fwTranspiler) emitSourceFile(n *gotreesitter.Node) string {
 			if t.nodeType(sn) == "comment" {
 				continue
 			}
-			if t.containsNodeType(sn, "postfix_try") || t.containsNodeType(sn, "error_propagation") || t.containsNodeType(sn, "defer_error") || t.containsNodeType(sn, "error_or_expression") {
+			if t.containsNodeType(sn, "postfix_try") ||
+				t.containsNodeType(sn, "error_propagation") ||
+				t.containsNodeType(sn, "defer_error") ||
+				t.containsNodeType(sn, "error_or_expression") ||
+				t.containsTopLevelValueReturn(sn) {
 				usesErrorFlow = true
 				break
 			}
@@ -1768,6 +1772,12 @@ func (t *fwTranspiler) emitCall(n *gotreesitter.Node) string {
 		return t.emitSafeMethodCall(n, fnNode, typeArgsNode, argListText)
 	}
 
+	// Ergonomic overload: cmd.JSON(&dst) -> cmd.Decode(&dst) while keeping cmd.JSON() -> (map[string]any, error).
+	if t.isCmdJSONDecodeCall(n) {
+		operand := t.childByField(fnNode, "operand")
+		return t.emit(operand) + ".Decode" + argListText
+	}
+
 	fnText := t.emit(fnNode)
 	if typeArgsNode != nil {
 		fnText += t.text(typeArgsNode)
@@ -1784,6 +1794,73 @@ func (t *fwTranspiler) emitCall(n *gotreesitter.Node) string {
 		}
 	}
 	return fnText + argListText
+}
+
+// isCmdExpr reports whether n is a command literal, pipeline, fluent _fwCmd
+// builder chain, or an expression typed as _fwCmd / *_fwCmd.
+func (t *fwTranspiler) isCmdExpr(n *gotreesitter.Node) bool {
+	if n == nil {
+		return false
+	}
+	if t.isFWCmdExpr(n) {
+		return true
+	}
+	for n != nil && t.nodeType(n) == "parenthesized_expression" && n.NamedChildCount() > 0 {
+		n = n.NamedChild(0)
+	}
+	if n != nil && t.nodeType(n) == "call_expression" {
+		fn := t.childByField(n, "function")
+		if fn != nil && t.nodeType(fn) == "selector_expression" {
+			field := t.childByField(fn, "field")
+			op := t.childByField(fn, "operand")
+			if field != nil && op != nil {
+				switch t.text(field) {
+				case "Cwd", "Dir", "Env", "Stdin", "StdinString", "Timeout", "Pipe":
+					return t.isCmdExpr(op)
+				}
+			}
+		}
+	}
+	return false
+}
+
+// isCmdJSONDecodeCall reports whether n is `cmd.JSON(dst)` (1-arg overload of
+// `_fwCmd.JSON()`), which lowers to `cmd.Decode(dst)` returning `error`.
+func (t *fwTranspiler) isCmdJSONDecodeCall(n *gotreesitter.Node) bool {
+	if n == nil || t.nodeType(n) != "call_expression" {
+		return false
+	}
+	fn := t.childByField(n, "function")
+	args := t.childByField(n, "arguments")
+	if fn == nil || args == nil || t.nodeType(fn) != "selector_expression" {
+		return false
+	}
+	if len(collectArgNodes(args)) != 1 {
+		return false
+	}
+	field := t.childByField(fn, "field")
+	operand := t.childByField(fn, "operand")
+	return field != nil && operand != nil && t.text(field) == "JSON" && t.isCmdExpr(operand)
+}
+
+// containsTopLevelValueReturn reports whether n contains a `return <expr>`
+// statement in the current script body (stopping at nested function boundaries).
+func (t *fwTranspiler) containsTopLevelValueReturn(n *gotreesitter.Node) bool {
+	if n == nil {
+		return false
+	}
+	switch t.nodeType(n) {
+	case "fn_declaration", "function_declaration", "method_declaration", "func_literal", "lambda_expression":
+		return false
+	case "return_statement":
+		return n.NamedChildCount() > 0
+	}
+	for i := 0; i < int(n.NamedChildCount()); i++ {
+		if t.containsTopLevelValueReturn(n.NamedChild(i)) {
+			return true
+		}
+	}
+	return false
 }
 
 // emitBlockWithTailReturn emits a block as `{ stmts...; return lastExpr }` when its

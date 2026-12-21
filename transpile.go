@@ -2253,6 +2253,9 @@ func (t *fwTranspiler) emitPostfixTry(n *gotreesitter.Node) string {
 	errName := t.nextTryErrName()
 	callText := t.emit(expr)
 	exprType := t.resolvedType(expr)
+	if t.isCmdJSONDecodeCall(expr) {
+		exprType = Primitive("error")
+	}
 
 	var b strings.Builder
 	if t.isFWCmdExpr(expr) {
