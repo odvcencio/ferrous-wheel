@@ -1,0 +1,425 @@
+{
+  "version": "eusocia.adapter/v1",
+  "name": "ferrous-wheel",
+  "dialect": "fw",
+  "dialect_version": "1",
+  "description": "Ferrous Wheel out-of-process adapter for running, evaluating, verifying, testing, and transpiling .fw code as Eusocia pipeline steps.",
+  "kinds": [
+    {
+      "name": "eval",
+      "description": "Compile (with binary caching) and execute an inline Ferrous Wheel snippet.",
+      "requires_label": true,
+      "attributes": {
+        "args": {
+          "type": "list<string>",
+          "required": false,
+          "description": "Arguments forwarded to the script."
+        },
+        "code": {
+          "type": "string",
+          "required": true,
+          "description": "Inline .fw source code to execute."
+        },
+        "input": {
+          "type": "string",
+          "required": false,
+          "description": "Optional input payload exposed as FW_EUS_INPUT / ops.StepInput()."
+        },
+        "parse_json": {
+          "type": "bool",
+          "required": false,
+          "description": "Require trimmed stdout to decode as JSON into the json output port."
+        },
+        "policy": {
+          "type": "path",
+          "required": false,
+          "description": "Optional static security policy JSON path."
+        },
+        "stdin": {
+          "type": "string",
+          "required": false,
+          "description": "Optional stdin payload for the script."
+        },
+        "vars": {
+          "type": "map",
+          "required": false,
+          "description": "Structured input variables exposed via FW_EUS_VARS JSON and FW_VAR_<KEY> (ops.StepVars())."
+        }
+      },
+      "inputs": [
+        {
+          "name": "input",
+          "type": "string",
+          "required": false
+        }
+      ],
+      "outputs": [
+        {
+          "name": "stdout",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "stderr",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "result",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "exit_code",
+          "type": "int",
+          "required": true
+        },
+        {
+          "name": "ok",
+          "type": "bool",
+          "required": true
+        },
+        {
+          "name": "json",
+          "type": "map",
+          "required": false
+        }
+      ],
+      "effects": [
+        "process:exec",
+        "fs:read",
+        "fs:write"
+      ]
+    },
+    {
+      "name": "run",
+      "description": "Compile (with binary caching) and execute a .fw script file or package directory.",
+      "requires_label": true,
+      "attributes": {
+        "args": {
+          "type": "list<string>",
+          "required": false,
+          "description": "Arguments forwarded to the script."
+        },
+        "file": {
+          "type": "path",
+          "required": true,
+          "description": "Path to a .fw file or package directory (relative to workspace_dir if not absolute)."
+        },
+        "input": {
+          "type": "string",
+          "required": false,
+          "description": "Optional input payload exposed as FW_EUS_INPUT / ops.StepInput()."
+        },
+        "parse_json": {
+          "type": "bool",
+          "required": false,
+          "description": "Require trimmed stdout to decode as JSON into the json output port."
+        },
+        "policy": {
+          "type": "path",
+          "required": false,
+          "description": "Optional static security policy JSON path."
+        },
+        "stdin": {
+          "type": "string",
+          "required": false,
+          "description": "Optional stdin payload for the script."
+        },
+        "vars": {
+          "type": "map",
+          "required": false,
+          "description": "Structured input variables exposed via FW_EUS_VARS JSON and FW_VAR_<KEY> (ops.StepVars())."
+        }
+      },
+      "inputs": [
+        {
+          "name": "input",
+          "type": "string",
+          "required": false
+        }
+      ],
+      "outputs": [
+        {
+          "name": "stdout",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "stderr",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "result",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "exit_code",
+          "type": "int",
+          "required": true
+        },
+        {
+          "name": "ok",
+          "type": "bool",
+          "required": true
+        },
+        {
+          "name": "json",
+          "type": "map",
+          "required": false
+        }
+      ],
+      "effects": [
+        "process:exec",
+        "fs:read",
+        "fs:write"
+      ]
+    },
+    {
+      "name": "verify",
+      "description": "Statically verify Ferrous Wheel theorems, contracts, invariants, and lock ordering.",
+      "requires_label": true,
+      "attributes": {
+        "code": {
+          "type": "string",
+          "required": false,
+          "description": "Inline .fw source to verify (when path is omitted)."
+        },
+        "explain": {
+          "type": "bool",
+          "required": false,
+          "description": "Include detailed proof explanation traces in summary."
+        },
+        "overflow": {
+          "type": "string",
+          "required": false,
+          "description": "Overflow model: unbounded-Z (default), bv64, or checked."
+        },
+        "path": {
+          "type": "path",
+          "required": false,
+          "description": "Path to a .fw file or directory to verify."
+        },
+        "prover": {
+          "type": "string",
+          "required": false,
+          "description": "Prover mode: builtin (default), auto, z3, cvc5, or lean."
+        },
+        "strict": {
+          "type": "bool",
+          "required": false,
+          "description": "Fail when any proof obligation is unproved, bounded, runtime-checked, or skipped."
+        },
+        "tcb": {
+          "type": "bool",
+          "required": false,
+          "description": "Include the explicit TCB / assumptions report in JSON output."
+        }
+      },
+      "outputs": [
+        {
+          "name": "report",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "summary",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "proved",
+          "type": "int",
+          "required": true
+        },
+        {
+          "name": "failed",
+          "type": "int",
+          "required": true
+        },
+        {
+          "name": "unproved",
+          "type": "int",
+          "required": true
+        },
+        {
+          "name": "ok",
+          "type": "bool",
+          "required": true
+        },
+        {
+          "name": "evidence",
+          "type": "evidence<string>",
+          "required": false
+        }
+      ],
+      "effects": [
+        "fs:read"
+      ]
+    },
+    {
+      "name": "test",
+      "description": "Run .fw and *_test.fw unit tests via an out-of-tree Go overlay.",
+      "requires_label": true,
+      "attributes": {
+        "args": {
+          "type": "list<string>",
+          "required": false,
+          "description": "Arguments forwarded to the compiled test binary."
+        },
+        "flags": {
+          "type": "list<string>",
+          "required": false,
+          "description": "Additional go test flags."
+        },
+        "path": {
+          "type": "path",
+          "required": false,
+          "description": "Target directory or *_test.fw file (defaults to workspace_dir)."
+        },
+        "race": {
+          "type": "bool",
+          "required": false,
+          "description": "Enable go test -race."
+        },
+        "run_filter": {
+          "type": "string",
+          "required": false,
+          "description": "Regex passed to go test -run."
+        },
+        "verbose": {
+          "type": "bool",
+          "required": false,
+          "description": "Enable go test -v."
+        }
+      },
+      "outputs": [
+        {
+          "name": "stdout",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "stderr",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "result",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "exit_code",
+          "type": "int",
+          "required": true
+        },
+        {
+          "name": "ok",
+          "type": "bool",
+          "required": true
+        },
+        {
+          "name": "passed",
+          "type": "int",
+          "required": true
+        },
+        {
+          "name": "failed",
+          "type": "int",
+          "required": true
+        },
+        {
+          "name": "skipped",
+          "type": "int",
+          "required": true
+        },
+        {
+          "name": "failed_tests",
+          "type": "list<string>",
+          "required": false
+        }
+      ],
+      "effects": [
+        "process:exec",
+        "fs:read"
+      ]
+    },
+    {
+      "name": "emit",
+      "description": "Transpile Ferrous Wheel source to Go, GoSX, Selena, or Elio.",
+      "requires_label": true,
+      "attributes": {
+        "code": {
+          "type": "string",
+          "required": false,
+          "description": "Inline .fw source to transpile (when path is omitted)."
+        },
+        "format": {
+          "type": "string",
+          "required": false,
+          "description": "Alias for target."
+        },
+        "out": {
+          "type": "path",
+          "required": false,
+          "description": "Optional file path to write the emitted source."
+        },
+        "path": {
+          "type": "path",
+          "required": false,
+          "description": "Path to a .fw source file to transpile."
+        },
+        "target": {
+          "type": "string",
+          "required": false,
+          "description": "Output target format: go (default), gsx, selena[:backend], or elio[:backend]."
+        }
+      },
+      "outputs": [
+        {
+          "name": "code",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "result",
+          "type": "string",
+          "required": true
+        },
+        {
+          "name": "out",
+          "type": "path",
+          "required": false
+        },
+        {
+          "name": "ok",
+          "type": "bool",
+          "required": true
+        }
+      ],
+      "effects": [
+        "fs:read",
+        "fs:write"
+      ]
+    }
+  ],
+  "capabilities": {
+    "static_matrix": false,
+    "bounded_scatter": false,
+    "typed_artifacts": true,
+    "secret_handles": true,
+    "retry": false,
+    "backoff": false,
+    "race": false,
+    "bounded_loop": false,
+    "approval": false,
+    "entity_claims": false,
+    "isolated_workspace": false,
+    "cost_accounting": false,
+    "structured_argv": true,
+    "run_telemetry": false
+  }
+}

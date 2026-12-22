@@ -1,0 +1,35 @@
+package main
+
+import (
+	"os"
+
+	"m31labs.dev/ferrous-wheel/ops"
+)
+
+theorem add_comm(a: int, b: int) proves a + b == b + a by algebra
+
+fn add(a: int, b: int) -> (res int)
+	requires a >= 0
+	requires b >= 0
+	ensures res >= 0
+{
+	return a + b
+}
+
+func main() {
+	proofs, _ := ops.StepInt("proofs")
+	testsPassed, _ := ops.StepInt("tests_passed")
+	upstreamAnswer, _ := ops.StepInt("upstream_answer")
+	label := ops.StepString("label")
+	if label == "" {
+		label = "eusocia"
+	}
+	ops.StepEmit(map[string]any{
+		"greeting":        "hello " + label,
+		"sum":             add(2, 3),
+		"proofs":          proofs,
+		"tests_passed":    testsPassed,
+		"upstream_answer": upstreamAnswer,
+		"args":            os.Args[1:],
+	})
+}

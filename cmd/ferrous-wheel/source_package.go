@@ -11,6 +11,7 @@ import (
 	"go/parser"
 	"go/scanner"
 	"go/token"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -380,6 +381,7 @@ type stagedFWPackage struct {
 	source              []byte
 	goCode              string
 	sourcePath          string
+	warnings            []ferrouswheel.Warning
 	cleanup             func()
 }
 
@@ -395,18 +397,22 @@ func stageCLIInput(path string, target gobuild.Context) (*stagedFWPackage, error
 }
 
 func stageCLIInputWithPolicy(path string, target gobuild.Context, check *loadedPolicy) (*stagedFWPackage, error) {
+	return stageCLIInputWithOptions(path, target, check, os.Stderr)
+}
+
+func stageCLIInputWithOptions(path string, target gobuild.Context, check *loadedPolicy, warnOut io.Writer) (*stagedFWPackage, error) {
 	info, err := os.Stat(path)
 	if err != nil {
 		return nil, fmt.Errorf("inspect source: %w", err)
 	}
 	if info.IsDir() {
-		return stageFWPackageWithPolicy(path, target, check)
+		return stageFWPackageWithOptions(path, target, check, warnOut)
 	}
 	source, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read source %s: %w", path, err)
 	}
-	staged, err := stageInlineSourceWithPolicy(path, path, source, check)
+	staged, err := stageInlineSourceWithOptions(path, path, source, check, warnOut)
 	if err != nil {
 		return nil, err
 	}
@@ -418,6 +424,10 @@ func stageCLIInputWithPolicy(path string, target gobuild.Context, check *loadedP
 }
 
 func stageInlineSourceWithPolicy(label, sourcePath string, source []byte, check *loadedPolicy) (*stagedFWPackage, error) {
+	return stageInlineSourceWithOptions(label, sourcePath, source, check, os.Stderr)
+}
+
+func stageInlineSourceWithOptions(label, sourcePath string, source []byte, check *loadedPolicy, warnOut io.Writer) (*stagedFWPackage, error) {
 	if check != nil {
 		if err := check.checkSource(label, source); err != nil {
 			return nil, err
@@ -427,11 +437,14 @@ func stageInlineSourceWithPolicy(label, sourcePath string, source []byte, check 
 	if err != nil {
 		return nil, err
 	}
-	printWarnings(os.Stderr, warnings)
+	if warnOut != nil {
+		printWarnings(warnOut, warnings)
+	}
 	return &stagedFWPackage{
 		source:     source,
 		goCode:     goCode,
 		sourcePath: sourcePath,
+		warnings:   warnings,
 		cleanup:    func() {},
 	}, nil
 }
@@ -460,6 +473,10 @@ func stageFWPackage(inputDir string, target gobuild.Context) (_ *stagedFWPackage
 }
 
 func stageFWPackageWithPolicy(inputDir string, target gobuild.Context, check *loadedPolicy) (_ *stagedFWPackage, returnErr error) {
+	return stageFWPackageWithOptions(inputDir, target, check, os.Stderr)
+}
+
+func stageFWPackageWithOptions(inputDir string, target gobuild.Context, check *loadedPolicy, warnOut io.Writer) (_ *stagedFWPackage, returnErr error) {
 	pkg, err := discoverFWPackage(inputDir, target)
 	if err != nil {
 		return nil, err
@@ -508,9 +525,11 @@ func stageFWPackageWithPolicy(inputDir string, target gobuild.Context, check *lo
 		}
 		return file.path + ".go"
 	}
-	if err := writeGeneratedGo(pkg.files, backingDir, virtual, replacements); err != nil {
+	warnings, err := writeGeneratedGoWithWarnings(pkg.files, backingDir, virtual, replacements, warnOut)
+	if err != nil {
 		return nil, err
 	}
+	staged.warnings = append(staged.warnings, warnings...)
 	if pkg.modulePath == "" {
 		var combined strings.Builder
 		for _, backing := range replacements {
@@ -640,6 +659,11 @@ func dirHasMultipleSourceFiles(dir string, fwCount int) bool {
 }
 
 func writeGeneratedGo(files []fwPackageFile, backingDir string, virtual func(fwPackageFile) string, replacements map[string]string) error {
+	_, err := writeGeneratedGoWithWarnings(files, backingDir, virtual, replacements, os.Stderr)
+	return err
+}
+
+func writeGeneratedGoWithWarnings(files []fwPackageFile, backingDir string, virtual func(fwPackageFile) string, replacements map[string]string, warnOut io.Writer) ([]ferrouswheel.Warning, error) {
 	type generics struct{ result, option bool }
 	defined := make(map[string]generics)
 	dirCounts := make(map[string]int, len(files))
@@ -650,12 +674,13 @@ func writeGeneratedGo(files []fwPackageFile, backingDir string, virtual func(fwP
 	for dir, count := range dirCounts {
 		multiFile[dir] = len(files) > 1 || dirHasMultipleSourceFiles(dir, count)
 	}
+	var allWarnings []ferrouswheel.Warning
 	for i, file := range files {
 		target := virtual(file)
 		if _, err := os.Lstat(target); err == nil {
-			return fmt.Errorf("%s: generated Go path already exists: %s", file.path, target)
+			return nil, fmt.Errorf("%s: generated Go path already exists: %s", file.path, target)
 		} else if !os.IsNotExist(err) {
-			return fmt.Errorf("inspect generated Go path %s: %w", target, err)
+			return nil, fmt.Errorf("inspect generated Go path %s: %w", target, err)
 		}
 		dir := filepath.Dir(file.path)
 		have := defined[dir]
@@ -665,22 +690,25 @@ func writeGeneratedGo(files []fwPackageFile, backingDir string, virtual func(fwP
 			MultiFilePackage: multiFile[dir],
 		})
 		if err != nil {
-			return err
+			return nil, err
 		}
 		result, option, err := packageGenericTypes(goCode)
 		if err != nil {
-			return fmt.Errorf("inspect generated Go for %s: %w", file.path, err)
+			return nil, fmt.Errorf("inspect generated Go for %s: %w", file.path, err)
 		}
 		defined[dir] = generics{result: have.result || result, option: have.option || option}
 		goCode = namespaceFWHelpers(goCode, i)
-		printWarnings(os.Stderr, warnings)
+		if warnOut != nil {
+			printWarnings(warnOut, warnings)
+		}
+		allWarnings = append(allWarnings, warnings...)
 		backing := filepath.Join(backingDir, fmt.Sprintf("source-%04d.go", i))
 		if err := os.WriteFile(backing, []byte(goCode), 0o644); err != nil {
-			return fmt.Errorf("write generated Go for %s: %w", file.path, err)
+			return nil, fmt.Errorf("write generated Go for %s: %w", file.path, err)
 		}
 		replacements[target] = backing
 	}
-	return nil
+	return allWarnings, nil
 }
 
 // writeGoOverlay writes the overlay file for `go build -overlay` and returns

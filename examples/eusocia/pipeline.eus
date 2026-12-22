@@ -1,0 +1,49 @@
+use fw
+
+pipeline "ferrous-wheel-demo" {
+  fw.verify "verify_script" {
+    path = "examples/eusocia/hello.fw"
+    strict = true
+  }
+
+  fw.test "unit_tests" {
+    after verify_script
+    path = "examples/eusocia"
+    verbose = true
+  }
+
+  fw.eval "inline_calc" {
+    after verify_script
+    vars = {
+      proofs = verify_script.proved
+    }
+    code = """
+proofs, _ := ops.StepInt("proofs")
+let answer = proofs * 10 + 2
+ops.StepEmit(map[string]any{
+  "answer": answer,
+  "label": f"proved-{proofs}",
+})
+"""
+    parse_json = true
+  }
+
+  fw.run "run_script" {
+    after unit_tests, inline_calc
+    file = "examples/eusocia/hello.fw"
+    args = ["from-comb"]
+    vars = {
+      proofs = verify_script.proved,
+      tests_passed = unit_tests.passed,
+      upstream_answer = inline_calc.json.answer,
+      label = inline_calc.json.label
+    }
+    parse_json = true
+  }
+
+  fw.emit "emit_go" {
+    after run_script
+    path = "examples/eusocia/hello.fw"
+    target = "go"
+  }
+}

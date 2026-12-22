@@ -102,9 +102,26 @@ func runTestCLI(args []string, stderr io.Writer) int {
 }
 
 func runFWTest(target string, goTestFlags, testBinArgs []string) error {
-	signals := make(chan os.Signal, 2)
-	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
-	defer signal.Stop(signals)
+	return runFWTestWithOptions(context.Background(), target, goTestFlags, testBinArgs, nil, os.Stdout, os.Stderr, true)
+}
+
+func runFWTestWithOptions(ctx context.Context, target string, goTestFlags, testBinArgs, extraEnv []string, stdout, stderr io.Writer, handleSignals bool) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if stdout == nil {
+		stdout = io.Discard
+	}
+	if stderr == nil {
+		stderr = io.Discard
+	}
+
+	var signals chan os.Signal
+	if handleSignals {
+		signals = make(chan os.Signal, 2)
+		signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+		defer signal.Stop(signals)
+	}
 
 	absTarget, err := filepath.Abs(target)
 	if err != nil {
@@ -268,7 +285,7 @@ func runFWTest(target string, goTestFlags, testBinArgs []string) error {
 		goCode = namespaceFWHelpers(goCode, i)
 		combinedGo.WriteString(goCode)
 		combinedGo.WriteByte('\n')
-		printWarnings(os.Stderr, warnings)
+		printWarnings(stderr, warnings)
 
 		backing := filepath.Join(backingDir, fmt.Sprintf("test-src-%04d.go", i))
 		if err := os.WriteFile(backing, []byte(goCode), 0o644); err != nil {
@@ -303,15 +320,32 @@ func runFWTest(target string, goTestFlags, testBinArgs []string) error {
 	cmdArgs = append(cmdArgs, goTestFlags...)
 	cmdArgs = append(cmdArgs, ".")
 	cmdArgs = append(cmdArgs, testBinArgs...)
-	cmd := exec.Command("go", cmdArgs...)
+	cmd := exec.CommandContext(ctx, "go", cmdArgs...)
 	cmd.Dir = buildDir
-	cmd.Env = append(os.Environ(), "GOWORK=off")
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	cmd.Stdin = os.Stdin
-	if err, sig := runWithSignals(cmd, signals); err != nil || sig != nil {
-		if sig != nil {
-			return &exitStatusError{code: 128 + signalNumber(sig), label: "test"}
+	if len(extraEnv) > 0 {
+		cmd.Env = append(append([]string(nil), extraEnv...), "GOWORK=off")
+	} else {
+		cmd.Env = append(os.Environ(), "GOWORK=off")
+	}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	if handleSignals {
+		cmd.Stdin = os.Stdin
+		if err, sig := runWithSignals(cmd, signals); err != nil || sig != nil {
+			if sig != nil {
+				return &exitStatusError{code: 128 + signalNumber(sig), label: "test"}
+			}
+			var exit *exec.ExitError
+			if errors.As(err, &exit) {
+				return &exitStatusError{code: processExitCode(exit), label: "test"}
+			}
+			return fmt.Errorf("go test: %w", err)
+		}
+		return nil
+	}
+	if err := cmd.Run(); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
 		}
 		var exit *exec.ExitError
 		if errors.As(err, &exit) {
